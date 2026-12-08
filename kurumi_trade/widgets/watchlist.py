@@ -1,0 +1,704 @@
+"""Watchlist widget: one of the account's tastytrade watchlists (the same lists as the
+tastytrade app), with quotes; symbols can be added and deleted here.
+
+- Top bar: link-group chip, the list (dropdown of the account's watchlists, plus "new…" to
+  create one and "delete <list>…" to delete the shown one, after a yes / no confirmation in
+  the top bar), and the symbol box ("+ symbol" while empty): a picked stock, index (VIX, SPX),
+  futures contract or option is added at the end of the list. Futures are added as their root
+  (/NNQZ6 -> /NNQ, as tastytrade's own lists): the row follows the front contract (tastytrade's
+  active month, looked up again every orders.FRONT_TTL s, so a roll shows), quoted at that
+  contract and shown as /NNQ with its month in dim (Z6); a click gives the contract.
+- Row per symbol, in the list's own order (never sorted here): symbol, last, change, % change,
+  a square per link group, and x, which deletes the symbol from the list.
+  The symbol column ends in an earnings mark (no header): a highlighted E while the regular
+  session now open (or else the next one) is the stock's last before its earnings report, the
+  session to act in before the release (market.earnings_session: tastytrade's expected report
+  date; AMC on D: D's session; BMO on D: the trading day before; an unknown time: either). It
+  shows from the close before that session until its close. Dates are fetched every EARNINGS_EVERY s and at
+  once for a symbol new to the list; if that fails, the marks dim (the board says why).
+  The change is from the previous close (stocks: the regular session's close; futures: the
+  settlement), green up, red down. Before / after the regular session last can be an extended-hours trade;
+  the change is still measured from the previous close, as brokers do. A missing value (no
+  quote, no previous close) shows "-", never 0 or an old number. A halted symbol shows
+  "halted" in red in place of the change.
+- Rows act like buttons (hover highlight, as the chart's trade button): clicking one gives its
+  symbol to the watchlist's group, if any (session op link_symbol; its trade windows reset),
+  and to every ungrouped trade window (none: one opens beside this window). A row's group
+  squares give the symbol only to that square's group. Clicks act on release.
+- Reorder: press a row and hold it still for HOLD_MS, then drag: the row is highlighted as
+  selected text, a line shows where it will go, the list scrolls at the top / bottom edge.
+  The drop shows the new order at once and writes it to the account (as other edits: the
+  list re-read first, the symbol put before the one it now precedes, so edits made elsewhere
+  are kept); a failure puts the old order back, with the error dropped under the top row.
+- Quotes: the REST market-data snapshot (as the portfolio and trade widgets) every QUOTE_EVERY
+  s, one request per 100 symbols; the lists every LIST_EVERY s, so edits made in the tastytrade
+  app show up. If a fetch fails or nothing new came for STALE_S s, the last values stay and
+  the values turn dim (the problem itself is on the controller board).
+- Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first
+  re-reads the list, then changes only its one symbol, so edits made elsewhere since the last
+  refresh are kept. An edit that fails shows its error in red at the top right.
+
+Standalone (development): python3 -m kurumi_trade.widgets.watchlist
+"""
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import urllib.parse
+from decimal import Decimal
+
+from .. import orders, ui
+from ..api import access_token, request
+from ..market import Calendar, earnings_session, load_holidays, symbol_kind
+from ..ui import clip, fit
+from .base import Link, parse_args, setup_window
+from .symbolbox import FULL_SYMBOL_CHARS, SHORT_COLS, SYMBOL_CHARS, SymbolBox, box_widths
+
+HEAD = ["symbol", "last", "chg", "%"]
+MAX_CHARS = [8, 8, 7, 7]  # they fill a new (7-cell) window; symbols: stocks, futures (options are rare here)
+MIN_CHARS = [6, 4, 4, 4]  # (the symbol column ends in " E": the earnings mark)
+E_CHARS = 2                 # the symbol column's last 2 chars: a space and the earnings mark
+RIGHT = {1, 2, 3}
+X_CHARS = 1                 # the delete column
+SQ_CHARS = 2 * len(ui.GROUP_COLORS) - 1  # the group squares: "■ ■ ■"
+PAD, GAP, SCROLL_PT = 4, 2, 10.0
+QUOTE_EVERY, LIST_EVERY = 2.0, 30.0
+EARNINGS_EVERY = 1800.0     # earnings dates (market-metrics), and at once for symbols new to the list
+STALE_S = 15
+HOLD_MS, HOLD_SLOP = 300, 4  # press and hold a row this long (moving < SLOP px) to drag it
+CHUNK = 100                 # symbols per market-data request
+NEW = object()              # the dropdown's "new…" choice
+DELETE = object()           # the dropdown's "delete <list>…" choice
+QUOTE_TYPE = {"Equity": "equity", "Future": "future", "Index": "index", "Cryptocurrency": "cryptocurrency",
+              "Equity Option": "equity-option", "Future Option": "future-option"}
+
+DEFAULT_CELLS = (SHORT_COLS, 15)  # a new window's size in grid cells (cols, rows); its top row sets
+                                  # the short box width (symbolbox.box_widths)
+link = None
+
+
+def num(v):
+    """A positive price, else None (missing, 0, junk)."""
+    try:
+        d = Decimal(str(v))
+    except ArithmeticError:
+        return None
+    return d if d.is_finite() and d > 0 else None
+
+
+def fmt(p, inst=None, at=None):
+    """A price to the instrument's tick decimals; unknown instrument: at least 2 decimals.
+    at: the price level whose tick to use, for a number that isn't itself a price. A change of
+    0.42 on a $223 stock is in cents, not in the 0.0001 ticks a stock under $1 trades in, so the
+    change is written to the tick at the price it moved to, not at its own size."""
+    if p is None:
+        return "-"
+    if inst is not None:
+        return f"{p:,.{inst.decimals(p if at is None else at)}f}"
+    return f"{p:,.{min(7, max(2, -p.normalize().as_tuple().exponent))}f}"
+
+
+def entries(wl):
+    return [{"symbol": e["symbol"], "instrument-type": e.get("instrument-type", "Equity")}
+            for e in wl.get("watchlist-entries") or []]
+
+
+def row(entry, q, inst=None):
+    """Display cells and the change (None if unknown) for one entry and its quote (or None)."""
+    sym = entry["symbol"]
+    if not q:
+        return [sym, "-", "-", "-"], None, False
+    last, prev = num(q.get("last")), num(q.get("prev-close"))
+    chg = last - prev if last is not None and prev is not None else None
+    halted = bool(q.get("is-trading-halted"))
+    pct = "halted" if halted else "-" if chg is None else f"{chg / prev * 100:+.2f}%"
+    diff = "-" if chg is None else ("-" if chg < 0 else "+") + fmt(abs(chg), inst, at=last)
+    return [sym, fmt(last, inst), diff, pct], chg, halted
+
+
+def fetch_quotes(ents):
+    """symbol -> market-data item for the entries, CHUNK symbols per request."""
+    out, todo = {}, [e for e in ents if e["instrument-type"] in QUOTE_TYPE]
+    for i in range(0, len(todo), CHUNK):
+        by = {}
+        for e in todo[i:i + CHUNK]:
+            by.setdefault(QUOTE_TYPE[e["instrument-type"]], []).append(urllib.parse.quote(e["symbol"], safe="/"))
+        qs = "&".join(f"{t}={','.join(s)}" for t, s in by.items())
+        for x in request("GET", f"/market-data/by-type?{qs}", access_token())["data"]["items"]:
+            out[x["symbol"]] = x
+    return out
+
+
+def wl_path(name):
+    return "/watchlists/" + urllib.parse.quote(name, safe="")
+
+
+def edit_list(name, change):
+    """Re-read watchlist name, apply change(entries) -> entries, write it back. Returns the
+    API's reply."""
+    tok = access_token()
+    wl = request("GET", wl_path(name), tok)["data"]
+    body = {"name": wl.get("name", name), "watchlist-entries": change(entries(wl))}
+    for k in ("group-name", "order-index"):
+        if wl.get(k) is not None:
+            body[k] = wl[k]
+    return request("PUT", wl_path(name), tok, body=body)["data"]
+
+
+class Watchlist:
+    def __init__(self, root, st):
+        self.root, self.font = root, ui.pick_font(12)
+        root.configure(bg=ui.BG)
+        fnt = tkfont.Font(font=self.font)
+        self.cw, self.rh = fnt.measure("0"), fnt.metrics("linespace") + 4
+        self.list = st.get("list")
+        bar = tk.Frame(root, bg=ui.BG)
+        bar.pack(fill="x", padx=ui.MARGIN, pady=(ui.MARGIN, 0))
+        self.bar = bar
+        self.gbtn = ui.GroupButton(bar, st.get("group"), self.set_group, self.font)
+        self.gbtn.pack(side="left", padx=(0, 4))
+        self.dd = ui.Dropdown(bar, self.font, [], self.list, self.pick_list, hint="+ watchlist")
+        self.dd.pack_propagate(False)  # as wide as a symbol box (set below, once it is measured)
+        self.dd.pack(side="left", padx=(0, 12), fill="y")
+        self.name_var = tk.StringVar()
+        self.name_box = ui.entry(bar, self.font, SYMBOL_CHARS, self.name_var)  # "new…": the new list's name
+        self.name_box.set_hint("+ name")
+        self.name_box.bind("<Return>", lambda e: self.create_list())
+        self.name_box.bind("<Escape>", lambda e: self.end_new())
+        short, long_ = box_widths(root, self.font)  # list box short, symbol box long
+        self.box = SymbolBox(bar, self.font, "", self.add, lambda: self.cv.focus_set(),
+                             width=FULL_SYMBOL_CHARS, px=long_)
+        self.name_box.set_px(short)
+        self.box.pack(side="left", ipady=3)
+        # deleting a list: "delete <list>?" yes / no, in place of the list box and symbol box
+        self.confirm = tk.Frame(bar, bg=ui.BG)
+        self.confirm_l = tk.Label(self.confirm, text="", font=self.font, bg=ui.BG, fg=ui.DN, padx=0)
+        self.confirm_l.pack(side="left")  # text left, buttons right
+        ui.ButtonRow(self.confirm, self.font, [[("yes", self.delete_list, None), ("no", self.end_confirm, None)]]
+                     ).pack(side="right")
+        self.dd.configure(width=short)
+        self.stale = False  # the data is old: its values dim (the controller board says why)
+        tk.Frame(root, bg=ui.GRID, height=1).pack(fill="x", padx=ui.MARGIN, pady=(4, 0))
+        root.minsize(self.width_for(MIN_CHARS) + 2 * ui.MARGIN, 120)
+        self.cv = tk.Canvas(root, bg=ui.BG, highlightthickness=0, width=self.width_for(MAX_CHARS), height=240)
+        self.cv.pack(fill="both", expand=True, padx=ui.MARGIN, pady=(4, ui.MARGIN))
+        self.cv.bind("<Configure>", lambda e: self.draw())
+        self.cv.bind("<MouseWheel>", self.on_scroll)
+        self.cv.bind("<B1-Motion>", self.on_motion)
+        self.cv.bind("<ButtonRelease-1>", self.on_release)
+        self.press = None  # a row pressed: {sym, click, x, y, job}; drag: its symbol and drop gap
+        self.drag = None   # {"sym", "gap", "y"} while a row is held and dragged
+        self.moved = None  # a reorder written / being written: {"list", "order", "done"} (shown until
+                           # a lists fetch that started after it is done)
+        self.top = 0
+        self.pos = 0.0  # where the fingers scrolled to (ui.scroll_rows); top: drawn at
+        self.hover = None
+        # filled by the threads, read by the Tk thread
+        self.lists = None          # [watchlist] from the API, or None before the first load
+        self.quotes, self.insts = {}, {}
+        self.fronts = {}  # futures roots in the list (/NNQ) -> front contract (orders.front), None if none
+        self.ok_at, self.failed, self.err = None, False, None
+        self.cal = None             # the equity calendar (holidays), for the earnings mark
+        self.earnings = {}          # stock symbol -> (expected report date, "BMO" / "AMC" / None)
+        self.earn_err = None        # the last earnings fetch failed: the marks dim
+        self.busy = set()          # symbols being added / deleted
+        self.gone = set()          # lists being deleted: hidden until the account has dropped them
+        self.wake = threading.Event()
+        self.reload = False        # an edit was written: re-read the lists now
+        self.dirty = True
+        self.msgs = []             # errors from edit threads, shown by tick()
+        threading.Thread(target=self.fetch_loop, daemon=True).start()
+        root.after(100, self.tick)
+
+    def width_for(self, cols):
+        return 2 * PAD + (sum(cols) + GAP * (len(cols) + 1) + SQ_CHARS + X_CHARS) * self.cw
+
+    def current(self):
+        """The shown list's entries."""
+        wl = next((w for w in self.lists or [] if w["name"] == self.list), None)
+        es = entries(wl) if wl else []
+        m = self.moved
+        if m and m["list"] == self.list:  # a reorder not yet back from the account: its order
+            rank = {s: i for i, s in enumerate(m["order"])}
+            es = sorted(es, key=lambda e: rank.get(e["symbol"], len(rank)))
+        return es
+
+    # ---- data (thread) ----
+    def fetch_loop(self):
+        last_lists, last_earn = 0.0, 0.0
+        while True:
+            try:
+                if self.lists is None or self.reload or time.monotonic() - last_lists >= LIST_EVERY:
+                    self.reload = False
+                    t0 = time.time()
+                    items = request("GET", "/watchlists", access_token())["data"]["items"]
+                    m = self.moved
+                    if m and m["done"] and t0 > m["done"]:  # this fetch has the reorder: no override
+                        self.moved = None
+                    # a list deleted here may still come back from a fetch that started before
+                    self.gone &= {w["name"] for w in items}
+                    self.lists = [w for w in items if w["name"] not in self.gone]
+                    last_lists = time.monotonic()
+                ents = self.current()
+                # futures roots (/NNQ) -> their front contract (None: none listed), in one request
+                roots = [e["symbol"] for e in ents
+                         if e["instrument-type"] == "Future" and orders.is_future_root(e["symbol"])]
+                got = orders.fronts(roots) if roots else {}
+                fronts = {r: got.get(r) for r in roots}
+                # a root is quoted at its front contract; its tick size is the contract's
+                quotes = fetch_quotes([{"symbol": f.symbol, "instrument-type": "Future"}
+                                       if (f := fronts.get(e["symbol"])) else e for e in ents
+                                       if not (e["symbol"] in fronts and fronts[e["symbol"]] is None)])
+                for root, f in fronts.items():
+                    quotes[root] = quotes.get(f.symbol) if f else None
+                    if f:
+                        self.insts[root] = f
+                self.fronts, self.quotes = fronts, quotes
+                for e in ents:  # tick sizes, once per symbol (orders caches them)
+                    if e["symbol"] not in self.insts and e["instrument-type"] in ("Equity", "Future"):
+                        try:
+                            self.insts[e["symbol"]] = orders.typed(e["instrument-type"], e["symbol"])
+                        except LookupError:
+                            self.insts[e["symbol"]] = None
+                self.ok_at, self.failed = time.time(), False
+                self.dirty = True  # the rows are complete: draw them before fetching earnings
+                stocks = {e["symbol"] for e in ents if e["instrument-type"] == "Equity"}
+                since = time.monotonic() - last_earn  # (after a failure, new symbols retry once a minute)
+                if stocks and (since >= EARNINGS_EVERY or stocks - set(self.earnings)
+                               and (self.earn_err is None or since >= 60)):
+                    try:
+                        self.fetch_earnings(stocks)
+                        self.earn_err = None
+                    except Exception as e:  # keep the last dates; the marks dim, the board says why
+                        self.earn_err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
+                    last_earn = time.monotonic()
+            except Exception as e:  # network / API: keep the last values, show the failure
+                self.failed = True
+                self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
+            self.dirty = True
+            self.wake.wait(QUOTE_EVERY)
+            self.wake.clear()
+
+    def fetch_earnings(self, stocks):
+        """Expected earnings report dates of the list's stocks (tastytrade market-metrics)."""
+        if self.cal is None:
+            self.cal = Calendar("equity", load_holidays(access_token()))
+        got, syms = {}, sorted(stocks)
+        for i in range(0, len(syms), CHUNK):
+            q = urllib.parse.quote(",".join(syms[i:i + CHUNK]), safe=",/")
+            for it in request("GET", f"/market-metrics?symbols={q}", access_token())["data"]["items"]:
+                er = it.get("earnings") or {}
+                got[it["symbol"]] = (er.get("expected-report-date"), er.get("time-of-day")) if er.get("visible") else (None, None)
+        self.earnings = {**{s: (None, None) for s in syms}, **got}
+
+    def earnings_mark(self, sym):
+        """True if the regular session now open (or else the next) is sym's last before its
+        earnings report."""
+        d, tod = self.earnings.get(sym, (None, None))
+        return bool(d and self.cal and earnings_session(d, tod, self.cal, time.time() * 1000))
+
+    def run_edit(self, label, work):
+        """work() (writes to the account) in a thread, then the lists are re-read; errors flash."""
+        def go():
+            try:
+                work()
+                self.reload = True
+            except Exception as e:
+                self.msgs.append(f"{label}: " + (getattr(e, "reasons", None) and e.reasons() or str(e)))
+            self.busy.discard(label)
+            self.wake.set()
+            self.dirty = True
+        self.busy.add(label)
+        self.dirty = True
+        threading.Thread(target=go, daemon=True).start()
+
+    # ---- edits ----
+    def add(self, raw):
+        name = self.list
+        if not name:
+            self.box.failed("no list: make one with new…")
+            return
+
+        def work():
+            sym = raw.strip().upper()
+            if not sym.startswith((".", "/")) and symbol_kind(sym, access_token()) == "index":
+                e = {"symbol": sym, "instrument-type": "Index"}  # VIX, SPX: quotes only, no orders
+            else:
+                inst = orders.instrument(raw)  # stocks, futures contracts (/MES -> /MESZ6), options
+                if inst.type == "Future":  # futures: the root (/NNQ), shown at its front contract
+                    e = {"symbol": orders.future_root(inst.symbol) or inst.symbol, "instrument-type": "Future"}
+                else:
+                    e = {"symbol": inst.symbol, "instrument-type": inst.type}
+                    self.insts[inst.symbol] = inst
+            return edit_list(name, lambda es: es if any(x["symbol"] == e["symbol"] for x in es) else es + [e])
+        self.box.show("")
+        self.run_edit(f"add {raw.upper()}", work)
+
+    def delete(self, sym):
+        name = self.list
+        self.run_edit(f"delete {sym}", lambda: edit_list(name, lambda es: [x for x in es if x["symbol"] != sym]))
+
+    def move(self, sym, gap):
+        """Move sym to gap (0: first ... n: last, in the shown order): shown at once, written
+        to the account (re-read first: sym goes before the symbol it now precedes here, so
+        edits made elsewhere are kept). A failure puts the old order back."""
+        order = [e["symbol"] for e in self.current()]
+        i = order.index(sym)
+        if gap in (i, i + 1):
+            return
+        new = order[:]
+        new.insert(gap, sym)
+        del new[i if gap > i else i + 1]
+        before = new[new.index(sym) + 1] if new[-1] != sym else None
+        name = self.list
+        m = self.moved = {"list": name, "order": new, "done": None}
+
+        def change(es):
+            x = next((e for e in es if e["symbol"] == sym), None)
+            if x is None:  # deleted elsewhere meanwhile
+                return es
+            es = [e for e in es if e is not x]
+            at = next((k for k, e in enumerate(es) if e["symbol"] == before), len(es))
+            return es[:at] + [x] + es[at:]
+
+        def work():
+            try:
+                edit_list(name, change)
+                m["done"] = time.time()
+            except Exception:
+                if self.moved is m:
+                    self.moved = None
+                raise
+        self.dirty = True
+        self.run_edit(f"move {sym}", work)
+
+    # ---- press, hold, drag ----
+    def press_row(self, e, sym, click):
+        """A press on a row (its squares and x too): a click on release, or held still for
+        HOLD_MS, the row is picked up to drag."""
+        self.cancel_press()
+        self.press = {"sym": sym, "click": click, "x": e.x, "y": e.y,
+                      "job": self.cv.after(HOLD_MS, self.start_drag)}
+
+    def cancel_press(self):
+        if self.press and self.press["job"]:
+            self.cv.after_cancel(self.press["job"])
+        self.press = None
+
+    def start_drag(self):
+        p = self.press
+        if not p or self.list is None or any(b.startswith("move ") for b in self.busy):
+            self.press = None
+            return
+        p["job"] = None
+        order = [e["symbol"] for e in self.current()]
+        if p["sym"] not in order:
+            self.press = None
+            return
+        self.drag = {"sym": p["sym"], "gap": order.index(p["sym"]), "y": p["y"]}
+        self.hover = None
+        self.draw()
+        self.autoscroll()
+
+    def gap_at(self, y):
+        n = len(self.current())
+        return max(0, min(n, round((y + self.top) / self.rh - 1)))  # (row 0: the header)
+
+    def on_motion(self, e):
+        p = self.press
+        if self.drag:
+            self.drag["y"] = e.y
+            gap = self.gap_at(e.y)
+            if gap != self.drag["gap"]:
+                self.drag["gap"] = gap
+                self.draw()
+        elif p and p["job"] and (abs(e.x - p["x"]) > HOLD_SLOP or abs(e.y - p["y"]) > HOLD_SLOP):
+            self.cancel_press()  # moved before the hold: neither a click nor a drag
+
+    def autoscroll(self):
+        """While dragging with the pointer at the top / bottom edge, the list scrolls."""
+        d = self.drag
+        if not d:
+            return
+        h = self.cv.winfo_height()
+        step = -self.rh if d["y"] < self.rh else self.rh if d["y"] > h - self.rh / 2 else 0
+        if step:
+            self.pos += step
+            self.draw()
+            d["gap"] = self.gap_at(d["y"])
+            self.draw()
+        self.cv.after(120, self.autoscroll)
+
+    def on_release(self, e):
+        d, p = self.drag, self.press
+        self.drag, self.press = None, None
+        if d:
+            self.move(d["sym"], d["gap"])
+            self.draw()
+        elif p and p["job"]:
+            self.cv.after_cancel(p["job"])
+            if p["click"]:
+                p["click"]()
+
+    def pick_list(self, v):
+        if v is NEW:
+            self.dd.set(self.list)
+            self.dd.pack_forget()
+            self.name_var.set("")
+            self.name_box.pack(side="left", padx=(0, 12), ipady=3, before=self.box.entry.box)
+            self.name_box.focus_set()
+            return
+        if v is DELETE:
+            self.dd.set(self.list)
+            if self.list:
+                self.confirm_l.configure(text=f"delete {self.list}?")
+                self.dd.pack_forget()
+                self.box.entry.box.pack_forget()
+                self.confirm.pack(side="left", fill="both", expand=True)
+            return
+        self.show_list(v)
+
+    def end_confirm(self):
+        self.confirm.pack_forget()
+        self.dd.pack(side="left", padx=(0, 12), fill="y")
+        self.box.pack(side="left", ipady=3)
+
+    def delete_list(self):
+        """Confirmed: delete the shown list from the account; the next list shows."""
+        name = self.list
+        self.end_confirm()
+        if not name:
+            return
+        self.gone.add(name)
+        self.lists = [w for w in self.lists or [] if w["name"] != name]  # gone here at once
+        self.list = None  # tick() shows the first list left
+
+        def work():
+            try:
+                return request("DELETE", wl_path(name), access_token())
+            except Exception:
+                self.gone.discard(name)  # still there: show it again
+                raise
+        self.run_edit(f"delete list {name}", work)
+
+    def show_list(self, name):
+        self.list, self.top, self.pos, self.quotes = name, 0, 0.0, {}
+        self.dd.set(name)
+        link.report(list=name)
+        self.wake.set()
+        self.dirty = True
+
+    def end_new(self):
+        self.name_box.box.pack_forget()
+        self.dd.pack(side="left", padx=(0, 12), fill="y", before=self.box.entry.box)
+        self.cv.focus_set()
+
+    def create_list(self):
+        name = self.name_var.get().strip()
+        self.end_new()
+        if not name:
+            return
+        if any(w["name"] == name for w in self.lists or []):
+            self.show_list(name)
+            return
+
+        def work():
+            body = {"name": name, "watchlist-entries": []}
+            return request("POST", "/watchlists", access_token(), body=body)["data"]
+        self.run_edit(f"new list {name}", work)
+        self.show_list(name)
+
+    # ---- drawing ----
+    def on_scroll(self, e):
+        if not e.delta:
+            return
+        self.pos -= e.delta * SCROLL_PT
+        self.draw()
+
+    def draw(self):
+        cv = self.cv
+        cv.delete("all")
+        w, h = cv.winfo_width(), cv.winfo_height()
+        names = [x["name"] for x in self.lists or []]
+        self.dd.choices = ([(n, n) for n in names] + [(NEW, "new…")]
+                           + ([(DELETE, f"delete {self.list}…")] if self.list in names else []))
+        self.dd.set(self.list)
+        if self.lists is None:
+            return
+        if self.list not in names:
+            msg = "no watchlists: make one with new…" if not names else "pick a list"
+            if self.list and any(b.startswith("new list") for b in self.busy):
+                msg = "creating…"
+            cv.create_text(PAD, self.rh / 2, text=msg, anchor="w", font=self.font, fill=ui.DIM)
+            return
+        ents = self.current()
+        if not ents:
+            cv.create_text(PAD, self.rh / 2, text="no symbols", anchor="w", font=self.font, fill=ui.DIM)
+            return
+        avail = (w - 2 * PAD) // self.cw - GAP * (len(HEAD) + 1) - SQ_CHARS - X_CHARS
+        widths = fit(MAX_CHARS, MIN_CHARS, avail)
+        lines = [(HEAD, None, False, None)]
+        for e in ents:
+            cells, chg, halted = row(e, self.quotes.get(e["symbol"]), self.insts.get(e["symbol"]))
+            lines.append((cells, chg, halted, e["symbol"]))
+        self.pos, self.top = ui.scroll_rows(self.pos, self.rh, len(lines) * self.rh, h, self.top)
+        for k, (cells, chg, halted, sym) in enumerate(lines):
+            y = k * self.rh - self.top
+            if y + self.rh < 0 or y > h:
+                continue
+            x, ym, tag = PAD, y + self.rh / 2, f"row{k}"
+            if k:
+                rect = cv.create_rectangle(0, y, w, y + self.rh, fill=ui.BG, outline="", tags=tag)
+            for i, (text, n) in enumerate(zip(cells, widths)):
+                fg = ui.DIM if not k else ui.FG
+                if k and i == 2 and chg:  # the change: green up, red down
+                    fg = ui.DN if chg < 0 else ui.UP
+                if k and i == 3 and (chg or halted):  # %: the same; "halted" in red
+                    fg = ui.DN if halted or chg < 0 else ui.UP
+                if k and i and self.stale:  # old values: dim, not current-looking
+                    fg = ui.DIM
+                right = i in RIGHT
+                if i == 0:  # the symbol column: the symbol, then " E" (earnings) at its end
+                    if k and self.earnings_mark(sym):
+                        ex = x + (n - 1) * self.cw
+                        cv.create_rectangle(ex, y + 1, ex + self.cw, y + self.rh - 1, outline="",
+                                            fill=ui.SEL_BG, tags=tag)
+                        cv.create_text(ex, ym, text="E", anchor="w", font=self.font,
+                                       fill=ui.DIM if self.earn_err else ui.HI, tags=tag)
+                    n -= E_CHARS
+                f = self.fronts.get(sym) if k and i == 0 else None
+                if f and f.symbol.startswith(text) and len(f.symbol) <= n:  # a root: /NNQ, then Z6 dim
+                    cv.create_text(x, ym, text=text, anchor="w", font=self.font, fill=fg, tags=tag)
+                    cv.create_text(x + len(text) * self.cw, ym, text=f.symbol[len(text):], anchor="w",
+                                   font=self.font, fill=ui.DIM, tags=tag)
+                else:
+                    cv.create_text(x + n * self.cw if right else x, ym, text=clip(text, n),
+                                   anchor="e" if right else "w", font=self.font, fill=fg, tags=tag)
+                x += (n + (E_CHARS if i == 0 else 0) + GAP) * self.cw
+            if not k:
+                continue
+            texts = {i: cv.itemcget(i, "fill") for i in cv.find_withtag(tag)
+                     if i != rect and cv.type(i) == "text"}
+            squares = {}
+            for j, g in enumerate(ui.GROUP_COLORS):  # a square per link group: give it the symbol
+                gt, gx = f"g{k}_{g}", x + 2 * j * self.cw
+                squares[g] = cv.create_rectangle(gx - self.cw / 2, y, gx + 1.5 * self.cw, y + self.rh,
+                                                 fill=ui.BG, outline="", tags=gt)
+                cv.create_text(gx, ym, text="■", anchor="w", font=self.font, fill=ui.GROUP_COLORS[g], tags=gt)
+                self.hoverable(gt, sym, g, rect, texts, squares, lambda s=sym, g_=g: self.select(s, g_))
+            x += (SQ_CHARS + GAP) * self.cw
+            if f"delete {sym}" not in self.busy:
+                xt = f"x{k}"
+                cv.create_text(x, ym, text="x", anchor="w", font=self.font, fill=ui.DN, tags=xt)
+                self.hoverable(xt, sym, "x", rect, texts, squares, lambda s=sym: self.delete(s))
+            self.hoverable(tag, sym, None, rect, texts, squares, lambda s=sym: self.select(s))
+            if self.drag and self.drag["sym"] == sym:  # the held row: highlighted as selected text
+                cv.itemconfigure(rect, fill=ui.SEL_BG)
+                for sq in squares.values():
+                    cv.itemconfigure(sq, fill=ui.SEL_BG)
+                for i in texts:
+                    if cv.itemcget(i, "fill") == ui.FG:
+                        cv.itemconfigure(i, fill=ui.HI)
+        if self.drag:  # where it will go: a line between the rows
+            ly = (self.drag["gap"] + 1) * self.rh - self.top
+            cv.create_line(0, ly, w, ly, fill=ui.HI, width=2)
+
+    def hoverable(self, tag, sym, part, rect, texts, squares, on_click):
+        """Row hover (as ui.clickable_row) over the whole row: its background, its squares'
+        backgrounds and its text brightened, whether the pointer is on the row, a group square
+        or x; the square under the pointer is highlighted as selected text. part: None (the
+        row), a group, or "x"."""
+        cv = self.cv
+
+        def paint():
+            on = self.hover is not None and self.hover[0] == sym
+            cv.itemconfigure(rect, fill=ui.HOVER if on else ui.BG)
+            for i, fg in texts.items():  # plain text brightens; colored text keeps its color
+                cv.itemconfigure(i, fill=ui.HI if on and fg == ui.FG else fg)
+            for g, sq in squares.items():
+                cv.itemconfigure(sq, fill=ui.SEL_BG if self.hover == (sym, g) else ui.HOVER if on else ui.BG)
+
+        def enter(e):
+            if self.drag:  # (dragging: rows don't light up under the pointer)
+                return
+            self.hover = (sym, part)
+            paint()
+
+        def leave(e):
+            if self.hover == (sym, part):
+                self.hover = None
+            paint()
+        cv.tag_bind(tag, "<Enter>", enter)
+        cv.tag_bind(tag, "<Leave>", leave)
+        cv.tag_bind(tag, "<Button-1>", lambda e: self.press_row(e, sym, on_click))  # (click on release)
+        if not self.drag:
+            paint()  # a redraw under the pointer keeps the highlight
+
+    def select(self, sym, group=None):
+        """A row click: the watchlist's link group takes the symbol (ungrouped: every ungrouped
+        widget); a group square: that group."""
+        def done(r):
+            if not r.get("ok"):
+                self.flash(r.get("error", "failed"))
+        f = self.fronts.get(sym)
+        msg = {"op": "link_symbol", "symbol": f.symbol if f else sym}  # a futures root: its contract
+        if group is not None:
+            msg["group"] = group
+        else:  # a row: every ungrouped trade window too (none: one opens beside this window)
+            msg.update(trade=True, free=True)
+        link.request(msg, done)
+
+    def flash(self, text):
+        """A failed action: the reason drops down under the top row until the next click / key."""
+        ui.drop_note(self.bar, self.font, text)
+
+    # ---- main session ----
+    def set_group(self, group):
+        self.gbtn.set(group)
+        link.report(group=self.gbtn.group)
+
+
+    def tick(self):
+        for m in link.poll():
+            op = m.get("op")
+            if op == "close":
+                self.root.destroy()
+                return
+            if op == "raise":
+                ui.raise_windows(m.get("below"))
+            elif op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
+                self.set_group(m["group"])
+        while self.msgs:
+            self.flash(self.msgs.pop(0))
+        if not self.ok_at:
+            link.health("quotes", f"watchlist: {self.err}" if self.failed else None)
+        else:
+            stale = self.failed or time.time() - self.ok_at > STALE_S
+            link.health("quotes", f"watchlist: {self.err if self.failed else 'no update'}" if stale else None)
+            if stale != self.stale:
+                self.stale, self.dirty = stale, True
+        link.health("earnings", f"watchlist earnings dates: {self.earn_err}" if self.earn_err else None)
+        if self.list is None and self.lists:  # first run: the first list
+            self.show_list(self.lists[0]["name"])
+        if self.dirty:
+            self.dirty = False
+            self.draw()
+        self.root.after(200, self.tick)
+
+
+def main():
+    global link
+    wid, a = parse_args(lambda p: None)
+    st = a.state if wid is not None else {}
+    link = Link(wid)
+    root = tk.Tk()
+    root.title("watchlist")
+    setup_window(root, link, st.get("geometry"), cells=DEFAULT_CELLS)
+    w = Watchlist(root, st)
+    link.report(group=w.gbtn.group)
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

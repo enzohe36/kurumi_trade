@@ -1,0 +1,870 @@
+"""Main session: the single dock-icon process of kurumi_trade.
+
+- Shows only the widget adder. Each widget runs in its own process (no dock icon); closing
+  its window ends the process and frees its memory.
+- Services (SERVICES) are processes that run for the whole session, restarted if they exit.
+- Owns the session temp dir shared by all its processes (e.g. candle history read by several
+  charts); the dir is removed when the session ends.
+- Keeps widget link groups in sync: a symbol picked in one widget of a group is sent to the
+  others.
+- Saves the layout (open widgets, their state and window geometry) to data/layout.json and
+  reopens it on the next start.
+- Places and cancels orders (op "order" / "cancel"). While a widget wants them, polls the
+  account's orders of today (orders.OrderFeed) and pushes them on every change.
+- Listens on paths.CONTROL_SOCK for control requests (client.py), one JSON object per line.
+
+Run: python3 -m kurumi_trade
+"""
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+
+from .quotes import QuoteFeed
+from . import ipc, orders, ui
+from .api import ApiError
+from .paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, ROOT, RUN_DIR
+from .widgets import WIDGETS
+from .widgets.symbolbox import SYMBOL_CHARS
+
+LAYOUT_FILE = DATA_DIR / "layout.json"
+SERVICES = {}  # name -> module run for the whole session (e.g. an order monitor); none yet
+
+
+class Widget:
+    def __init__(self, kind, state):
+        self.kind, self.state = kind, state
+        self.proc = None    # Popen
+        self.conn = None    # ipc.Connection once the process has said hello
+        self.joined = True  # next report with a group counts as joining it
+        self.want = set()   # pushed updates it asked for in hello, e.g. {"orders"}
+        self.started = time.monotonic()
+        self.alive = None   # monotonic time of its last heartbeat (its window loop runs)
+        self.problems = {}  # what it reports as not working: key -> message
+
+
+ADDER_CELLS = (7, 7)  # a new controller's size in grid cells (title bar included)
+GRACE_S = 10     # a problem shows once it has lasted this long (reconnects, loads are brief)
+SILENT_S = 15    # no heartbeat for this long: "not responding"
+UNSURE_S = 5     # an order / cancel request without an answer stays a problem until the orders
+                 # have loaded this long after it (then the orders list shows what happened)
+
+
+class Session:
+    """Widget/service bookkeeping and request handling. spawn(module, args) -> Popen-like."""
+
+    def __init__(self, spawn):
+        self.spawn = spawn
+        self.lock = threading.RLock()
+        self.widgets = {}   # id -> Widget
+        self.services = {}  # name -> Popen
+        self.groups = {}    # group -> symbol last selected in it
+        self.next_id = 1
+        self.adder_geometry = None
+        self.locked = False  # layout lock: no widget added, closed or resized
+        self.quitting = False
+        self.refreshing = False  # refresh(): widget processes are restarting (reap waits)
+        self.dir = None          # the session temp dir (main sets it)
+        self.ui = queue.Queue()  # requests for the Tk thread: "show", "quit"
+        self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto)  # polled from main()
+        self.quotes = QuoteFeed()  # live bid / ask for auto mid (connects on first use)
+        self.auto = {}      # "auto-N" -> orders.AutoMid (this session's auto-mid orders)
+        self.unsure = {}    # key -> (problem, time.time()): order requests with an unknown outcome
+        self.unsure_n = 0
+        self.seen = {}      # problem key -> (message, monotonic first seen, wall clock first seen)
+        self.next_auto = 1
+
+    # ---- widgets ----
+    def open(self, kind, front=False, **state):
+        """Start a widget. front: the user just asked for it (the adder, a click, the open op):
+        its window comes in front of the controller and every other window. Restored ones
+        don't (a restart shouldn't shuffle the windows)."""
+        if kind not in WIDGETS:
+            raise ValueError(f"unknown widget kind {kind!r}; one of {sorted(WIDGETS)}")
+        st = {**WIDGETS[kind], **{k: v for k, v in state.items() if v is not None}}
+        with self.lock:
+            wid, self.next_id = self.next_id, self.next_id + 1
+            w = self.widgets[wid] = Widget(kind, st)
+            w.proc = self.spawn(f"kurumi_trade.widgets.{kind}",
+                                ["--id", str(wid), "--state", json.dumps(st)] + (["--front"] if front else []))
+            w.state.pop("beside", None)  # (where a new window goes first; not part of the layout)
+        self.save()
+        return wid
+
+    def refresh(self, wait=5.0):
+        """Start over from fresh data, keeping the layout: every widget process closes and the
+        same widget (id, state, geometry) starts again, after the session's temp data (cached
+        candles etc.) is deleted and the session's own caches (instruments, option chains) are
+        cleared. Works while locked (the layout doesn't change). Auto-mid runs and the order
+        feed keep going."""
+        with self.lock:
+            if self.refreshing:
+                raise ValueError("a refresh is already running")
+            self.refreshing = True
+            old = {i: w for i, w in self.widgets.items() if w.proc}
+        try:
+            for w in old.values():
+                if w.conn:
+                    w.conn.send({"op": "close"})  # widgets flush their data and exit
+            end = time.monotonic() + wait
+            for w in old.values():
+                while w.proc.poll() is None and time.monotonic() < end:
+                    time.sleep(0.05)
+                if w.proc.poll() is None:
+                    w.proc.terminate()
+            for w in old.values():
+                try:
+                    w.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    w.proc.kill()
+                    w.proc.wait()
+            if self.dir:
+                for f in self.dir.iterdir():
+                    shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
+            orders.clear_caches()
+            with self.lock:
+                for i, w in old.items():
+                    if self.widgets.get(i) is w:
+                        st = {k: v for k, v in w.state.items() if k != "form"}
+                        w.conn, w.alive, w.problems, w.joined = None, None, {}, True
+                        w.started = time.monotonic()
+                        w.proc = self.spawn(f"kurumi_trade.widgets.{w.kind}",
+                                            ["--id", str(i), "--state", json.dumps(st)])
+            self.feed.refresh()
+        finally:
+            with self.lock:
+                self.refreshing = False
+        return sorted(old)
+
+    def set_locked(self, locked):
+        """Lock / unlock the layout: widgets lose their close button and resize handle, link
+        groups can't change, the adder can't add, and the open / close ops are refused."""
+        with self.lock:
+            self.locked = bool(locked)
+            for w in self.widgets.values():
+                if w.conn:
+                    w.conn.send({"op": "lock", "locked": self.locked})
+        self.ui.put(("lock", self.locked))  # the adder, on the Tk thread
+        self.save()
+
+    def trade_symbol(self, symbol, open_new=False, form=None):
+        """Every ungrouped trade window switches to symbol and resets its form to the defaults
+        (even if it already shows symbol). open_new: with no ungrouped trade window, open one
+        on symbol (not while the layout is locked). form: values the trade windows fill in after
+        the reset (quantity, type, tif, price, stop). Returns the ids that show it."""
+        with self.lock:
+            free = [i for i, w in self.widgets.items() if w.kind == "trade" and not w.state.get("group")]
+            ids = [i for i in free if self.widgets[i].conn]
+            for i in ids:
+                self.widgets[i].conn.send({"op": "set", "symbol": symbol, "reset": True,  # fresh form
+                                           **({"form": form} if form else {})})
+            if free or not open_new:  # (one still starting counts: don't open a second)
+                return ids
+            if self.locked:
+                raise ValueError("no ungrouped trade window, and the layout is locked")
+        return [self.open("trade", front=True, symbol=symbol, group=None, **({"form": form} if form else {}))]
+
+    def link_symbol(self, wid, symbol, sync=True, trade=False, form=None, group=None, free=False):
+        """Widget wid chose symbol.
+        sync (a watchlist / portfolio / option chain row click): its link group takes the
+        symbol; group: that group instead (a watchlist's group squares). Charts, options and
+        trade windows there switch (trade windows: form reset to the defaults). Ungrouped:
+        nothing (ungrouped widgets neither take nor give symbols).
+        trade (the exceptions): the trade windows of wid's group take it (form reset, then
+        form: an orders row's order); ungrouped, or none in the group (a chart's trade button):
+        every ungrouped trade window. free (a portfolio, watchlist, option chain or orders row):
+        every ungrouped trade window, whatever wid's group (its own group's synced above). With
+        no ungrouped one to take it, a new ungrouped one opens beside wid (not while the layout
+        is locked). Returns the ids that show it."""
+        if group is not None and group not in ui.GROUP_COLORS:
+            raise ValueError(f"no link group {group!r}")
+        sent = []
+        with self.lock:
+            w = self.widgets.get(wid)
+            if not w:
+                raise ValueError(f"no widget {wid}")
+            g = group if group is not None else w.state.get("group")
+            if sync and g:
+                if "symbol" in WIDGETS.get(w.kind, {}):
+                    w.state["symbol"] = symbol
+                self.groups[g] = symbol
+                for i, o in self.widgets.items():
+                    if i != wid and o.conn and o.state.get("group") == g and "symbol" in WIDGETS.get(o.kind, {}):
+                        o.conn.send({"op": "set", "symbol": symbol, **({"reset": True} if o.kind == "trade" else {})})
+                        sent.append(i)
+            if not trade:
+                self.save()
+                return sent
+            g = w.state.get("group") if "group" in WIDGETS.get(w.kind, {}) else None
+            trades = [i for i, o in self.widgets.items()
+                      if g and not free and o.kind == "trade" and o.state.get("group") == g]
+            if not trades:  # ungrouped, or none in the group: the ungrouped ones
+                trades = [i for i, o in self.widgets.items() if o.kind == "trade" and o.state.get("group") is None]
+            for i in trades:  # (one still starting counts: don't open a second)
+                if self.widgets[i].conn and not (i in sent and not form):  # (synced already: reset)
+                    self.widgets[i].conn.send({"op": "set", "symbol": symbol, "reset": True,
+                                               **({"form": form} if form else {})})
+                    sent.append(i)
+            if trades:
+                self.save()
+                return sent
+            if self.locked:
+                raise ValueError("no trade window to take it, and the layout is locked")
+            beside = w.state.get("geometry")
+        return sent + [self.open("trade", front=True, symbol=symbol, group=None, beside=beside,
+                                 **({"form": form} if form else {}))]
+
+    def raise_all(self, origin, below):
+        """A session window was activated: bring all the others forward, directly below it
+        (window number `below`), without activating them. origin: widget id, None = the adder."""
+        with self.lock:
+            for i, w in self.widgets.items():
+                if i != origin and w.conn:
+                    w.conn.send({"op": "raise", "below": below})
+        if origin is not None:
+            self.ui.put(("raise", below))  # the adder window, on the Tk thread
+
+    def send(self, wid, msg):
+        w = self.widgets.get(wid)
+        if not w:
+            return {"ok": False, "error": f"no widget {wid}"}
+        if not w.conn:
+            return {"ok": False, "error": f"widget {wid} is still starting"}
+        w.conn.send(msg)
+        return {"ok": True}
+
+    def wants_orders(self):
+        with self.lock:
+            return any("orders" in w.want and w.conn for w in self.widgets.values())
+
+    def push_orders(self, items):
+        with self.lock:
+            for w in self.widgets.values():
+                if "orders" in w.want and w.conn:
+                    w.conn.send({"op": "orders", "orders": items})
+
+    # ---- orders ----
+    def order(self, msg):
+        """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES,
+        /MESZ6), side (buy|sell),
+        quantity, type, tif, price, stop. Returns the API reply (order, buying-power-effect,
+        fee-calculation, order-costs, warnings)."""
+        try:
+            inst = orders.instrument(msg["symbol"])
+        except LookupError as e:
+            raise ValueError(str(e)) from None
+        held, _ = orders.position(inst)
+        if msg.get("type") == orders.AUTO_MID:
+            return self.start_auto(inst, msg, held)
+        body = orders.build(inst, msg.get("side"), msg.get("quantity"), msg.get("type", "Limit"),
+                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held)
+        if msg.get("dry_run"):
+            return {"ok": True, "dry_run": True, **orders.preview(body)}
+        what = f"{msg.get('side')} {msg.get('quantity')} {inst.symbol}"
+        data = self.unanswered(lambda: orders.place(body), f"order {what}: no answer from the broker; "
+                                                           "it may have been placed: check orders")
+        self.feed.refresh()
+        return {"ok": True, **data}
+
+    def unanswered(self, call, problem):
+        """call() an order request. If it fails without a definitive answer (network error,
+        timeout, HTTP 5xx: the broker may have acted on it), problem goes on the controller
+        board at once and stays until the orders have loaded UNSURE_S after it (the orders list
+        then shows the truth); the error still goes back to the caller. A rejection (HTTP 4xx)
+        is an answer: not a problem."""
+        try:
+            return call()
+        except (OSError, ApiError) as e:
+            if isinstance(e, ApiError) and e.status < 500:
+                raise
+            t0 = time.time()
+            with self.lock:
+                self.unsure_n += 1
+                key = f"unsure{self.unsure_n}"
+                self.unsure[key] = (problem, t0)
+
+            def settle():  # poll the orders (also with no orders widget open) until they load
+                while not self.quitting:
+                    time.sleep(1.0)
+                    if time.time() < t0 + UNSURE_S:
+                        continue
+                    self.feed.refresh()
+                    if self.feed.ok_at >= t0 + UNSURE_S:
+                        with self.lock:
+                            self.unsure.pop(key, None)
+                        return
+            threading.Thread(target=settle, daemon=True).start()
+            raise
+
+    def start_auto(self, inst, msg, held):
+        """Auto mid: a background loop of mid-price limit orders until filled or cancelled."""
+        if msg.get("dry_run"):
+            raise ValueError("auto mid has no dry run")
+        with self.lock:
+            aid, self.next_auto = f"auto-{self.next_auto}", self.next_auto + 1
+        a = orders.AutoMid(aid, inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
+                           held, self.feed.refresh, quotes=self.quotes)
+        with self.lock:
+            self.auto[aid] = a
+        threading.Thread(target=a.run, daemon=True).start()
+        return {"ok": True, "auto": a.summary()}
+
+    def merge_auto(self, items):
+        """Show each auto-mid run as one row in place of the API orders it placed (rejected or
+        not). An order being placed right now is waited for (AutoMid.placing), so it can't slip
+        through as a row of its own."""
+        with self.lock:
+            autos = list(self.auto.values())
+        children = set()
+        for a in autos:
+            with a.placing:
+                children.update(a.children)
+        return [o for o in items if o["order_id"] not in children] + [a.summary() for a in autos]
+
+    def cancel(self, oid):
+        if isinstance(oid, str) and oid.startswith("auto-"):
+            a = self.auto.get(oid)
+            if not a:
+                raise ValueError(f"no order {oid}")
+            a.cancel()
+            return {"ok": True}
+        with self.lock:
+            run = next((a for a in self.auto.values() if a.status == "Working" and int(oid) in a.children), None)
+        if run:  # an auto-mid order: stop the run, or it would just place the next one
+            run.cancel()
+            self.feed.refresh()
+            return {"ok": True, "auto": run.id}
+        data = self.unanswered(lambda: orders.cancel(int(oid)), f"cancel #{oid}: no answer from the broker; "
+                                                                "the order may still be working: check orders")
+        self.feed.refresh()
+        return {"ok": True, "order": data}
+
+    def on_state(self, wid, new):
+        """A widget reported state changes; keep its link group on one symbol."""
+        with self.lock:
+            w = self.widgets.get(wid)
+            if not w:
+                return
+            g_old = w.state.get("group")
+            w.state.update(new)
+            g, sym = w.state.get("group"), w.state.get("symbol")
+            joined = "group" in new and (w.joined or g != g_old)
+            if "group" in new:
+                w.joined = False
+            if g and sym and ("symbol" in new or joined):  # (ungrouped widgets don't sync)
+                peers = [o for i, o in self.widgets.items()
+                         if i != wid and o.conn and o.state.get("group") == g and "symbol" in WIDGETS.get(o.kind, {})]
+                if joined and peers and self.groups.get(g) not in (None, sym):
+                    w.conn and w.conn.send({"op": "set", "symbol": self.groups[g]})  # adopt the group's
+                elif self.groups.get(g) != sym:
+                    self.groups[g] = sym
+                    for o in peers:
+                        o.conn.send({"op": "set", "symbol": sym})
+        self.save()
+
+    def reap(self):
+        """Drop widgets whose process ended (window closed); restart ended services."""
+        with self.lock:
+            if self.refreshing:  # their processes are being restarted, not closed
+                return
+            gone = [i for i, w in self.widgets.items() if w.proc and w.proc.poll() is not None]
+            for i in gone:
+                del self.widgets[i]
+            if not self.quitting:
+                for name, module in SERVICES.items():
+                    p = self.services.get(name)
+                    if p is None or p.poll() is not None:
+                        self.services[name] = self.spawn(module, [])
+        if gone:
+            self.save()
+
+    # ---- control requests (ipc threads) ----
+    def handle(self, conn, msg):
+        reply = self._handle(conn, msg)
+        if reply is not None and msg and msg.get("ref") is not None:  # a widget's request
+            reply = {**reply, "op": "reply", "ref": msg["ref"]}
+        return reply
+
+    def _handle(self, conn, msg):
+        if msg is None:  # disconnected
+            with self.lock:
+                for w in self.widgets.values():
+                    if w.conn is conn:
+                        w.conn = None
+            return None
+        op = msg.get("op")
+        try:
+            if op == "hello":  # a widget process connected
+                with self.lock:
+                    w = self.widgets.get(msg["id"])
+                    if w:
+                        w.conn, w.want = conn, set(msg.get("want", []))
+                if w and "orders" in w.want:
+                    conn.send({"op": "orders", "orders": self.feed.list()})
+                if w and self.locked:
+                    conn.send({"op": "lock", "locked": True})
+                return None
+            if op == "state":
+                self.on_state(msg["id"], msg["state"])
+                return None
+            if op == "alive":  # a widget's heartbeat
+                with self.lock:
+                    if (w := self.widgets.get(msg["id"])):
+                        w.alive = time.monotonic()
+                return None
+            if op == "health":  # a widget's active problems (all of them, replacing the last)
+                with self.lock:
+                    if (w := self.widgets.get(msg["id"])):
+                        w.problems = dict(msg.get("problems") or {})
+                return None
+            if op == "problems":
+                return {"ok": True, "problems": self.problems()}
+            if op == "activate":  # a widget the user just opened is on screen: activate it
+                w = self.widgets.get(msg.get("id"))
+                if w and w.proc:
+                    self.ui.put(("activate", (w.proc.pid, msg.get("below"))))  # on the Tk thread
+                return None
+            if op == "raise_all":  # a widget window was activated
+                self.raise_all(msg["id"], msg["below"])
+                return None
+            if op == "refresh":
+                return {"ok": True, "ids": self.refresh()}
+            if op == "ping":
+                return {"ok": True, "pid": os.getpid()}
+            if op == "list":
+                with self.lock:
+                    return {"ok": True, "widgets": [{"id": i, "kind": w.kind, "ready": w.conn is not None,
+                                                     **w.state} for i, w in self.widgets.items()]}
+            if op in ("open", "close") and self.locked:
+                return {"ok": False, "error": "layout is locked (lock locked=false to unlock)"}
+            if op == "set" and "group" in msg and self.locked:
+                return {"ok": False, "error": "layout is locked: groups can't change"}
+            if op == "trade_symbol":  # scripts / the client: the ungrouped trade windows (widgets use link_symbol)
+                return {"ok": True, "trade": self.trade_symbol(msg["symbol"], bool(msg.get("open")), msg.get("form"))}
+            if op == "link_symbol":
+                return {"ok": True, "ids": self.link_symbol(msg["id"], msg["symbol"], msg.get("sync", True),
+                                                            bool(msg.get("trade")), msg.get("form"), msg.get("group"),
+                                                            bool(msg.get("free")))}
+            if op == "lock":
+                self.set_locked(msg.get("locked", True))
+                return {"ok": True, "locked": self.locked}
+            if op == "open":
+                args = {k: v for k, v in msg.items() if k not in ("op", "kind", "front")}
+                return {"ok": True, "id": self.open(msg.get("kind", "chart"), front=True, **args)}
+            if op == "set":
+                return self.send(msg["id"], {"op": "set", **{k: v for k, v in msg.items() if k not in ("op", "id")}})
+            if op == "close":
+                return self.send(msg["id"], {"op": "close"})
+            if op == "order":
+                return self.order(msg)
+            if op == "cancel":
+                return self.cancel(msg["order_id"])
+            if op == "orders":
+                self.feed.refresh()
+                return {"ok": True, "orders": self.feed.list()}
+            if op in ("show", "quit"):
+                self.ui.put((op, None))
+                return {"ok": True}
+            return {"ok": False, "error": f"unknown op {op!r}"}
+        except ApiError as e:
+            return {"ok": False, "error": e.reasons()}
+        except OSError as e:
+            return {"ok": False, "error": f"network: {e}"}
+        except (KeyError, TypeError, ValueError) as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e)}
+
+    # ---- health ----
+    def problems(self, now=None):
+        """Active problems as copy-ready lines, oldest first: what widgets report (stale data,
+        feed errors), widgets not starting or not responding, the order feed failing. Each
+        shows once it has lasted GRACE_S and goes away when it clears."""
+        now = time.monotonic() if now is None else now
+        found = {}
+        with self.lock:
+            for i, w in self.widgets.items():
+                sym = w.state.get("symbol") or ""
+                who = f"{w.kind} #{i}" + (f" {sym}" if sym else "")
+                if w.conn is None and w.proc and w.proc.poll() is None and now - w.started > SILENT_S:
+                    found[f"{i}:start"] = f"{who}: not started"
+                elif w.conn is not None and now - (w.alive or w.started) > SILENT_S:
+                    found[f"{i}:alive"] = f"{who}: not responding"
+                for k, m in w.problems.items():
+                    found[f"{i}:{k}"] = f"{who}: {m}"
+            if self.feed.error and self.wants_orders():
+                found["feed"] = f"orders feed: {self.feed.error}"
+            now_too = {k for k in self.unsure}  # an order's unknown outcome: shown at once
+            found.update({k: m for k, (m, _) in self.unsure.items()})
+        # remember when each began (a changed message keeps its start)
+        self.seen = {k: (m, *self.seen[k][1:]) if k in self.seen else (m, now, time.time())
+                     for k, m in found.items()}
+        lines = [(t0, f"{time.strftime('%H:%M:%S', time.localtime(wall))} {m}")
+                 for k, (m, t0, wall) in self.seen.items() if now - t0 >= GRACE_S or k in now_too]
+        return [line for _, line in sorted(lines)]
+
+    # ---- layout ----
+    def save(self):
+        with self.lock:  # held while writing: saves come from ipc threads and the Tk thread
+            if self.quitting:
+                return
+            data = {"adder": self.adder_geometry, "locked": self.locked,
+                    "widgets": [{"kind": w.kind, "state": w.state} for w in self.widgets.values()]}
+            DATA_DIR.mkdir(exist_ok=True)
+            tmp = LAYOUT_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1))
+            tmp.replace(LAYOUT_FILE)
+
+    def restore(self):
+        try:
+            data = json.loads(LAYOUT_FILE.read_text())
+        except (OSError, ValueError):
+            return
+        self.adder_geometry = data.get("adder")
+        self.locked = bool(data.get("locked", False))
+        self.ui.put(("lock", self.locked))
+        for w in data.get("widgets", []):
+            if w.get("kind") in WIDGETS:
+                self.open(w["kind"], **w.get("state", {}))
+
+    def shutdown(self, wait=3.0):
+        """Save the layout, then close every widget and stop services. Auto-mid orders stop
+        (their live order is cancelled)."""
+        self.save()
+        for a in list(self.auto.values()):
+            a.cancel()
+        with self.lock:
+            self.quitting = True
+            procs = [w.proc for w in self.widgets.values() if w.proc] + list(self.services.values())
+            for w in self.widgets.values():
+                if w.conn:
+                    w.conn.send({"op": "close"})  # widgets flush their data and exit
+        end = time.monotonic() + wait
+        for p in procs:
+            try:
+                p.wait(max(0.1, end - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                p.terminate()
+
+
+class GridBackdrop:
+    """The snapping grid (ui.GRID_CELLS x GRID_CELLS over the usable screen, cells numbered
+    (x,y) from (1,1)) drawn on the desktop: a borderless, see-through, click-through window
+    behind every app window. Shown while the layout is unlocked."""
+    TITLE = "kurumi grid"
+
+    def __init__(self, root):
+        self.root, self.win = root, None
+
+    def show(self, on):
+        if on and self.win is None:
+            self.win = self.make()
+        elif not on and self.win is not None:
+            self.win.destroy()
+            self.win = None
+
+    def make(self):
+        left, top, w, h = ui.screen_area(self.root)
+        t = tk.Toplevel(self.root)
+        t.title(self.TITLE)
+        t.overrideredirect(True)  # no title bar
+        t.geometry(f"{round(w)}x{round(h)}+{round(left)}+{round(top)}")
+        t.wm_attributes("-transparent", True)
+        t.configure(bg="systemTransparent")
+        cv = tk.Canvas(t, bg="systemTransparent", highlightthickness=0, width=round(w), height=round(h))
+        cv.pack(fill="both", expand=True)
+        n = ui.GRID_CELLS
+        for i in range(n + 1):  # the same lines GridSnap snaps to
+            x = min(round(i * w / n), round(w) - 1)
+            y = min(round(i * h / n), round(h) - 1)
+            cv.create_line(x, 0, x, h, fill=ui.DIM)
+            cv.create_line(0, y, w, y, fill=ui.DIM)
+        # every cell numbered (x,y) from (1,1) at the top left
+        font, cw, ch = ui.pick_font(10), w / n, h / n
+        for i in range(n):
+            for j in range(n):
+                cv.create_text((i + 0.5) * cw, (j + 0.5) * ch, text=f"({i + 1},{j + 1})", fill=ui.DIM, font=font)
+        t.after(50, lambda: ui.make_backdrop(self.TITLE))
+        return t
+
+
+class AdderWindow:
+    """The session's only window: the add-widget box ("+ widget", ▾; as wide as a symbol box)
+    at the left, lock and refresh (restart every widget on fresh data) at the right, and the
+    problems board under them. Resizable, snapping to the grid like the widgets; the content
+    never changes its size: the widget kinds drop down over the board (as few rows as fit, the
+    trackpad scrolls them), and the board scrolls when there are more problems than fit.
+    New: ADDER_CELLS grid cells (wider if the top row needs it)."""
+
+    def __init__(self, root, session):
+        self.root, self.s = root, session
+        root.title("kurumi trade")
+        root.configure(bg=ui.BG)
+        icon = ASSETS_DIR / "icon.png"
+        if icon.exists():
+            root.iconphoto(True, tk.PhotoImage(file=str(icon)))
+        if session.adder_geometry:
+            root.geometry(session.adder_geometry)
+        font = ui.pick_font(12)
+        # search box for widget kinds, with a dropdown arrow; matches drop down over the board
+        self.var = tk.StringVar()
+        top = tk.Frame(root, bg=ui.BG)
+        top.pack(fill="x", padx=ui.MARGIN, pady=(ui.MARGIN, 0))
+        tk.Frame(root, bg=ui.GRID, height=1).pack(fill="x", padx=ui.MARGIN, pady=(4, 0))  # rule, as every widget
+        self.entry = e = ui.entry(top, font, SYMBOL_CHARS, self.var)
+        root.update_idletasks()
+        bw, bh = e.box.winfo_reqwidth(), e.box.winfo_reqheight()  # a symbol box's size
+        cw = tkfont.Font(font=font).measure("0")
+        arrow = ui.DropArrow(e.box, font, self.toggle)  # as ui.Dropdown's
+        arrow.pack(side="right", padx=(cw, cw // 2), before=e)
+        e.box.configure(width=bw, height=bh)
+        e.box.pack_propagate(False)  # the arrow inside: still as wide as a symbol box
+        e.set_hint("+ widget")
+        e.pack(side="left", ipady=3)
+        self.arrow = arrow
+        # at the right, as every top row's buttons (ui.ButtonRow): lock (inverted while locked) refresh
+        self.row = ui.ButtonRow(top, font, [[("lock", lambda: self.s.set_locked(not self.s.locked), None),
+                                             ("refresh", self.refresh, None)]])
+        self.row.pack(side="right")
+        self.lockb, self.refreshb = self.row.buttons["lock"], self.row.buttons["refresh"]
+        lead = bw + 3 * cw  # the add box, 3 chars from the buttons
+        top.bind("<Configure>", lambda ev: self.row.fit(ev.width - lead), add="+")
+        self.top = top
+        self.list = None  # the widget kinds (ui.drop_list), while open; over the board
+        self.font = font
+        # problems board: active problems only, as plain text lines (select + Cmd-C); fills the
+        # window under the top row and scrolls (trackpad) when they don't fit
+        self.board = tk.Frame(root, bg=ui.BG)
+        self.board.pack(fill="both", expand=True, padx=ui.MARGIN, pady=(4, ui.MARGIN))
+        self.text = tk.Text(self.board, font=font, bg=ui.BG, fg=ui.DN, wrap="word", width=1, height=1,
+                            spacing1=2,  # a little air between problems
+                            relief="flat", bd=0, highlightthickness=0, padx=0, pady=0, insertwidth=0,
+                            selectbackground=ui.SEL_BG, selectforeground=ui.HI,
+                            inactiveselectbackground=ui.SEL_BG, state="disabled")
+        self.text.pack(fill="both", expand=True)
+        # a wrapped line continues under the text after its time stamp ("HH:MM:SS ")
+        self.text.tag_configure("line", lmargin2=9 * tkfont.Font(font=font).measure("0"))
+        self.text.tag_configure("empty", foreground=ui.DIM)  # "no errors", as "no positions"
+        self.lines = None
+        self.show_problems(session.problems())
+        self.board_tick = 0
+        self.matches = []
+        e.bind("<FocusIn>", lambda ev: self.focused(), add="+")  # (add: the "+ widget" hint listens too)
+        e.bind("<KeyRelease>", lambda ev: ev.keysym in ("Return", "Up", "Down", "Escape") or self.filter())
+        e.bind("<Return>", lambda ev: self.list and self.pick(0 if self.list.sel is None else self.list.sel))
+        e.bind("<Down>", lambda ev: self.list and self.list.move(1))
+        e.bind("<Up>", lambda ev: self.list and self.list.move(-1))
+        e.bind("<Escape>", lambda ev: self.done())
+        e.bind("<FocusOut>", lambda ev: root.after(200, lambda: root.focus_get() is e or self.hide()), add="+")
+        # least size: the top row in full (box, lock, refresh) over one line of the board. A new
+        # controller (or one saved smaller, as the old auto-sized one) is ADDER_CELLS
+        root.update_idletasks()
+        least = (lead + self.row.least + 2 * ui.MARGIN,
+                 top.winfo_reqheight() + 2 * ui.MARGIN + 5 + 4 + tkfont.Font(font=font).metrics("linespace") + 2)
+        root.minsize(*least)
+        size = (session.adder_geometry or "").split("+")[0]
+        try:
+            w, h = (int(v) for v in size.split("x"))
+        except ValueError:
+            w = h = 0
+        if w < least[0] or h < least[1]:
+            w, h = ui.cells_size(root, *ADDER_CELLS)
+            w = max(least[0], w)
+            pos = (session.adder_geometry or "+").split("+", 1)
+            root.geometry(f"{w}x{h}" + ("+" + pos[1] if len(pos) > 1 and pos[1] else ""))
+        self.matches = []
+        ui.GridSnap(root)  # position and size snap to the screen grid
+        self.grid = GridBackdrop(root)  # shown while unlocked
+        self.show_lock(session.locked)
+        root.bind("<Configure>", self.moved, add="+")  # (add: GridSnap listens too)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.createcommand("tk::mac::Quit", self.quit)  # Cmd-Q / dock menu Quit
+        root.createcommand("tk::mac::ReopenApplication", self.show)  # dock icon clicked
+        # activating the adder (click, Cmd-Tab, dock) brings every widget window forward too
+        root.bind("<Activate>", lambda e: e.widget is root and root.after_idle(self.activated), add="+")
+        root.after(200, self.poll)
+
+    def moved(self, e):
+        if e.widget is self.root:
+            g = self.root.geometry()
+            if g != self.s.adder_geometry:
+                self.s.adder_geometry = g
+
+    def refresh(self):
+        """Restart every widget on fresh data (Session.refresh), off the Tk thread."""
+        if self.refreshb.disabled:
+            return
+        self.refreshb._set(disabled=True)
+
+        def work():
+            try:
+                self.s.refresh()
+            finally:
+                self.s.ui.put(("refreshed", None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_lock(self, locked):
+        """Locked: the lock button inverted, the search box disabled (nothing can be added), the
+        desktop grid hidden."""
+        self.lockb._set(selected=locked)
+        self.grid.show(not locked)
+        if locked:
+            self.done()
+        ui.set_enabled(self.entry, not locked)
+        self.arrow.configure(fg=ui.DIM if locked else ui.FG)  # as a disabled ui.Dropdown
+
+    def filter(self):
+        """The widget kinds matching the box, dropped down over the board (ui.drop_list, as
+        every dropdown): a new list when the matches change; anything else (focus in, a key that
+        doesn't change the text) leaves the open list and its scroll position alone."""
+        q = self.var.get().strip().lower()
+        matches = ([k for k in WIDGETS if k.startswith(q)] +
+                   [k for k in WIDGETS if q in k and not k.startswith(q)])
+        if matches == self.matches and self.list:
+            return
+        self.matches = matches
+        self.hide()
+        if matches:
+            self.list = ui.drop_list(self.entry.box, self.font, matches, self.pick,
+                                     width=self.root.winfo_width() - 2 * ui.MARGIN, on_outside=self.done)
+            self.arrow.set_open(True)
+
+    def focused(self):
+        if not self.s.locked:
+            self.filter()
+
+    def hide(self):
+        if self.list:
+            self.list.destroy()
+            self.list = None
+        self.arrow.set_open(False)
+
+    def toggle(self):
+        """The arrow: open the widget list, or close it if it is open (nothing while locked:
+        no widget can be added)."""
+        if self.s.locked:
+            return
+        if self.list:
+            self.done()
+        else:
+            self.entry.click()
+            self.filter()
+
+    def done(self):
+        self.var.set("")
+        self.root.focus_set()
+        self.hide()
+
+    def pick(self, k):
+        if self.s.locked:
+            return "break"
+        kind = self.matches[k]
+        self.done()
+        self.s.open(kind, front=True)
+        return "break"
+
+    def activated(self):
+        n = ui.key_window_number()
+        if n:
+            self.s.raise_all(None, n)
+
+    def show(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()  # activation then raises the widgets
+
+    def poll(self):
+        while not self.s.ui.empty():
+            op, arg = self.s.ui.get()
+            if op == "quit":
+                return self.quit()
+            if op == "show":
+                self.show()
+            if op == "raise":
+                ui.raise_windows(arg)
+            if op == "activate":  # a widget the user just opened: activate it, the controller below it
+                pid, below = arg
+                ui.activate_pid(pid)
+                if below:
+                    ui.raise_windows(below)
+            if op == "lock":
+                self.show_lock(arg)
+            if op == "refreshed":
+                self.refreshb._set(disabled=False)
+        self.s.reap()
+        self.board_tick += 1
+        if self.board_tick % 5 == 0:  # once a second
+            self.show_problems(self.s.problems())
+        self.root.after(200, self.poll)
+
+    def show_problems(self, lines):
+        """The board shows exactly the active problems ("no errors", dim, when there are none);
+        the window keeps its size: more than fit scroll. The view stays where the user scrolled it."""
+        if lines == self.lines:
+            return
+        self.lines = lines
+        t = self.text
+        top = t.yview()[0]
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        if lines:
+            t.insert("1.0", "\n".join(lines), "line")
+        else:
+            t.insert("1.0", "no errors", "empty")
+        t.configure(state="disabled")
+        t.yview_moveto(top)
+
+    def quit(self):
+        self.s.shutdown()
+        self.root.destroy()
+
+
+def clean_stale_sessions():
+    """Remove temp dirs of sessions / standalone widgets whose process is gone."""
+    for d in RUN_DIR.glob("session-*"):
+        try:
+            os.kill(int(d.name.split("-", 1)[1]), 0)
+        except ValueError:
+            continue
+        except ProcessLookupError:
+            shutil.rmtree(d, ignore_errors=True)
+        except PermissionError:
+            pass  # alive, another user's
+
+
+def main():
+    try:  # one main session: a second launch brings the running one forward
+        if ipc.call("show", timeout=1).get("ok"):
+            print("kurumi trade is already running")
+            return
+    except OSError:
+        pass
+    RUN_DIR.mkdir(mode=0o700, exist_ok=True)
+    if RUN_DIR.stat().st_uid != os.getuid():
+        sys.exit(f"{RUN_DIR} belongs to another user")
+    clean_stale_sessions()
+    CONTROL_SOCK.unlink(missing_ok=True)
+    sdir = RUN_DIR / f"session-{os.getpid()}"
+    sdir.mkdir()
+    env = {**os.environ, "TT_SESSION_DIR": str(sdir), "TT_CONTROL_SOCK": str(CONTROL_SOCK)}
+    session = Session(lambda module, args: subprocess.Popen([sys.executable, "-m", module, *args],
+                                                            cwd=ROOT, env=env))
+    session.dir = sdir
+    server = ipc.serve(CONTROL_SOCK, session.handle)
+    threading.Thread(target=session.feed.run, args=(session.wants_orders,), daemon=True).start()
+    try:
+        root = tk.Tk()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: session.ui.put(("quit", None)))
+        session.restore()
+        AdderWindow(root, session)
+        root.mainloop()
+    finally:
+        server.close()
+        CONTROL_SOCK.unlink(missing_ok=True)
+        shutil.rmtree(sdir, ignore_errors=True)

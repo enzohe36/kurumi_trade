@@ -1,0 +1,104 @@
+from decimal import Decimal
+
+import pytest
+
+from kurumi_trade import orders
+from test_session import connect, make
+
+FILLED = {  # shape of a real filled order (GET /accounts/{a}/orders/{id}), trimmed
+    "id": 7, "received-at": "2026-12-07T08:27:36.213+00:00", "order-type": "Limit", "time-in-force": "Day",
+    "price": "11.96", "price-effect": "Debit", "size": 3, "status": "Filled", "cancellable": False,
+    "legs": [{"symbol": "F", "action": "Buy to Open", "quantity": 3, "remaining-quantity": 0,
+              "fills": [{"fill-price": "11.95", "quantity": 1}, {"fill-price": "11.96", "quantity": 2}]}]}
+
+
+def test_build_open_close_and_prices():
+    b = orders.build("F", "buy", "3", "Limit", "Day", price="11.96")
+    assert b["legs"][0] == {"instrument-type": "Equity", "symbol": "F", "quantity": 3, "action": "Buy to Open"}
+    assert (b["price"], b["price-effect"]) == ("11.96", "Debit") and "stop-trigger" not in b
+    assert orders.build("F", "sell", 3, "Market", "Day", held=3)["legs"][0]["action"] == "Sell to Close"
+    assert orders.build("F", "sell", 1, "Market", "Day")["legs"][0]["action"] == "Sell to Open"
+    assert orders.build("F", "buy", 1, "Market", "Day", held=-2)["legs"][0]["action"] == "Buy to Close"
+    s = orders.build("F", "sell", 1, "Stop Limit", "GTC", price="11", stop="11.5", held=1)
+    assert (s["price"], s["price-effect"], s["stop-trigger"]) == ("11", "Credit", "11.5")
+    assert "price" not in orders.build("F", "buy", 1, "Stop", "Day", stop="12")
+
+
+@pytest.mark.parametrize("kw, msg", [
+    ({"quantity": "0"}, "quantity"), ({"quantity": "1.5"}, "whole"), ({"price": ""}, "price"),
+    ({"side": "hold"}, "side"), ({"type": "Pegged"}, "type"), ({"tif": "Week"}, "tif"),
+    ({"side": "sell", "held": 2, "quantity": 3}, "at most 2"),
+])
+def test_build_rejects(kw, msg):
+    args = {"inst": "F", "side": "buy", "quantity": 1, "type": "Limit", "tif": "Day", "price": "1", **kw}
+    with pytest.raises(ValueError, match=msg):
+        orders.build(**args)
+
+
+def test_summary_uses_fills_not_limit_price():
+    s = orders.summary(FILLED)
+    assert (s["side"], s["filled"], s["quantity"], s["price"]) == ("buy", "3", 3, "11.96")
+    assert s["fill_price"] == "11.9567"  # (11.95 + 2 * 11.96) / 3, to 4 decimals
+
+
+def test_feed_orders_working_first_and_pushes_changes():
+    working = {**FILLED, "id": 8, "status": "Live", "cancellable": True,
+               "received-at": "2026-12-07T08:00:00+00:00", "legs": [{**FILLED["legs"][0], "fills": []}]}
+    old_done = {**FILLED, "id": 6, "received-at": "2026-12-07T07:00:00+00:00"}
+    api = [old_done, FILLED, working]
+    seen = []
+    feed = orders.OrderFeed(seen.append, fetch=lambda: api)
+    feed.refresh()
+    assert [o["order_id"] for o in seen[-1]] == [8, 7, 6]  # working, then newest finished
+    feed.refresh()
+    assert len(seen) == 1  # unchanged: no push
+    api[2] = {**working, "status": "Cancelled", "cancellable": False}
+    feed.refresh()
+    assert [o["order_id"] for o in seen[-1]] == [7, 8, 6]  # finished now: sorted among the others
+    assert seen[-1][1]["status"] == "Cancelled"
+    feed.fetch = lambda: 1 / 0
+    feed.refresh()  # errors keep the last list
+    assert feed.list() == seen[-1]
+
+
+def test_session_order_ops(tmp_path, monkeypatch):
+    s, _ = make(tmp_path, monkeypatch)
+    placed, previewed = [], []
+    monkeypatch.setattr(orders, "instrument", lambda s: orders.Instrument("Equity", str(s).upper()))
+    monkeypatch.setattr(orders, "position", lambda sym: (Decimal(3), Decimal("11.96")))
+    monkeypatch.setattr(orders, "place", lambda b: placed.append(b) or {"order": FILLED, "warnings": []})
+    monkeypatch.setattr(orders, "preview", lambda b: previewed.append(b) or {"order": {}, "warnings": []})
+    monkeypatch.setattr(orders, "live", lambda: [FILLED] if placed else [])
+    wid = s.open("orders")
+    c = connect(s, wid)  # plain hello: no pushes wanted
+    s.handle(c, {"op": "hello", "id": wid, "want": ["orders"]})
+    assert c.sent[-1] == {"op": "orders", "orders": []}
+    r = s.handle(None, {"op": "order", "symbol": "f", "side": "sell", "quantity": 3, "type": "Market", "dry_run": True})
+    assert r["ok"] and r["dry_run"] and previewed[0]["legs"][0]["action"] == "Sell to Close" and not placed
+    r = s.handle(c, {"op": "order", "ref": 5, "symbol": "F", "side": "buy", "quantity": 3, "price": "11.96"})
+    assert r["op"] == "reply" and r["ref"] == 5 and r["ok"]
+    assert placed[0]["legs"][0]["action"] == "Buy to Open"
+    assert c.sent[-1]["op"] == "orders" and c.sent[-1]["orders"][0]["order_id"] == 7
+    assert s.handle(None, {"op": "orders"})["orders"][0]["fill_price"] == "11.9567"
+    assert s.wants_orders()
+    bad = s.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 0, "price": "1"})
+    assert bad == {"ok": False, "error": "quantity must be > 0"}
+
+
+def test_future_instrument():
+    mes = orders.Instrument("Future", "/MESZ6", Decimal("0.25"), "/MESZ26:XCME")
+    assert mes.to_tick("7294.875") == Decimal("7295.00")
+    assert mes.to_tick("7294.1") == Decimal("7294.00")
+    assert mes.decimals() == 2
+    body = orders.build(mes, "buy", 1, "Limit", "GTC", "7000")
+    assert body["legs"] == [{"instrument-type": "Future", "symbol": "/MESZ6", "quantity": 1, "action": "Buy to Open"}]
+    assert orders.to_tick("0.12345") == Decimal("0.1235") and orders.to_tick("11.985") == Decimal("11.99")
+
+
+def test_summary_carries_the_reject_reason():
+    o = {"id": 7, "received-at": "2026-12-07T21:29:37+00:00", "order-type": "Limit", "time-in-force": "GTC",
+         "price": "3.11", "status": "Rejected", "reject-reason": "Your account does not have sufficient buying power.  ",
+         "legs": [{"symbol": "SPY   261208P00721000", "action": "Buy to Open", "quantity": 1, "fills": []}]}
+    s = orders.summary(o)
+    assert s["status"] == "Rejected" and s["error"] == "Your account does not have sufficient buying power."
+    assert orders.summary({**o, "status": "Cancelled", "reject-reason": None})["error"] is None

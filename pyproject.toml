@@ -1,0 +1,13 @@
+[project]
+name = "kurumi-trade"
+version = "0.1.0"
+description = "Personal trading interface for the tastytrade API"
+requires-python = ">=3.11"
+dependencies = ["websockets>=12"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyflakes", "pillow"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

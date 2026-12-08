@@ -1,0 +1,13 @@
+# secrets: only the README in api_keys/ is tracked
+api_keys/*
+!api_keys/README.md
+
+# local state: caches, saved layout
+data/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+.DS_Store
