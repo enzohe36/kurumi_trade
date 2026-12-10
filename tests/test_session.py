@@ -7,8 +7,10 @@ from kurumi_trade import ipc, session
 
 
 class FakeProc:
+    pids = iter(range(101, 10_000))
+
     def __init__(self):
-        self.code = None
+        self.code, self.pid = None, next(FakeProc.pids)
 
     def poll(self):
         return self.code
@@ -89,13 +91,50 @@ def test_ipc_roundtrip():
 
 def test_raise_all_reaches_every_other_window(tmp_path, monkeypatch):
     s, _ = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(session.ui, "window_stack", lambda: None)  # order unknown: all at once
     a, b, c = s.open("chart"), s.open("chart"), s.open("chart")
     ca, cb, cc = connect(s, a), connect(s, b), connect(s, c)
     assert s.handle(ca, {"op": "raise_all", "id": a, "below": 77}) is None
     assert ca.sent == [] and cb.sent == cc.sent == [{"op": "raise", "below": 77}]
-    assert s.ui.get_nowait() == ("raise", 77)          # the adder window too
+    assert s.ui_raise.get_nowait() == (77, None)       # the adder window too
     s.raise_all(None, 5)                               # adder activated: all widgets, not the adder
-    assert ca.sent == [{"op": "raise", "below": 5}] and s.ui.empty()
+    assert ca.sent == [{"op": "raise", "below": 5}] and s.ui_raise.empty()
+
+
+def test_raise_all_keeps_the_windows_order(tmp_path, monkeypatch):
+    import os
+    import time
+    s, _ = make(tmp_path, monkeypatch)
+    a, b, c = s.open("chart"), s.open("chart"), s.open("chart")
+    pa, pb, pc, me = s.widgets[a].proc.pid, s.widgets[b].proc.pid, s.widgets[c].proc.pid, os.getpid()
+    conns = {}
+
+    class AckConn(FakeConn):  # a widget: in place at once, then "raised"
+        def send(self, m):
+            super().send(m)
+            if m.get("ack"):
+                s.handle(self, {"op": "raised", "id": next(i for i, x in conns.items() if x is self)})
+    for i in (a, b, c):
+        conns[i] = AckConn()
+        s.handle(conns[i], {"op": "hello", "id": i})
+    # a clicked, the others already right below it: nothing moves
+    stack = [(pa, 77), (pb, 2), (pc, 3), (me, 4), (999, 9)]
+    monkeypatch.setattr(session.ui, "window_stack", lambda: stack)
+    s.raise_all(a, 77)
+    time.sleep(0.05)
+    assert conns[b].sent == conns[c].sent == [] and s.ui_raise.empty()
+    # another app's window between them: each below the one before it, in their order (c, b, adder)
+    stack[:] = [(pa, 77), (999, 9), (pc, 3), (pb, 2), (me, 4)]
+    s.raise_all(a, 77)
+    for _ in range(100):
+        if not s.ui_raise.empty():
+            break
+        time.sleep(0.01)
+    assert conns[c].sent == [{"op": "raise", "below": 77, "ack": True}]
+    assert conns[b].sent == [{"op": "raise", "below": 3, "ack": True}]
+    below, done = s.ui_raise.get_nowait()
+    assert below == 2 and conns[a].sent == []
+    done.set()
 
 
 def test_layout_lock(tmp_path, monkeypatch):
@@ -217,6 +256,26 @@ def test_rows_sync_only_their_group_orders_rows_go_to_ungrouped_trades(tmp_path,
     assert conns[trade_free].sent == [{"op": "set", "symbol": "SPY", "reset": True, "form": form}]
     assert conns[chart_free].sent == conns[trade1].sent == []
     assert len(spawned) == 7  # none opened
+
+
+def test_a_grouped_orders_row_syncs_its_group_and_fills_the_ungrouped_trades(tmp_path, monkeypatch):
+    s, _ = make(tmp_path, monkeypatch)
+    orders_, chart1, trade1, trade_free = (s.open("orders", group=1), s.open("chart", group=1),
+                                           s.open("trade", group=1), s.open("trade"))
+    conns = {i: connect(s, i) for i in (orders_, chart1, trade1, trade_free)}
+    for c in conns.values():
+        c.sent.clear()
+    form = {"quantity": 2, "type": "Limit", "tif": "Day", "price": "727.50", "stop": None}
+    r = s.handle(None, {"op": "link_symbol", "id": orders_, "symbol": "SPY", "trade": True, "free": True,
+                        "form": form})
+    assert sorted(r["ids"]) == sorted([chart1, trade1, trade_free]) and s.groups[1] == "SPY"
+    assert conns[chart1].sent == [{"op": "set", "symbol": "SPY"}]
+    assert conns[trade1].sent == [{"op": "set", "symbol": "SPY", "reset": True}]  # the group's: default form
+    assert conns[trade_free].sent == [{"op": "set", "symbol": "SPY", "reset": True, "form": form}]
+    # a symbol picked elsewhere in the group never reaches the orders widget (its filter stays the user's)
+    conns[orders_].sent.clear()
+    s.handle(None, {"op": "link_symbol", "id": chart1, "symbol": "QQQ"})
+    assert conns[orders_].sent == []
 
 
 def test_chart_trade_button_group_then_ungrouped_then_opens_beside(tmp_path, monkeypatch):
@@ -378,3 +437,64 @@ def test_rows_also_update_every_ungrouped_trade_window(tmp_path, monkeypatch):
     r = s.handle(None, {**row, "id": pf1, "symbol": "QQQ"})
     new = s.widgets[r["ids"][-1]]
     assert new.kind == "trade" and new.state["group"] is None and len(spawned) == 7
+
+
+def test_drop_gives_the_target_and_its_group_the_symbol(tmp_path, monkeypatch):
+    s, _ = make(tmp_path, monkeypatch)
+    ch, tr, op, free_tr, wl = (s.open("chart", group=1), s.open("trade", group=1), s.open("options", group=1),
+                               s.open("trade"), s.open("watchlist"))
+    conns = {i: connect(s, i) for i in (ch, tr, op, free_tr, wl)}
+    for i, w in s.widgets.items():
+        w.proc.pid = 1000 + i
+    r = s.handle(None, {"op": "drop", "symbol": "AAPL", "pid": 1000 + ch})          # onto the grouped chart
+    assert r["ok"] and sorted(r["ids"]) == sorted([ch, tr, op])
+    assert conns[ch].sent[-1] == {"op": "set", "symbol": "AAPL"}
+    assert conns[tr].sent[-1] == {"op": "set", "symbol": "AAPL", "reset": True}     # trade: form reset
+    assert conns[op].sent[-1] == {"op": "set", "symbol": "AAPL"}
+    assert conns[free_tr].sent == []                                                  # only the group
+    r = s.handle(None, {"op": "drop", "symbol": "F", "pid": 1000 + free_tr})        # an ungrouped trade
+    assert r["ids"] == [free_tr] and conns[free_tr].sent[-1] == {"op": "set", "symbol": "F", "reset": True}
+    assert s.handle(None, {"op": "drop", "symbol": "F", "pid": 1000 + wl})["ids"] == []   # takes no symbols
+    assert s.handle(None, {"op": "drop", "symbol": "F", "pid": 1})["ids"] == []           # not a session window
+
+
+def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkeypatch):
+    import time
+    from decimal import Decimal
+    from kurumi_trade import orders
+    s, _ = make(tmp_path, monkeypatch)
+    wid = s.open("trade", symbol="SPY")
+    c = connect(s, wid)
+    inst = orders.Instrument("Equity", "SPY")
+    monkeypatch.setattr(orders, "instrument", lambda sym: inst)
+    monkeypatch.setattr(orders, "quote", lambda i: (Decimal("1.00"), Decimal("1.10")))
+    monkeypatch.setattr(session, "QUOTE_EVERY", 0.01)
+    trusted = [True]
+    monkeypatch.setattr(orders, "streamed", lambda i, now=None: trusted[0])
+
+    class Feed:  # live, one quote
+        watched = []
+
+        def watch(self, sym): self.watched.append(sym)
+        def unwatch(self, sym): self.watched.remove(sym)
+        def version(self, sym): return 1
+        def get(self, sym): return (Decimal("722.70"), Decimal("722.74"))
+        def wait(self, sym, seen, timeout): time.sleep(timeout); return 1
+    s.quotes = Feed()
+
+    def quotes():
+        return [(m.get("bid"), m.get("ask")) for m in c.sent if m.get("op") == "quote"]
+
+    def until(cond):
+        end = time.time() + 5
+        while not cond() and time.time() < end:
+            time.sleep(0.005)
+        assert cond()
+    s.handle(c, {"op": "quote", "id": wid, "symbol": "SPY"})
+    until(lambda: len(quotes()) >= 2)  # repeated while quiet: a quiet book isn't an old one
+    assert set(quotes()) == {("722.70", "722.74")} and s.quotes.watched == ["SPY"]
+    trusted[0] = False  # overnight: REST
+    n = len(quotes())
+    until(lambda: ("1.00", "1.10") in quotes()[n:])
+    s.handle(c, {"op": "quote", "id": wid, "symbol": None})  # stop
+    until(lambda: s.quotes.watched == [])  # the pusher ended

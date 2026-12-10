@@ -1,6 +1,7 @@
 """Instruments and trading calendar: symbol resolution, asset kind, tick size, sessions."""
 import json
 import re
+import urllib.parse
 import threading
 import time
 from datetime import datetime, timedelta
@@ -61,15 +62,21 @@ def pick_contract(items):
 
 def futures_contract(sym, access):
     """A typed futures symbol -> its tastytrade contract item (symbol, streamer-symbol,
-    tick-size, ...), in one request. Root /NNQ: the front contract; /NNQZ6: that contract.
+    tick-size, ...). Root /NNQ: the front contract; /NNQZ6, /NNQZ26 or /NNQZ26:XCME (the feed's
+    year and exchange): that contract. Product listings are cached (futures_contracts).
     LookupError if nothing is listed. Callers that want the tick size as well as the streamer
     symbol should use this rather than resolve_symbol, which throws the rest of the item away."""
-    items = futures_contracts([sym[1:]], access).get(sym[1:].upper()) or []
+    sym = sym.strip().upper().split(":")[0]  # the feed's /MNQZ26:XCME: its exchange suffix off
+    items = futures_contracts([sym[1:]], access).get(sym[1:]) or []
     if items:  # a bare root
         pick = pick_contract(items)
-    else:      # a specific contract in tastytrade form
-        items = request("GET", f"/instruments/futures?symbol[]={sym}", access)["data"]["items"]
-        pick = items[0] if items else None
+    else:      # a contract: tastytrade's /MBTZ6 or the feed's /MBTZ26, among its product's listed ones
+        m = FUT_ROOT.match(sym)
+        listed = futures_contracts([m.group(1)], access)[m.group(1)] if m else []
+        pick = next((f for f in listed if sym in (f["symbol"], f["streamer-symbol"].split(":")[0])), None)
+        if pick is None:  # not under that product code (or not a month code): ask by symbol
+            items = request("GET", f"/instruments/futures?symbol[]={sym}", access)["data"]["items"]
+            pick = items[0] if items else None
     if not pick:
         raise LookupError(f"no futures contract found for {sym}")
     return pick
@@ -78,14 +85,33 @@ def futures_contract(sym, access):
 def resolve_symbol(sym, access):
     """Typed symbol -> dxfeed streamer symbol.
     Futures root /NNQ -> front contract /NNQZ26:XCME; contract /NNQZ6 -> /NNQZ26:XCME;
-    crypto BTC/USD -> BTC/USD:CXTALP; symbols with ':' and everything else pass through."""
+    crypto BTC/USD -> BTC/USD:CXTALP (a listed pair: BRK/A is a stock); symbols with ':' and
+    everything else pass through."""
     if ":" in sym:
         return sym
     if "/" in sym[1:] and not sym.startswith("/"):
-        return sym + ":CXTALP"
+        return sym + ":CXTALP" if is_crypto(sym, access) else sym
     if not sym.startswith("/"):
         return sym
     return futures_contract(sym, access)["streamer-symbol"]
+
+
+_crypto = {}  # symbol with a slash -> listed as a cryptocurrency (per process)
+
+
+def is_crypto(sym, access):
+    """Whether tastytrade lists sym (BTC/USD, SHIB/USD:CXTALP) as a cryptocurrency. A slash alone
+    doesn't say: share classes have one too (BRK/A, BRK/B). Network / server errors raise (not cached)."""
+    pair = sym.split(":")[0].upper()
+    if pair not in _crypto:
+        try:
+            request("GET", f"/instruments/cryptocurrencies/{urllib.parse.quote(pair, safe='')}", access)
+            _crypto[pair] = True
+        except ApiError as e:
+            if not e.definite:  # no answer: neither, ask again next time
+                raise
+            _crypto[pair] = False
+    return _crypto[pair]
 
 
 def symbol_kind(sym, access):
@@ -94,11 +120,13 @@ def symbol_kind(sym, access):
         return "future"
     if sym.startswith("."):
         return "option"
-    if "/" in sym:
+    if sym.endswith(":CXTALP") or ("/" in sym and is_crypto(sym, access)):
         return "crypto"
-    try:
-        d = request("GET", f"/instruments/equities/{sym}", access)["data"]
-    except ApiError:
+    try:  # (BRK/A: a stock with a slash; the slash goes in the path encoded)
+        d = request("GET", f"/instruments/equities/{urllib.parse.quote(sym, safe='')}", access)["data"]
+    except ApiError as e:
+        if not e.definite:  # no answer (server error): not "unknown"
+            raise
         raise LookupError(f"unknown symbol {sym}") from None
     return "index" if d.get("is-index") else "equity"
 
@@ -202,7 +230,8 @@ FUTURE_GROUP = {
 
 def future_product(symbol):
     """/ESZ26:XCME, /ESZ6, /ES -> ES."""
-    s = str(symbol).upper().split()[0].lstrip(".")  # (a futures option: its future, first word)
+    s = str(symbol).upper()
+    s = s[1:7].rstrip() if s.startswith("./") else s.split()[0]  # a futures option: its future (chars 1-6)
     m = FUT_ROOT.match(s)
     return m.group(1) if m else s.lstrip("/").split(":")[0] or None
 
@@ -212,6 +241,18 @@ def future_hours(symbol):
     return FUTURE_HOURS.get(FUTURE_GROUP.get(future_product(symbol)))
 
 
+# Cash indexes calculated beyond the regular session (ET; else 09:30-16:00): Cboe's VIX also
+# in its global trading hours (seen in the feed: changing values 03:15-09:25, then 09:30-16:15)
+INDEX_HOURS = {
+    "VIX": (("03:15", 0, "09:25"), ("09:30", 0, "16:15")),
+}
+
+
+def index_hours(symbol):
+    """An index's segments (INDEX_HOURS), or None: the regular session."""
+    return INDEX_HOURS.get(str(symbol).strip().upper().split(":")[0])
+
+
 def _hm(x):
     return tuple(map(int, x.split(":")))
 
@@ -219,7 +260,8 @@ def _hm(x):
 class Calendar:
     """Trading sessions per asset kind. Sessions belong to a trade date D (all times ET):
       equity  D-1 20:00 -> D 20:00   overnight + pre + regular + post (half day: ext close 17:00)
-      index   D 09:30 -> D 16:00     cash index, regular only (half day 13:00), close bar kept
+      index   D 09:30 -> D 16:00     cash index, regular only (half day 13:00), close bar kept; or its
+              own hours (INDEX_HOURS: VIX 03:15 -> 09:25, 09:30 -> 16:15)
       option  D 09:30 -> D 16:15     (half day 13:15); or the option's own hours from tastytrade
               (XSP / SPX: D-1 20:15 -> D 17:00, overnight included)
       future  the product's hours (FUTURE_HOURS; half day: until 13:00); unknown: no sessions
@@ -263,6 +305,8 @@ class Calendar:
         if not self.eq_trading(d):
             return ()
         if k == "index":
+            if self.hours:  # calculated beyond the regular session (VIX); half day: until 13:15
+                return self._segments(d, (13, 15) if half else None)
             return ((self._ms(d, 9, 30), (self._ms(d, 13, 0) if half else self._ms(d, 16, 0)) + 1),)
         if k == "option":
             if self.hours:  # e.g. Cboe's overnight session: D-1 20:15 -> D 17:00

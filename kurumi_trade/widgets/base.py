@@ -19,9 +19,10 @@ from pathlib import Path
 from .. import ipc
 from ..paths import RUN_DIR, session_dir
 from ..ui import (GridSnap, GroupButton, cells_size, come_forward, hide_dock_icon, key_window_number, lock_windows,
-                  order_front, window_number)
+                  order_front, raise_windows, window_number)
 
 
+RAISE_POLL_MS = 15  # raise messages are handled this soon (the session waits for each in turn)
 FRONT = False  # --front: the user just opened this widget
 
 
@@ -58,6 +59,7 @@ class Link:
     def __init__(self, wid, want=()):
         Link.current = self
         self.wid, self.conn, self.inbox = wid, None, queue.Queue()
+        self.raises = queue.Queue()  # {"op": "raise"}: handled at once (setup_window), apart from the rest
         self.ref, self.waiting = 0, {}  # request ref -> callback(reply)
         self.locked = False  # layout lock (session): no close button, no resizing
         self.problems = {}   # active problems reported to the session (health())
@@ -69,7 +71,7 @@ class Link:
 
     def _read(self):
         for m in self.conn:
-            self.inbox.put(m)
+            (self.raises if m.get("op") == "raise" else self.inbox).put(m)
         self.inbox.put({"op": "close"})  # main session ended: close with it
 
     def send(self, msg):
@@ -138,6 +140,19 @@ def setup_window(root, link, geometry=None, cells=None):
             job[0] = root.after(500, lambda: link.report(geometry=root.geometry()))
     root.bind("<Configure>", moved, add="+")
     GridSnap(root)
+
+    def raises():  # another session window was activated: this one goes directly below the
+        # window the session names (one window after another, so their order is kept); acked
+        while True:
+            try:
+                m = link.raises.get_nowait()
+            except queue.Empty:
+                break
+            raise_windows(m.get("below"))
+            if m.get("ack"):
+                link.send({"op": "raised"})
+        root.after(RAISE_POLL_MS, raises)
+    raises()
 
     def beat():  # heartbeat from the window loop: a hung window stops it ("not responding")
         link.send({"op": "alive"})

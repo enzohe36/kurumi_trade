@@ -7,20 +7,20 @@ from kurumi_trade.widgets import watchlist as W
 def test_row_values():
     spy = orders.Instrument("Equity", "SPY")
     cells, chg, halted = W.row({"symbol": "SPY"}, {"last": "724.93", "prev-close": "728.08"}, spy)
-    assert cells == ["SPY", "724.93", "-3.15", "-0.43%"] and chg < 0 and not halted
+    assert cells == ["SPY", "724.93", "-0.43%"] and chg < 0 and not halted
 
 
 def test_row_missing_quote_and_prev_close():
-    assert W.row({"symbol": "X"}, None)[0] == ["X", "-", "-", "-"]
+    assert W.row({"symbol": "X"}, None)[0] == ["X", "-", "-"]
     cells, chg, _ = W.row({"symbol": "X"}, {"last": "5"})
-    assert cells == ["X", "5.00", "-", "-"] and chg is None  # no previous close: no made-up change
+    assert cells == ["X", "5.00", "-"] and chg is None  # no previous close: no made-up change
 
 
 def test_row_halted_and_future_ticks():
     mes = orders.Instrument("Future", "/MESZ6", Decimal("0.25"))
     cells, chg, halted = W.row({"symbol": "/MESZ6"}, {"last": "7270.25", "prev-close": "7305",
                                                       "is-trading-halted": True}, mes)
-    assert cells == ["/MESZ6", "7,270.25", "-34.75", "halted"] and halted
+    assert cells == ["/MESZ6", "7270.25", "halted"] and halted
 
 
 def test_edit_list_rereads_and_keeps_other_edits(monkeypatch):
@@ -61,18 +61,52 @@ def test_future_roots_and_front_relookup(monkeypatch):
     assert looked == ["/NNQ", "/NNQ"]
 
 
-def test_a_sub_dollar_change_keeps_the_prices_own_decimals():
-    """The change is written to the tick at the price, not at its own size: a 0.42 move on a
-    $223 stock is cents, not the 0.0001 ticks a stock under $1 trades in."""
-    amzn = orders.Instrument("Equity", "AMZN")
-    cells, _, _ = W.row({"symbol": "AMZN"}, {"last": "223.50", "prev-close": "223.08"}, amzn)
-    assert cells == ["AMZN", "223.50", "+0.42", "+0.19%"]
-    cells, _, _ = W.row({"symbol": "AMZN"}, {"last": "223.08", "prev-close": "223.50"}, amzn)
-    assert cells[2] == "-0.42"
-    # a stock that really does trade in 0.0001 ticks keeps four decimals, price and change alike
-    penny = orders.Instrument("Equity", "PENNY")
-    cells, _, _ = W.row({"symbol": "PENNY"}, {"last": "0.4210", "prev-close": "0.4155"}, penny)
-    assert cells[1:3] == ["0.4210", "+0.0055"]
-    # futures and options have one tick whatever the price, so nothing changes for them
-    mes = orders.Instrument("Equity Option", "SPY   261218C00600000", ticks=[(3, Decimal("0.05")), (None, Decimal("0.10"))])
-    assert W.row({"symbol": "O"}, {"last": "1.69", "prev-close": "1.21"}, mes)[0][2] == "+0.48"
+def test_prices_keep_their_own_tick_decimals():
+    """Cents above $1, four decimals for a stock under $1."""
+    amzn, penny = orders.Instrument("Equity", "AMZN"), orders.Instrument("Equity", "PENNY")
+    assert W.row({"symbol": "AMZN"}, {"last": "223.50", "prev-close": "223.08"}, amzn)[0] == ["AMZN", "223.50", "+0.19%"]
+    assert W.row({"symbol": "PENNY"}, {"last": "0.4210", "prev-close": "0.4155"}, penny)[0][1] == "0.4210"
+
+
+def _wl(lists):
+    w = W.Watchlist.__new__(W.Watchlist)
+    w.list, w.lists, w.moved, w.removed = "main", lists, None, {}
+    w.busy, w.msgs, w.dirty = set(), [], False
+
+    class Ev:
+        def set(self):
+            pass
+    w.wake = Ev()
+
+    def run_edit(label, work):  # synchronous, as run_edit's thread
+        try:
+            work()
+        except Exception as e:
+            w.msgs.append(f"{label}: {e}")
+    w.run_edit = run_edit
+    return w
+
+
+LISTS = [{"name": "main", "watchlist-entries": [{"symbol": "AAPL", "instrument-type": "Equity"},
+                                                {"symbol": "SPY", "instrument-type": "Equity"}]}]
+
+
+def test_delete_hides_row_at_once_and_failure_brings_it_back(monkeypatch):
+    w = _wl(LISTS)
+    seen = []
+
+    def fail(name, change):
+        seen.append([e["symbol"] for e in w.current()])  # while it's being written: already gone
+        raise RuntimeError("HTTP 500")
+    monkeypatch.setattr(W, "edit_list", fail)
+    w.delete("AAPL")
+    assert seen == [["SPY"]]
+    assert [e["symbol"] for e in w.current()] == ["AAPL", "SPY"] and w.msgs == ["delete AAPL: HTTP 500"]
+
+
+def test_delete_stays_hidden_until_a_later_fetch(monkeypatch):
+    w = _wl(LISTS)
+    monkeypatch.setattr(W, "edit_list", lambda name, change: None)
+    w.delete("AAPL")
+    assert [e["symbol"] for e in w.current()] == ["SPY"]  # the old lists still have it: hidden
+    assert w.removed[("main", "AAPL")] is not None

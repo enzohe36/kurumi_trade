@@ -102,3 +102,62 @@ def test_summary_carries_the_reject_reason():
     s = orders.summary(o)
     assert s["status"] == "Rejected" and s["error"] == "Your account does not have sufficient buying power."
     assert orders.summary({**o, "status": "Cancelled", "reject-reason": None})["error"] is None
+
+
+def test_option_label():
+    from kurumi_trade.orders import option_label
+    assert option_label(".SPY261208C730") == "SPY 12/08 call 730"
+    assert option_label("SPY   261208P00730500") == "SPY 12/08 put 730.5"
+    assert option_label(".SPXW261218P6000") == "SPXW 12/18 put 6000"
+    assert option_label("./ESZ6 EW2Z6 261211C6040") == "/ESZ6 12/11 call 6040"
+    assert option_label("SPY") is None and option_label("/ESZ6") is None
+
+
+def test_short_symbol():
+    from kurumi_trade.orders import short_symbol
+    assert short_symbol("SPY   261218C00600000") == ".SPY261218C600"
+    assert short_symbol("SPXW  261208P06850500") == ".SPXW261208P6850.5"
+    assert short_symbol("./ESZ6 EW2Z6 261211C6040") == "./ESZ6 EW2Z6 261211C6040"
+    assert short_symbol("AAPL") == "AAPL"
+
+
+def test_futures_option_symbols_with_full_fields():
+    # tastytrade pads the future and the option contract to 6 chars each: /MNQ, /MES fill both
+    from kurumi_trade.orders import fut_option, option_label
+    from kurumi_trade.market import future_product
+    assert fut_option("./MNQZ6MN2BZ6261208C26600") == ("/MNQZ6", "/MNQ", "261208", "C", "26600")
+    assert fut_option("./ESZ6 E2BZ6 261208C7045") == ("/ESZ6", "/ES", "261208", "C", "7045")
+    assert fut_option("./6EH7 EUUF7 270108C1.13") == ("/6EH7", "/6E", "270108", "C", "1.13")
+    assert fut_option("./CLF7 NL2Z6 261208P86.5")[1] == "/CL"
+    assert fut_option("/MNQZ6") is None and fut_option("SPY   261218C00600000") is None
+    assert option_label("./MNQZ6MN2BZ6261208C26600") == "/MNQZ6 12/08 call 26600"
+    assert future_product("./MNQZ6MN2BZ6261208C26600") == "MNQ"
+    assert future_product("./ESZ6 E2BZ6 261208C7045") == "ES"
+
+
+def test_tick_lookup_retries_only_when_unanswered(monkeypatch):
+    """No answer (network, 5xx): asked again at the next poll; tastytrade's "no": not until a refresh."""
+    from kurumi_trade.api import ApiError
+    calls, fail = [], [OSError("down")]
+
+    def typed(kind, sym):
+        calls.append(sym)
+        if fail:
+            raise fail[0]
+        return orders.Instrument("Future", sym, orders.Decimal("0.25"))
+    monkeypatch.setattr(orders, "typed", typed)
+    orders._no_ticks.clear()
+    item = {"symbol": "/MESZ6", "itype": "Future"}
+    assert orders.with_ticks([item])[0]["ticks"] is None
+    fail[0] = ApiError(503, "unavailable")
+    orders.with_ticks([item])
+    fail.clear()
+    assert orders.with_ticks([item])[0]["ticks"] == [[None, "0.25"]] and len(calls) == 3
+    fail.append(LookupError("delisted"))
+    item2 = {"symbol": "/MESH7", "itype": "Future"}
+    orders.with_ticks([item2]), orders.with_ticks([item2])
+    assert calls.count("/MESH7") == 1                     # "no": not asked again
+    orders.clear_caches()
+    orders.with_ticks([item2])
+    assert calls.count("/MESH7") == 2                     # until a refresh
+    orders._no_ticks.clear()

@@ -2,6 +2,7 @@
 import ctypes
 import ctypes.util
 import math
+import os
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
@@ -12,6 +13,10 @@ SEL_BG = "#4f4f4f"  # terminal text selection
 SEL_HOVER = "#6a6a6a"  # a selected (SEL_BG) button under the pointer
 UP, DN = "#39ff88", "#ff5c57"
 MARGIN = 4          # window margin on every side
+TEXT_INSET = 8   # window edge to the text of a table's edge column (MARGIN + the canvas pad)
+BOX_INSET = MARGIN  # window edge to a box's or a button's outline
+CHIP_SPACE = 4   # px between the group chip and the box right of it
+BOX_SPACE = 12   # px between neighboring boxes of a top row
 BOX_ON, BOX_OFF = FG, DIM  # borders of boxes you can change / inactive (disabled) boxes
 
 # widget link groups: widgets in the same group share the selected symbol
@@ -46,12 +51,61 @@ def fit(natural, mins, avail):
     return w
 
 
-def clickable_row(cv, tag, rect, key, owner, on_click, bg=None):
+# table columns (ui.columns): from their least widths (a window at its least width, the default),
+# a char at a time per level, in this order, cycling: every gap between columns, every price
+# column, the symbol column, every other column; each up to its max
+GAP_MAX = 3      # chars between columns (the gap before a table's x included)
+PRICE_MAX = 10   # a price column (avg, mark, p/l, last, bid, ask, strike, price)
+SYMBOL_MAX = 18  # the symbol column: an equity option's short form up to .GOOGL261209C282.5
+COLUMN_LEVELS = ("gap", "price", "symbol", "other")
+
+
+def column_max(kind, other_max=None):
+    """A column's max width: price and symbol columns by their kind, others their own."""
+    return {"price": PRICE_MAX, "symbol": SYMBOL_MAX}.get(kind, other_max)
+
+
+def columns(start, kinds, maxes, avail, gaps, mins=None):
+    """(widths, gap): table column widths (chars) and the chars between columns, in avail
+    chars for the columns and their gaps (gaps of them). From start (gap 1), a char per level
+    (COLUMN_LEVELS: all gaps, all price columns, the symbol, all others; columns at their max
+    left out, a level with none left skipped), cycling. A level that doesn't fit in full stops
+    it: what's left is left over, at the right of the table. Narrower than start: the columns
+    shrink toward mins (fit), gap 1."""
+    w, gap = list(start), 1
+    extra = avail - sum(w) - gaps * gap
+    if extra < 0:
+        return fit(start, mins or start, avail - gaps), 1
+    while True:
+        grew = False
+        for level in COLUMN_LEVELS:
+            if level == "gap":
+                grow = gaps if gap < GAP_MAX else 0
+            else:
+                idx = [i for i, k in enumerate(kinds) if k == level and w[i] < maxes[i]]
+                grow = len(idx)
+            if not grow:
+                continue
+            if grow > extra:
+                return w, gap
+            extra -= grow
+            grew = True
+            if level == "gap":
+                gap += 1
+            else:
+                for i in idx:
+                    w[i] += 1
+        if not grew:
+            return w, gap
+
+
+def clickable_row(cv, tag, rect, key, owner, on_click, bg=None, carry=None):
     """Make canvas row `tag` (its background rectangle `rect`) behave like a TextButton: while
     the pointer is on it, a HOVER background and normal text (FG) brightened to HI (colored
     text keeps its color); nothing stays highlighted after a click. owner.hover keeps the hovered
     row's key so a redraw under the pointer keeps the highlight. bg: the background when not
-    hovered (default BG)."""
+    hovered (default BG). carry: (Carry, symbol): the row can be dragged onto a chart, and the
+    click acts on release."""
     bg = bg or BG
     texts = {i: cv.itemcget(i, "fill") for i in cv.find_withtag(tag) if i != rect}
 
@@ -70,7 +124,76 @@ def clickable_row(cv, tag, rect, key, owner, on_click, bg=None):
     paint(owner.hover == key)
     cv.tag_bind(tag, "<Enter>", enter)
     cv.tag_bind(tag, "<Leave>", leave)
-    cv.tag_bind(tag, "<Button-1>", lambda e: on_click())
+    if carry:
+        cv.tag_bind(tag, "<Button-1>", lambda e: carry[0].start(e, carry[1], on_click))
+    else:
+        cv.tag_bind(tag, "<Button-1>", lambda e: on_click())
+
+
+class Carry:
+    """Drag a row onto a window that takes symbols (chart, options, trade), from the watchlist,
+    portfolio or options. Press a row (start), move
+    past SLOP px and the row's symbol, highlighted as selected text, follows the pointer;
+    released over another process's window, on_drop(symbol, pid) (the session gives it to that
+    process's widget, if it takes symbols, and its link group). Released without moving: the row's click. Over its own
+    canvas: on_move(e, inside) on every move while carried (the watchlist shows where the row
+    would go), and released there, on_inside(e) (it reorders); without it, nothing. Released
+    over no window: nothing."""
+    SLOP = 4
+
+    def __init__(self, cv, font, on_drop, on_move=None, on_inside=None):
+        self.cv, self.font, self.on_drop = cv, font, on_drop
+        self.on_move, self.on_inside = on_move, on_inside
+        self.press = self.ghost = None
+        cv.bind("<B1-Motion>", self.motion, add="+")
+        cv.bind("<ButtonRelease-1>", self.release, add="+")
+
+    def start(self, e, symbol, click):
+        self.end()
+        self.press = {"x": e.x_root, "y": e.y_root, "symbol": symbol, "click": click}
+
+    def motion(self, e):
+        p = self.press
+        if not p:
+            return
+        if self.ghost is None:
+            if abs(e.x_root - p["x"]) <= self.SLOP and abs(e.y_root - p["y"]) <= self.SLOP:
+                return
+            g = self.ghost = tk.Toplevel(self.cv)  # beside the pointer, not under it (the drop
+            g.overrideredirect(True)               # looks up the window under the pointer)
+            g.attributes("-topmost", True)
+            tk.Label(g, text=p["symbol"], font=self.font, bg=SEL_BG, fg=HI, padx=4, pady=1).pack()
+        self.ghost.geometry(f"+{e.x_root + 12}+{e.y_root + 10}")
+        if self.on_move:
+            self.on_move(e, self.over_canvas(e))
+
+    def over_canvas(self, e):
+        cv = self.cv
+        x, y = e.x_root - cv.winfo_rootx(), e.y_root - cv.winfo_rooty()
+        return 0 <= x < cv.winfo_width() and 0 <= y < cv.winfo_height()
+
+    def release(self, e):
+        p, carried = self.press, self.ghost is not None
+        self.end()
+        if not p:
+            return
+        if not carried:
+            p["click"] and p["click"]()
+            return
+        if self.over_canvas(e):
+            if self.on_inside:
+                self.on_inside(e)
+            return
+        if self.on_move:
+            self.on_move(e, False)  # (the drag left this canvas)
+        pid = window_pid_at(e.x_root, e.y_root)
+        if pid and pid != os.getpid():
+            self.on_drop(p["symbol"], pid)
+
+    def end(self):
+        if self.ghost is not None:
+            self.ghost.destroy()
+        self.press = self.ghost = None
 
 
 def pad_total(v):
@@ -125,21 +248,29 @@ def cluster_width(cw, chars, gap, space):
     return max(max(chars) * cw, math.ceil(max((a + b) / 2 for a, b in zip(chars, chars[1:])) * cw + space - gap))
 
 
+
+
 class ButtonRow(tk.Frame):
     """The buttons of a top row, at its right, in clusters (e.g. the chart's bar sizes | trade |
     zoom). Spacing is measured between the displayed texts of neighboring buttons:
-    - within a cluster, the closest pair of texts is SPACE chars apart (2 when there is room, down
-      to 1 as the row narrows); the button that pair needs widest sets the width of every button
-      of the cluster (texts centered), so other pairs end up further apart;
-    - between clusters, the closest texts are 3 chars apart.
+    - within a cluster, the closest pair of texts is 2 chars apart; the button that pair needs
+      widest sets the width of every button of the cluster (texts centered), so other pairs end
+      up further apart;
+    - between clusters, the closest texts are 3 chars apart;
+    - cramped (the row doesn't fit so): both 1 char less, 1 and 2 (SPACE: wanted, cramped);
+    - a button is text in a box: its text centered, at least PAD_MIN from its outline each side,
+      so at the window's edge (outline BOX_INSET in) its text is at least TEXT_INSET in, as a
+      table's edge column.
     Below that, buttons with a least width (shrink) cut their text with "…". Pack it side="right"
     in the bar, after the left-hand items; call fit(room) with the width it may take; least is
     the narrowest it gets. clusters: [[(text, command, shrink or None), ...], ...];
     .buttons: text -> TextButton."""
     GAP = 1            # px between the buttons of a cluster
-    SPACE = (2, 1)     # chars between the closest texts in a cluster: wanted, least
-    BETWEEN = 3        # chars between the closest texts of neighboring clusters
+    SPACE = (2, 1)     # chars between the closest texts in a cluster: wanted, cramped
+    BETWEEN = 3        # chars between the closest texts of neighboring clusters (cramped: 1 less,
+                       # as within them: always SPACE + 1)
     SOLO_PAD = 0.5     # chars of padding each side of a button alone in its cluster
+    PAD_MIN = TEXT_INSET - BOX_INSET  # px of padding each side of every button's text, at least
 
     def __init__(self, bar, font, clusters):
         super().__init__(bar, bg=BG)
@@ -163,7 +294,8 @@ class ButtonRow(tk.Frame):
 
     def layout(self, space, chars):
         """(total width, [(pad, width chars) per cluster], [gap px before each cluster]) with the
-        closest texts in a cluster `space` px apart and texts `chars` (per button) long."""
+        closest texts in a cluster `space` px apart (between clusters: 1 char more) and texts
+        `chars` (per button) long."""
         cw, it = self.cw, iter(chars)
         sizes, ends = [], []
         for row in self.clusters:
@@ -171,13 +303,14 @@ class ButtonRow(tk.Frame):
             widest = max(n)
             if len(row) > 1:
                 need = cluster_width(cw, n, self.GAP, space)
-                pad = max(0, math.ceil((need - widest * cw) / 2))
+                pad = max(self.PAD_MIN, math.ceil((need - widest * cw) / 2))
             else:
-                pad = round(self.SOLO_PAD * cw)
+                pad = max(self.PAD_MIN, round(self.SOLO_PAD * cw))
             w = widest * cw + 2 * pad
             sizes.append((pad, widest))
             ends.append(((w - n[0] * cw) / 2, (w - n[-1] * cw) / 2, len(row) * w + (len(row) - 1) * self.GAP))
-        gaps = [0] + [max(0, math.ceil(self.BETWEEN * cw - ends[k][1] - ends[k + 1][0]))
+        between = space + (self.BETWEEN - self.SPACE[0]) * cw
+        gaps = [0] + [max(0, math.ceil(between - ends[k][1] - ends[k + 1][0]))
                       for k in range(len(ends) - 1)]
         return sum(e[2] for e in ends) + sum(gaps), sizes, gaps
 
@@ -185,24 +318,31 @@ class ButtonRow(tk.Frame):
     def least(self):
         return self.layout(self.SPACE[1] * self.cw, [b.least for b in self.all()])[0]
 
-    def fit(self, room):
+    def box_gap(self, space):
+        """px from a box to the first button's outline: as within a cluster (space)."""
+        return space
+
+    def fit(self, room, box=False):
+        """Lay the buttons out in room px. box: room starts at a box's right edge, and the first
+        button's outline keeps the box gap from it (as within a cluster: 2 chars, cramped 1)."""
         bs = self.all()
         full = [len(b.label) for b in bs]
         chars = full
-        for space in range(self.SPACE[0] * self.cw, self.SPACE[1] * self.cw - 1, -1):  # 2 chars first, px by px
+        for space in (self.SPACE[0] * self.cw, self.SPACE[1] * self.cw):  # 2 / 3 chars, cramped 1 / 2
             total, sizes, gaps = self.layout(space, full)
-            if total <= room:
+            if total + (self.box_gap(space) if box else 0) <= room:
                 break
-        else:  # 1 char apart and still too wide: cut the texts that may shrink
+        else:  # cramped and still too wide: cut the texts that may shrink
             space = self.SPACE[1] * self.cw
+            room -= self.box_gap(space) if box else 0
             fixed = self.layout(space, [0] * len(bs))[0]
             chars = fit(full, [b.least for b in bs], max(0, (room - fixed) // self.cw))
             total, sizes, gaps = self.layout(space, chars)
+        self.space = space  # px between the closest texts within a cluster (for checks)
         state = (tuple(sizes), tuple(gaps), tuple(chars))
         if state == self.state:
             return
         self.state = state
-        self.space = space  # px between the closest texts within a cluster (for checks)
         k = 0
         for row, (pad, widest), gap in zip(self.clusters, sizes, gaps):
             for i, b in enumerate(row):
@@ -276,7 +416,7 @@ class Entry(tk.Entry):
             self.focus_set()
 
     def set_hint(self, text):
-        """A dim placeholder (e.g. "+ symbol") over the box while it is empty and not focused;
+        """A dim placeholder (e.g. "symbol") over the box while it is empty and not focused;
         not part of the text (get() stays "")."""
         self.hint_l = tk.Label(self.box, text=text, font=self["font"], bg=BG, fg=DIM, padx=0, pady=0)
         self.hint_l.bind("<Button-1>", lambda e: self.click())
@@ -577,7 +717,7 @@ class Dropdown(tk.Frame):
     """Value box like Entry (same border and text inset) that opens a DropList of its choices
     under it, or above it when the window has no room below. choices: [(value, label)];
     command(value) runs when the user picks a different value. hint: dim text while there is no
-    value (e.g. "+ watchlist"), as Entry.set_hint."""
+    value (e.g. "watchlist"), as Entry.set_hint."""
 
     def __init__(self, parent, font, choices, value, command, hint=None):
         super().__init__(parent, bg=BG, highlightthickness=1, highlightbackground=BOX_ON,
@@ -765,6 +905,88 @@ class _Rect(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("w", ctypes.c_double), ("h", ctypes.c_double)]
 
 
+class _Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+_cg = None
+
+
+def _load_cg():
+    """CoreGraphics / CoreFoundation window-list functions (window_pid_at, window_stack)."""
+    global _cg
+    cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    cf.CFArrayGetCount.restype, cf.CFArrayGetCount.argtypes = ctypes.c_long, [ctypes.c_void_p]
+    cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    _cg = cg, cf, ctypes.c_void_p.in_dll(cg, "kCGWindowOwnerPID").value
+
+
+def window_pid_at(x, y):
+    """Process id of the frontmost window (any app's) at screen point (x, y), in Tk coordinates
+    (top left of the main screen); None if there is none or it can't be told."""
+    if sys.platform != "darwin":
+        return None
+    _msg(ctypes.c_void_p)
+    screens = _call(_objc.objc_getClass(b"NSScreen"), "screens")
+    first = _call(screens, "objectAtIndex:", ctypes.c_void_p, ctypes.c_ulong(0))
+    h = _call(first, "frame", _Rect).h  # Cocoa: origin bottom left of the first screen
+    n = _call(_objc.objc_getClass(b"NSWindow"), "windowNumberAtPoint:belowWindowWithWindowNumber:",
+              ctypes.c_long, _Point(x, h - y), ctypes.c_long(0))
+    if n <= 0:
+        return None
+    if _cg is None:
+        _load_cg()
+    cg, cf, key = _cg
+    arr = cg.CGWindowListCopyWindowInfo(8, n)  # kCGWindowListOptionIncludingWindow: just window n
+    if not arr:
+        return None
+    try:
+        if cf.CFArrayGetCount(arr) < 1:
+            return None
+        num = cf.CFDictionaryGetValue(cf.CFArrayGetValueAtIndex(arr, 0), key)
+        pid = ctypes.c_int32()
+        return pid.value if num and cf.CFNumberGetValue(num, 3, ctypes.byref(pid)) else None  # SInt32
+    finally:
+        cf.CFRelease(arr)
+
+
+def window_stack():
+    """On-screen app windows (normal level), front to back: [(pid, window number)]; None if it
+    can't be told (not macOS)."""
+    if sys.platform != "darwin":
+        return None
+    if _cg is None:
+        _load_cg()
+    cg, cf, pid_key = _cg
+    num_key = ctypes.c_void_p.in_dll(cg, "kCGWindowNumber").value
+    layer_key = ctypes.c_void_p.in_dll(cg, "kCGWindowLayer").value
+    arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)  # on screen only, no desktop elements
+    if not arr:
+        return None
+    out = []
+    try:
+        for i in range(cf.CFArrayGetCount(arr)):
+            d = cf.CFArrayGetValueAtIndex(arr, i)
+            vals = []
+            for key in (pid_key, num_key, layer_key):
+                v, x = cf.CFDictionaryGetValue(d, key), ctypes.c_int32()
+                vals.append(x.value if v and cf.CFNumberGetValue(v, 3, ctypes.byref(x)) else None)
+            if vals[2] == 0 and None not in vals:
+                out.append((vals[0], vals[1]))
+    finally:
+        cf.CFRelease(arr)
+    return out
+
+
 def screen_area(root):
     """Usable part of the main screen (below the menu bar, beside the dock) in Tk coordinates:
     (left, top, width, height)."""
@@ -784,6 +1006,55 @@ def cells_size(root, cols, rows):
     excludes it)."""
     _, _, sw, sh = screen_area(root)
     return math.ceil(cols * sw / GRID_CELLS), math.floor(rows * sh / GRID_CELLS) - TITLE_BAR
+
+
+def min_width(root, cols):
+    """The least width of a window whose default is cols grid cells wide: that width (rounded
+    down, so a window snapped to cols cells is never below it)."""
+    _, _, sw, _ = screen_area(root)
+    return math.floor(cols * sw / GRID_CELLS)
+
+
+MIN_ROWS = 4  # the least height of most windows, in grid cells (not the chart's or trade's)
+
+
+def min_height(root, rows=MIN_ROWS):
+    """The least (Tk) height of a window rows grid cells tall, title bar excluded (rounded down)."""
+    _, _, _, sh = screen_area(root)
+    return math.floor(rows * sh / GRID_CELLS) - TITLE_BAR
+
+
+def cap_content(root, px, cells=True):
+    """The window resizes freely; its content stops widening at its optimal width: px (the
+    content in full; cells: rounded up to whole grid cells). Past it, the extra is empty space
+    at the right: every widget packed in the window gets it as right padding (on top of its
+    own). Call again when px changes."""
+    if cells:
+        _, _, sw, _ = screen_area(root)
+        px = cells_size(root, min(GRID_CELLS, max(1, math.ceil(px / (sw / GRID_CELLS) - 1e-9))), 1)[0]
+    first = not hasattr(root, "_cap_px")
+    root._cap_px = px
+    if first:
+        pads = {}  # packed widget -> its own (left, right) padding
+
+        def two(p):  # pack_info's padx: a number or a pair
+            p = p if isinstance(p, (tuple, list)) else str(p).split()
+            p = [int(float(x)) for x in p] or [0]
+            return p[0], p[-1]
+
+        def apply(e=None):
+            if e is not None and e.widget is not root:
+                return
+            extra = max(0, root.winfo_width() - root._cap_px)
+            for w in root.pack_slaves():
+                if w not in pads:
+                    pads[w] = two(w.pack_info().get("padx", 0))
+                left, right = pads[w]
+                if two(w.pack_info().get("padx", 0)) != (left, right + extra):
+                    w.pack_configure(padx=(left, right + extra))
+        root._cap_apply = apply
+        root.bind("<Configure>", apply, add="+")
+    root.after_idle(root._cap_apply)
 
 
 def mouse_down():

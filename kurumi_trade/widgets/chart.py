@@ -6,7 +6,8 @@
   after its last stored bar.
 - Toolbar: link group, symbol box (search suggestions), bar size, trade (ungrouped trade
   windows take this symbol) and zoom at the right. A new chart is START_CELLS grid cells, where
-  every button shows in full; narrower, they shrink (as other widgets' columns).
+  every button shows in full (1 char apart; the symbol box is symbolbox.symbol_px, sized for
+  it); narrower, they shrink (as other widgets' columns).
 - Trackpad scrolling pans through history.
 
 Standalone (development): python3 -m kurumi_trade.widgets.chart [SYMBOL] [PERIOD] [VISIBLE_BARS]
@@ -31,17 +32,17 @@ from decimal import Decimal
 
 from .. import dxlink, orders, ui
 from ..api import ApiError, access_token
-from ..market import (NY, Calendar, future_hours, load_holidays, price_decimals, resolve_symbol, symbol_kind,
+from ..market import (NY, Calendar, future_hours, index_hours, load_holidays, price_decimals, resolve_symbol, symbol_kind,
                       tick_size)
 from .base import Link, data_dir, parse_args, setup_window
-from .symbolbox import FULL_SYMBOL_CHARS, SymbolBox
+from .symbolbox import BOX_GAP, FULL_SYMBOL_CHARS, SymbolBox, symbol_px
 
 PERIODS = ["1m", "15m", "1h", "1d", "1w"]
 DEFAULT_PERIOD = "1m"  # every chart loads at this bar size (new, restored, refreshed): a bar size
                         # picked lives only while the chart runs, not in the layout
 BAR_MIN = 3     # the trade button shrinks to this many chars ("tr…")
 MIN_H = 200     # least window height (points)
-START_CELLS = (10, 10)  # a new chart's size in grid cells (title bar included); the toolbar fits in full
+START_CELLS = (7, 10)  # a new chart's size in grid cells (title bar included); it sets every symbol box's width
 OHLCV_MIN = 4   # OHLCV fields shrink to this many chars ("O 7…")
 PMIN = {"1m": 1, "15m": 15, "1h": 60, "1d": 1440, "1w": 10080}  # minutes per bar
 
@@ -254,7 +255,7 @@ def instrument(raw, current=None):
         kind = symbol_kind(sym, access)
         tick = tick_size(sym, kind, access)
         dec = None if tick is None else max(0, -tick.normalize().as_tuple().exponent)
-        hours = future_hours(sym) if kind == "future" else None
+        hours = future_hours(sym) if kind == "future" else index_hours(sym) if kind == "index" else None
     if sym == current:
         return None, None, None, None, None
     return sym, Calendar(kind, load_holidays(access), hours), dec, tick, name
@@ -392,6 +393,8 @@ def to_tm(t, period):
     return time.gmtime(t / 1000) if PMIN[period] >= 1440 else time.localtime(t / 1000)
 
 
+AXIS_CHARS = 8  # the price axis: its labels and tags this wide; a longer price is cut with "…" (never rounded)
+AXIS_MAX = 10  # the price axis widens with the window, a char per char past its least width, up to this
 VOL_FRAC, VOL_ALPHA = 0.18, 0.35  # volume height (fraction of plot) and opacity
 
 
@@ -423,13 +426,15 @@ class Chart:
         bar = tk.Frame(root, bg=self.BG)
         bar.pack(fill="x", padx=self.MARGIN, pady=(self.MARGIN, 0))
         self.gbtn = ui.GroupButton(bar, group, self.set_group, self.font)
-        self.gbtn.pack(side="left", padx=(0, 4))
+        self.gbtn.pack(side="left", padx=(0, ui.CHIP_SPACE))
         self.box = SymbolBox(bar, self.font, NAME, self.pick_symbol, lambda: self.cv.focus_set(),
-                             width=FULL_SYMBOL_CHARS)  # any symbol in full (options from a link group)
+                             width=FULL_SYMBOL_CHARS, px=symbol_px(root, self.font))  # longer: cut with …
         self.box.pack(side="left", ipady=3)
         self.title = None
         self.pvar = tk.StringVar(value=PERIOD0)
         self.cw = tkfont.Font(font=self.font).measure("0")
+        # the price axis: 4 px, AXIS_CHARS, and the labels' right end ui.TEXT_INSET from the window edge
+        self.set_axis(AXIS_CHARS)
         self.bar = bar
         # at the right: bar sizes | trade (a trade window takes this chart's symbol: the group's,
         # else an ungrouped one, else a new one beside the chart) | zoom
@@ -458,29 +463,37 @@ class Chart:
         self.geo, self.dec = None, 2
         root.after(100, self.tick)
 
+    def set_axis(self, n):
+        """The price axis n chars wide: 4 px, n chars, and the labels' right end ui.TEXT_INSET
+        from the window edge."""
+        self.axis_chars = n
+        self.PAD_R = 4 + n * self.cw + ui.TEXT_INSET - self.MARGIN
+
     # ---- toolbar sizing ----
     def fit_bar(self):
-        """The buttons (ui.ButtonRow) take the room right of the symbol box: the closest button
-        texts 2 chars apart when there is room (down to 1), and 3 chars from the box to the first
-        button's text (as between clusters). The window's least width is the row at its narrowest."""
+        """The buttons (ui.ButtonRow) take the room right of the symbol box: the button texts
+        2 chars apart in a cluster and 3 between clusters, the first button's outline 2 chars from
+        the box, when there is room, else 1, 2 and 1 (cramped; BOX_GAP). The symbol box widens
+        into what the buttons leave at their wanted spacing. The window's least width is the row
+        at its narrowest."""
         row, cw = self.row, self.cw
-        left0 = self.gbtn.winfo_reqwidth() + 4 + self.box.entry.box.winfo_reqwidth()
         bw = self.bar.winfo_width()
         full = [len(b.label) for b in row.all()]
-        first = row.clusters[0][0]
-
-        def left(space):  # the left-hand items + the gap to the first button (3 chars to its text)
-            _, sizes, _ = row.layout(space, full)
-            pad, widest = sizes[0]
-            margin = (widest * cw + 2 * pad - len(first.label) * cw) / 2
-            return left0 + max(0, math.ceil(ui.ButtonRow.BETWEEN * cw - margin))
-        space = next((sp for sp in range(row.SPACE[0] * cw, row.SPACE[1] * cw - 1, -1)
-                      if row.layout(sp, full)[0] + left(sp) <= bw), row.SPACE[1] * cw)
-        row.fit(bw - left(space))
+        chip = self.gbtn.winfo_reqwidth() + ui.CHIP_SPACE
+        if bw > 1:  # the symbol box widens into what the buttons, at their wanted spacing, leave
+            self.box.grow(bw - chip - BOX_GAP[0] * cw - row.layout(row.SPACE[0] * cw, full)[0])
+        least0 = chip + self.box.base_px  # the window's least width: the box at its least
+        least_bar = max(least0 + BOX_GAP[1] * cw + row.least, ui.min_width(self.root, START_CELLS[0]) - 2 * self.MARGIN)
+        axis = max(AXIS_CHARS, min(AXIS_MAX, AXIS_CHARS + (bw - least_bar) // cw)) if bw > 1 else self.axis_chars
+        if axis != self.axis_chars:  # past the least width: a char wider per char, up to AXIS_MAX
+            self.set_axis(axis)
+            state["dirty"] = True  # redrawn at the next tick (once there are bars)
+        row.fit(bw - chip - self.box.entry.box.winfo_reqwidth(), box=True)
         # only when it changes: setting minsize makes Tk (macOS) set the window's frame again from
         # its origin before the drag, so doing it on every Configure of a left-edge drag sent the
         # right edge running
-        least = (left(row.SPACE[1] * cw) + row.least + 2 * self.MARGIN, MIN_H)
+        least = (max(least0 + BOX_GAP[1] * cw + row.least + 2 * self.MARGIN, ui.min_width(self.root, START_CELLS[0])),
+                 MIN_H)  # never narrower than a new chart
         if least != getattr(self, "least", None):
             self.least = least
             self.root.minsize(*least)
@@ -511,9 +524,6 @@ class Chart:
         if m.get("op") == "close":
             self.close()
             return False
-        if m.get("op") == "raise":  # another kurumi trade window was activated
-            ui.raise_windows(m.get("below"))
-            return True
         if m.get("op") != "set":
             return True
         if "group" in m:
@@ -614,7 +624,7 @@ class Chart:
         link.health("stall", f"feed: no messages for over {STALL_S} s" if silent else None)
         if self.title != NAME:  # window title + symbol box follow the current symbol
             self.title = NAME
-            self.root.title(NAME)
+            self.root.title(orders.option_label(NAME) or NAME)
             self.box.show(NAME)
             link.report(symbol=NAME)  # the session syncs the link group
         if state.get("error") == "same":  # already showing it
@@ -747,7 +757,7 @@ class Chart:
         for j in range(6):  # price grid, drawn first so volume bars cover it
             p = lo + (hi - lo) * j / 5
             cv.create_line(self.PAD_L, y(p), w - self.PAD_R, y(p), fill=self.GRID, dash=(1, 3))
-            self.text(w - self.PAD_R + 4, y(p), anchor="w", text=fp(p), fill=self.FG, tags="axis")
+            self.text(w - self.PAD_R + 4, y(p), anchor="w", text=ui.clip(fp(p), self.axis_chars), fill=self.FG, tags="axis")
 
         # volume bars: over the grid, under the candles; colors pre-blended
         # with the background to look semi-transparent (Tk canvas has no alpha)
@@ -771,13 +781,13 @@ class Chart:
 
         _, (o, hh, ll, c, v) = last  # live last bar, even when paged back
         col = self.bar_color(o, c) if live else self.DIM  # feed down / silent: the price isn't current
-        fields = [f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:,.0f}"]
+        fields = [f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"]
         self.text(self.PAD_L, 8, anchor="nw", fill=col,
                   text=self.ohlcv(fields + ([status.strip()] if status else []), w))
         if lo <= c <= hi:  # last-price line only when it falls inside the visible range
             cv.create_line(self.PAD_L, y(c), w - self.PAD_R, y(c), fill=col, dash=(2, 3))
             cv.create_rectangle(w - self.PAD_R, y(c) - 9, w, y(c) + 9, fill=col, outline=col)
-            self.text(w - self.PAD_R + 4, y(c), anchor="w", text=fp(c), fill=self.BG)
+            self.text(w - self.PAD_R + 4, y(c), anchor="w", text=ui.clip(fp(c), self.axis_chars), fill=self.BG)
         self.draw_end_button(w, h)
         self.draw_crosshair()
 
@@ -841,7 +851,7 @@ class Chart:
         cv.create_line(xc, self.PAD_T, xc, h - self.PAD_B, fill=self.XH, dash=(2, 4), tags="xh")
         cv.create_line(self.PAD_L, my, w - self.PAD_R, my, fill=self.XH, dash=(2, 4), tags="xh")
         cv.create_rectangle(w - self.PAD_R, my - 9, w, my + 9, fill=self.XH_BG, outline=self.XH_BG, tags="xh")
-        self.text(w - self.PAD_R + 4, my, anchor="w", text=fp(price), fill=self.BG, tags="xh")
+        self.text(w - self.PAD_R + 4, my, anchor="w", text=ui.clip(fp(price), self.axis_chars), fill=self.BG, tags="xh")
         fmt = "%Y-%m-%d" if PMIN[g["period"]] >= 1440 else "%m-%d %H:%M"
         tl = time.strftime(fmt, to_tm(t, g["period"]))
         cv.create_rectangle(xc - 50, h - self.PAD_B, xc + 50, h, fill=self.XH_BG, outline=self.XH_BG, tags="xh")
@@ -853,7 +863,7 @@ class Chart:
         col = self.bar_color(o, c)
         cv.create_rectangle(0, 0, w - self.PAD_R, self.PAD_T - 2, fill=self.BG, outline=self.BG, tags="xh")
         self.text(self.PAD_L, 8, anchor="nw", fill=col, tags="xh",
-                  text=self.ohlcv([f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:,.0f}"], w))
+                  text=self.ohlcv([f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"], w))
 
 
 def main():
@@ -877,6 +887,7 @@ def main():
     cur = Series(PERIOD0)
     threading.Thread(target=lambda: asyncio.run(stream()), daemon=True).start()
     root = tk.Tk()
+    root.title(orders.option_label(NAME) or NAME)  # the window's title: just the symbol (options in words)
     setup_window(root, link, st.get("geometry") or default_size(root))
     chart = Chart(root, st.get("group"))
     link.report(period=None, group=chart.gbtn.group)  # (drops a bar size saved before)

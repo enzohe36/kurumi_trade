@@ -84,9 +84,77 @@ def test_open_expirations():
 
 def test_labels_and_cells():
     e = {**exp("2026-12-11", "AM"), "root": "EW2", "underlying": "/ESZ6"}
-    assert O.exp_label(e, date(2026, 12, 7), True) == "Dec 11 4d EW2 AM /ESZ6"
+    assert O.exp_label(e, date(2026, 12, 7), True) == "EW2 12/11 Fri 4d"
+    assert O.exp_label({**exp("2026-12-08", "PM"), "root": "SPY"}, date(2026, 12, 8)) == "SPY 12/08 Tue 0d"
     c = O.side_cells({"bid": "0", "ask": "3.1", "volatility": "0.1867", "delta": "-0.5", "open-interest": 0,
                       "volume": None}, SPXW)
-    assert c == {"bid": "-", "ask": "3.10", "iv": "18.7", "Δ": "-0.50", "oi": "0", "vol": "-"}
+    assert c == {"bid": "-", "ask": "3.10", "P(T)": "-", "oi": "0", "vol": "-"}  # no spot: no P(T)
+
+
+def test_side_cells_without_quote():
     assert O.side_cells(None, SPXW)["bid"] == "-"
 
+
+
+def test_touch_probability():
+    p = O.touch_prob(Decimal("100"), Decimal("110"), Decimal("0.2"), 30 / 365.25)
+    assert abs(p - 0.0965) < 0.002                                   # 2·N(-ln(1.1)/(0.2·√t))
+    assert O.touch_prob(Decimal("100"), Decimal("90.909"), Decimal("0.2"), 30 / 365.25) == pytest.approx(p, abs=1e-4)
+    assert O.touch_prob(Decimal("100"), Decimal("100"), Decimal("0.2"), 0.1) == 1.0   # at the spot
+    assert O.touch_prob(Decimal("100"), Decimal("110"), None, 0.1) is None
+    assert O.touch_prob(Decimal("100"), Decimal("110"), Decimal("0.2"), 0) is None    # expired
+    assert [O.pt_text(x) for x in (None, 0.001, 0.37, 1.0)] == ["-", "<1%", "37%", "100%"]
+
+
+def test_pt_from_each_options_own_iv():
+    inst = O.orders.Instrument("Equity Option", "", ticks=[(None, Decimal("0.01"))])
+    t = 30 / 365.25
+    c = O.side_cells({"bid": "1", "ask": "1.02", "volatility": "0.2"}, inst, Decimal("100"), Decimal("110"), t)
+    p = O.side_cells({"bid": "9", "ask": "9.2", "volatility": "0.25"}, inst, Decimal("100"), Decimal("110"), t)
+    assert c["P(T)"] == O.pt_text(O.touch_prob(Decimal("100"), Decimal("110"), Decimal("0.2"), t))
+    assert c["P(T)"] != p["P(T)"]                                          # its own IV each
+    assert O.side_cells({"bid": "1", "ask": "1.02"}, inst, Decimal("100"), Decimal("110"), t)["P(T)"] == "-"
+
+
+def test_expires_at():
+    e = {"stops": None, "date": "2026-12-18", "settlement": "PM"}
+    assert O.expires_at(e).astimezone(O.ET).strftime("%H:%M") == "16:00"
+    assert O.expires_at({**e, "settlement": "AM"}).astimezone(O.ET).strftime("%H:%M") == "09:30"
+    stop = datetime(2026, 12, 18, 21, 0, tzinfo=timezone.utc)
+    assert O.expires_at({**e, "stops": stop}) == stop
+
+
+def test_implied_spot_at_closest_call_put():
+    D = Decimal
+    strikes = [{"strike": D(k), "call": f"C{k}", "put": f"P{k}"} for k in (7200, 7210, 7250)]
+    q = {"C7200": {"bid": "21.0", "ask": "21.4"}, "P7200": {"bid": "9.0", "ask": "9.2"},     # 7212.1
+         "C7210": {"bid": "15.0", "ask": "15.4"}, "P7210": {"bid": "13.0", "ask": "13.2"},   # 7212.1, closest
+         "C7250": {"bid": "16.6", "ask": "16.8"}, "P7250": {"bid": "54.9", "ask": "55.1"}}
+    assert O.implied_spot(strikes, q) == D("7212.1")
+    q["C7210"] = {"bid": "0", "ask": "15.4"}  # one-sided: left out
+    assert O.implied_spot(strikes, q) == D("7212.1")  # (7200's)
+    assert O.implied_spot(strikes, {}) is None
+
+
+def test_spot_index_overnight_uses_implied_or_dims():
+    D = Decimal
+
+    class Cal:
+        def __init__(self, open_):
+            self.open_ = open_
+
+        def session_at(self, t):
+            return (0, 1) if self.open_ else None
+
+    strikes = [{"strike": D(7250), "call": "C", "put": "P"}]
+    e = {"underlying": "SPX", "underlying_type": "Index", "strikes": strikes}
+    w = O.Options.__new__(O.Options)
+    w.quotes = {"SPX": {"mark": "7253.2"}, "C": {"bid": "16.6", "ask": "16.8"}, "P": {"bid": "54.9", "ask": "55.1"}}
+    w.index_cal = Cal(True)
+    assert w.spot(e) == (D("7253.2"), "own")  # calculated now: its own value
+    w.index_cal = Cal(False)
+    assert w.spot(e) == (D("7211.7"), "implied")
+    del w.quotes["P"]
+    assert w.spot(e) == (D("7253.2"), "old")
+    e2 = dict(e, underlying="SPY", underlying_type="Equity")
+    assert w.spot(e2) == (None, "own")  # (no SPY quote) stocks: always their own

@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 
 from .api import ApiError, access_token, request
-from .market import (FUT_ROOT, clear_futures, futures_contract, futures_contracts, pick_contract,
+from .market import (NY, FUT_ROOT, clear_futures, futures_contract, futures_contracts, pick_contract,
                      symbol_kind)
 
 TYPES = ["Limit", "Market", "Stop", "Stop Limit"]
@@ -102,9 +102,7 @@ class Instrument:
     def average(self, p):
         """An average price (of several fills) as text: rounded to the tick's decimals (stocks:
         cents, 4 decimals below $1) but not snapped to the tick, since averages lie between."""
-        p = Decimal(str(p))
-        d = self.decimals(p)
-        return f"{p.quantize(Decimal(1).scaleb(-d), ROUND_HALF_UP):,.{d}f}"
+        return show_price(p, self)
 
     def decimals(self, p=None):
         least = 2 if self.type == "Equity" or self.option else 0  # stock and option prices: cents
@@ -213,8 +211,53 @@ def front(root):
 # ---- options ----
 OCC = re.compile(r"^([A-Z0-9]{1,6}) *(\d{6})([CP])(\d{8})$")         # SPY   261218C00600000
 EQ_STREAMER = re.compile(r"^\.([A-Z0-9]{1,6})(\d{6})([CP])(\d+(?:\.\d+)?)$")  # .SPY261218C600
-FUT_OPTION = re.compile(r"^\./([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2} ")      # ./ESZ6 EW2Z6 261211C6040
+# a futures option: "." then two 6-char fields padded with spaces (the future, the option
+# contract), then date, C / P, strike: ./ESZ6 E2BZ6 261208C7045, ./MNQZ6MN2BZ6261208C26600 (no
+# space: both fields full), ./6EH7 EUUF7 270108C1.13
+FUT_MONTH = re.compile(r"^/([A-Z0-9]+)[FGHJKMNQUVXZ]\d{1,2}$")  # /MNQZ6 -> MNQ
 CHAIN_TTL = 600.0  # seconds a fetched chain is reused
+
+
+def fut_option(s):
+    """A futures option symbol's parts: (future /MNQZ6, product /MNQ, date YYMMDD, C / P,
+    strike text), or None if s isn't one."""
+    s = str(s).upper()
+    if not s.startswith("./") or len(s) < 21:
+        return None
+    future, code = s[1:7].rstrip(), s[7:13].rstrip()
+    m = re.match(r"^(\d{6})([CP])(\d+(?:\.\d+)?)$", s[13:])
+    f = FUT_MONTH.match(future)
+    if not m or not f or " " in future or not code or " " in code or not code.isalnum():
+        return None
+    return future, "/" + f.group(1), m.group(1), m.group(2), m.group(3)
+
+
+def short_symbol(s):
+    """How a symbol is shown in lists: an equity option in its short (streamer) form,
+    "SPY   261218C00600000" -> .SPY261218C600; anything else as it is (futures options: their
+    order symbol, ./ESZ6 EW2Z6 261211C6040, as Instrument.link)."""
+    m = OCC.match(str(s).strip())
+    if not m:
+        return s
+    root, d, cp, k = m.groups()
+    return f".{root}{d}{cp}{(Decimal(k) / 1000).normalize():f}"
+
+
+def option_label(s):
+    """An option symbol in words for window titles: "SPY 12/08 call 730" (equity options: their
+    root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12/11
+    call 6040). None if s isn't an option symbol."""
+    s = str(s).strip()
+    m = EQ_STREAMER.match(s) or OCC.match(s)
+    if m:
+        root, d, cp, k = m.groups()
+        strike = Decimal(k) / (1000 if OCC.match(s) else 1)
+    elif (f := fut_option(s)):
+        root, _, d, cp, k = f
+        strike = Decimal(k)
+    else:
+        return None
+    return f"{root} {d[2:4]}/{d[4:6]} {'call' if cp == 'C' else 'put'} {strike.normalize():f}"
 _chains = {}       # underlying -> (monotonic time, chain())
 _chains_lock = threading.Lock()
 
@@ -245,7 +288,9 @@ def chain(underlying, fresh=False):
     if key.startswith("/"):
         try:
             d = request("GET", f"/futures-option-chains/{key[1:]}/nested", access)["data"]
-        except ApiError:
+        except ApiError as e:
+            if not e.definite:  # no answer (server error): not "no options"
+                raise
             raise LookupError(f"no options for {key}") from None
         for oc in d.get("option-chains", []):
             for e in oc["expirations"]:
@@ -259,8 +304,10 @@ def chain(underlying, fresh=False):
         kind = "Future Option"
     else:
         try:
-            items = request("GET", f"/option-chains/{key}/nested", access)["data"]["items"]
-        except ApiError:
+            items = request("GET", f"/option-chains/{urllib.parse.quote(key, safe='')}/nested", access)["data"]["items"]
+        except ApiError as e:
+            if not e.definite:  # no answer (server error): not "no options"
+                raise
             raise LookupError(f"no options for {key}") from None
         utype = "Index" if symbol_kind(key, access) == "index" else "Equity"
         for c in items:
@@ -298,11 +345,13 @@ def option_instrument(s):
     if OCC.match(s):
         try:
             d = request("GET", "/instruments/equity-options/" + urllib.parse.quote(s), access_token())["data"]
-        except ApiError:
+        except ApiError as e:
+            if not e.definite:  # no answer (server error): not "no options"
+                raise
             raise LookupError(f"no option {s.strip()}") from None
         under, kind = d["underlying-symbol"], "Equity Option"
-    elif (m := FUT_OPTION.match(s)):
-        under, kind = "/" + m.group(1), "Future Option"
+    elif (f := fut_option(s)):
+        under, kind = f[1], "Future Option"
     else:
         return None
     for e in chain(under)["expirations"]:
@@ -385,6 +434,7 @@ def clear_caches():
     """Forget looked-up instruments, option chains, session rules and listed futures contracts
     (a refresh)."""
     _instruments.clear()
+    _no_ticks.clear()
     _sessions.clear()
     _fronts.clear()
     clear_futures()
@@ -414,6 +464,34 @@ def quote(inst):
     sym = urllib.parse.quote(inst.symbol, safe="/")
     q = request("GET", f"/market-data/by-type?{QUOTE_KIND[inst.type]}={sym}", access_token())["data"]["items"][0]
     return Decimal(q["bid"]), Decimal(q["ask"])
+
+
+STREAM_HOURS = (4, 20)  # ET hours: a stock's / equity option's live feed quote is used only from 04:00 to 20:00
+
+
+def streamed(inst, now=None):
+    """Whether inst's bid / ask may come from the live feed (DXLink) now. Stocks and equity
+    options: only 04:00-20:00 ET (pre-market to after-hours). Overnight DXLink keeps the last
+    after-hours quote, which looks live but isn't (unverified that it has none; until then the
+    REST snapshot is used there). Futures and the rest: always."""
+    if _inst(inst).type not in ("Equity", "Equity Option"):
+        return True
+    h = (now or datetime.now(timezone.utc)).astimezone(NY).hour
+    return STREAM_HOURS[0] <= h < STREAM_HOURS[1]
+
+
+def show_price(p, inst=None):
+    """A price as text, the one rule for every price shown: the decimals of inst's tick at p,
+    padded with zeros and rounded halves up, not snapped to the tick (an average of fills lies
+    between ticks); inst unknown (its tick couldn't be looked up): at least 2 decimals, more
+    when p has them, never rounded. "-" for None."""
+    if p is None:
+        return "-"
+    p = Decimal(str(p))
+    if inst is None:
+        return f"{p:.{max(2, -p.normalize().as_tuple().exponent)}f}"
+    d = inst.decimals(p)
+    return f"{p.quantize(Decimal(1).scaleb(-d), ROUND_HALF_UP):.{d}f}"
 
 
 def to_tick(p):
@@ -454,10 +532,66 @@ def _num(v, name, positive=True):
     return d
 
 
-def build(inst, side, quantity, type, tif, price=None, stop=None, held=0):
+CMP = {"gte": "≥", "lte": "≤"}              # condition comparators (tastytrade's) and how they show
+COND_ACTIONS = {"route": "send", "cancel": "cancel"}  # what a met condition does, and its word here
+
+
+def trigger(raw):
+    """A symbol a condition can watch -> (symbol, instrument-type), as tastytrade's condition
+    wants them: stocks, options, futures (a root: its front contract, /ES -> /ESZ6) and indexes
+    (VIX, SPX). LookupError for unknown symbols."""
+    s = str(raw).strip().upper()
+    try:
+        i = instrument(s)
+        return i.symbol, i.type
+    except LookupError:
+        if not s.startswith(("/", ".")) and symbol_kind(s, access_token()) == "index":
+            return s, "Index"
+        raise
+
+
+def condition(symbol, comparator, threshold, action="route"):
+    """An order condition (tastytrade's rules.conditions item): when `symbol`'s last trade is
+    comparator (gte / lte) threshold, `action`: route (send the order, held at tastytrade until
+    then: status Contingent) or cancel it. Raises ValueError / LookupError."""
+    if comparator not in CMP:
+        raise ValueError(f"condition comparator must be one of {list(CMP)}")
+    if action not in COND_ACTIONS:
+        raise ValueError(f"condition action must be one of {list(COND_ACTIONS)}")
+    sym, kind = trigger(symbol)
+    return {"action": action, "symbol": sym, "instrument-type": kind, "indicator": "last",
+            "comparator": comparator, "threshold": str(_num(threshold, "condition price"))}
+
+
+def last_price(symbol, kind):
+    """The last trade price now (REST snapshot), or None when tastytrade has none."""
+    q = request("GET", f"/market-data/by-type?{QUOTE_KIND[kind]}={urllib.parse.quote(symbol, safe='/')}",
+                access_token())["data"]["items"]
+    try:
+        v = Decimal(str(q[0]["last"]))
+    except (IndexError, KeyError, ArithmeticError):
+        return None
+    return v if v > 0 else None
+
+
+def condition_met(c, last):
+    """Whether condition c holds at last price `last` (tastytrade would act on it at once)."""
+    t = Decimal(c["threshold"])
+    return last >= t if c["comparator"] == "gte" else last <= t
+
+
+def condition_text(c):
+    """"if AAPL ≤ 100" (route) / "cancel if AAPL ≥ 120"; options in their short form."""
+    if not c:
+        return ""
+    words = f"if {short_symbol(c['symbol'])} {CMP.get(c['comparator'], c['comparator'])} {c['threshold']}"
+    return words if c.get("action", "route") == "route" else f"{COND_ACTIONS.get(c['action'], c['action'])} {words}"
+
+
+def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=None):
     """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current
     signed position; it decides open vs close (selling a long closes it, selling with none opens
-    a short)."""
+    a short). cond: a condition() (not for auto mid, which places its own orders)."""
     inst = _inst(inst)
     if side not in ("buy", "sell"):
         raise ValueError("side must be buy or sell")
@@ -484,6 +618,8 @@ def build(inst, side, quantity, type, tif, price=None, stop=None, held=0):
         body["price-effect"] = "Debit" if side == "buy" else "Credit"
     if type in ("Stop", "Stop Limit"):
         body["stop-trigger"] = str(_num(stop, "stop"))
+    if cond:
+        body["rules"] = {"conditions": [cond]}
     return body
 
 
@@ -512,18 +648,54 @@ def summary(o):
     filled = sum(Decimal(str(f["quantity"])) for f in fills)
     avg = sum(Decimal(f["fill-price"]) * Decimal(str(f["quantity"])) for f in fills) / filled if filled else None
     return {"order_id": o["id"], "time": o.get("received-at"), "symbol": leg["symbol"],
-            "action": leg["action"], "side": "buy" if leg["action"].startswith("Buy") else "sell",
+            "underlying": o.get("underlying-symbol"), "itype": leg.get("instrument-type"), "action": leg["action"], "side": "buy" if leg["action"].startswith("Buy") else "sell",
             "quantity": o.get("size", leg["quantity"]), "filled": f"{Decimal(filled).normalize():f}",
             "fill_price": None if avg is None else f"{avg.quantize(Decimal('0.0001')).normalize():f}",
             "type": o["order-type"], "tif": o["time-in-force"], "price": o.get("price"),
             "stop": o.get("stop-trigger"), "status": o["status"], "cancellable": o.get("cancellable", False),
-            "error": (o.get("reject-reason") or "").strip() or None}  # why it was rejected
+            "error": (o.get("reject-reason") or "").strip() or None,  # why it was rejected
+            "condition": _condition_of(o)}
+
+
+def _condition_of(o):
+    """An API order's first condition: {symbol, comparator, threshold, action}, or None."""
+    for c in (o.get("order-rule") or {}).get("order-conditions") or []:
+        return {"symbol": c.get("symbol"), "instrument-type": c.get("instrument-type"),
+                "comparator": c.get("comparator"), "threshold": c.get("threshold"),
+                "action": (c.get("action") or "route").lower()}
+    return None
 
 
 def live():
     """The account's orders that are working or changed today (any origin: this app, the
     website, a GTC from earlier days), as tastytrade's /orders/live returns them."""
     return request("GET", f"/accounts/{account()}/orders/live", access_token())["data"]["items"]
+
+
+_no_ticks = set()  # symbols tastytrade says it can't look up (not asked again until a refresh)
+
+
+def with_ticks(items):
+    """Order summaries with their symbol's price grid: "ticks" [[below this price or None,
+    step], ...] (text), None for a stock (the stock rule: cents, 0.0001 below $1) or when it
+    can't be looked up. Instruments come from the cache (one lookup per new symbol; stocks none).
+    A lookup without an answer (network, server error) is tried again at the next poll; one that
+    tastytrade answers "no" isn't, until a refresh (clear_caches)."""
+    out = []
+    for o in items:
+        ticks, sym = None, o["symbol"]
+        if o.get("itype") not in (None, "Equity") and sym not in _no_ticks:
+            try:
+                inst = typed(o["itype"], sym)
+                grid = inst.ticks or ([(None, inst.tick)] if inst.tick else None)
+                ticks = grid and [[None if b is None else str(b), str(t)] for b, t in grid]
+            except (OSError, ApiError) as e:  # no answer (network, server error): ask at the next poll,
+                if isinstance(e, ApiError) and e.definite:  # unless the answer was "no" (delisted)
+                    _no_ticks.add(sym)
+            except Exception:  # not listed (LookupError) or not understood: asked again after a refresh
+                _no_ticks.add(sym)
+        out.append({**o, "ticks": ticks})
+    return out
 
 
 def ordered(items):
@@ -536,10 +708,11 @@ class OrderFeed:
     """The account's orders of today (live()), re-read every `interval` seconds while
     active() is true; on_change(orders) gets the full list after each change."""
 
-    def __init__(self, on_change, fetch=None, interval=1.5, merge=None):
+    def __init__(self, on_change, fetch=None, interval=1.5, merge=None, ticks=None):
         self.on_change, self.interval = on_change, interval
         self.fetch = fetch or (lambda: live())
         self.merge = merge or (lambda items: items)  # e.g. AutoMid children -> one row
+        self.ticks = ticks or (lambda items: items)  # with_ticks: each symbol's price grid
         self.lock = threading.Lock()
         self.refreshing = threading.Lock()  # one refresh at a time: an older fetch can't land last
         self.error = None   # the last refresh's failure, None once one succeeds (health check)
@@ -553,7 +726,7 @@ class OrderFeed:
     def refresh(self):
         with self.refreshing:
             try:
-                new = ordered(self.merge([summary(o) for o in self.fetch()]))
+                new = ordered(self.ticks(self.merge([summary(o) for o in self.fetch()])))
             except Exception as e:
                 self.error = e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
                 return  # network hiccup: next poll
@@ -580,7 +753,7 @@ FIRST_WAIT = 3.0    # auto mid: longest wait for the feed's first quote of the s
 class AutoMid:
     """Buy / sell `quantity` at the mid: a limit order at the mid on the tick (buying: up,
     selling: down) of a book without any order of ours, watched on every live quote update
-    (QuoteFeed; REST every REST_EVERY s if it isn't live) until everything is filled or cancel()
+    (QuoteFeed; REST every REST_EVERY s if it isn't live, or isn't streamed()) until everything is filled or cancel()
     is called. It stays (its place in line, partial fills included) while keep() holds: nobody
     better on its own side and the rounded mid unchanged. Otherwise it is cancelled, and once
     that is confirmed it is priced again from the book without it. tastytrade has no pegged
@@ -606,7 +779,7 @@ class AutoMid:
         # held from sending an order until its id is in children: the feed's merge waits on it,
         # so an order the feed already sees is never shown as a row of its own
         self.placing = threading.Lock()
-        self.status, self.error, self.price, self.live = "Working", None, None, None
+        self.status, self.error, self.price, self.live = "Live", None, None, None
         self.cancelled = False
         self.time = datetime.now(timezone.utc).isoformat()
         self.action = build(inst, side, self.quantity, "Limit", "Day", "1", held=held)["legs"][0]["action"]
@@ -617,12 +790,14 @@ class AutoMid:
     def summary(self):
         f = self.filled()
         avg = sum(p * q for p, q in self.fills) / f if f else None
-        return {"order_id": self.id, "time": self.time, "symbol": self.symbol, "action": self.action,
+        return {"order_id": self.id, "time": self.time, "symbol": self.symbol, "itype": self.inst.type,
+                "underlying": getattr(self.inst, "underlying", None) or self.symbol,
+                "action": self.action,
                 "side": self.side, "quantity": self.quantity, "filled": f"{Decimal(f).normalize():f}",
                 "fill_price": None if avg is None else f"{avg.quantize(Decimal('0.0001')).normalize():f}",
                 "type": AUTO_MID, "tif": self.tif, "price": None if self.price is None else f"{self.price:f}",
-                "stop": None, "status": self.status, "cancellable": self.status == "Working",
-                "error": self.error}
+                "stop": None, "status": self.status, "cancellable": self.status == "Live",
+                "error": self.error, "condition": None}
 
     def cancel(self):
         self.cancelled = True
@@ -664,10 +839,14 @@ class AutoMid:
                 return o
             time.sleep(0.2)
 
+    def streaming(self):
+        """Whether quotes come from the live feed now: it is live and streamed() trusts it."""
+        return self.quotes is not None and self.quotes.live() and streamed(self.inst)
+
     def book(self):
-        """(bid, ask) now: the live feed (self.quotes, QuoteFeed) while it is live, else the
+        """(bid, ask) now: the live feed (self.quotes, QuoteFeed) while streaming(), else the
         REST snapshot."""
-        q = self.quotes.get(self.inst.streamer) if self.quotes else None
+        q = self.quotes.get(self.inst.streamer) if self.streaming() else None
         return q or quote(self.inst)
 
     def keep(self, price, ref, bid, ask):
@@ -710,7 +889,7 @@ class AutoMid:
                 next_status = now + STATUS_EVERY
                 if o["status"] in DONE or self.cancelled:
                     return o
-            if live and self.quotes.live():
+            if live and self.streaming():
                 ver = self.quotes.wait(sym, seen, max(0.0, next_status - time.monotonic()))
                 if ver == seen:
                     continue  # no update: time to read the order's status
@@ -733,7 +912,7 @@ class AutoMid:
             bid, ask = self.book()
             if (bid if self.side == "buy" else ask) != old or time.monotonic() >= end:
                 return bid, ask
-            if self.quotes is not None and self.quotes.live():
+            if self.streaming():
                 self.quotes.wait(sym, seen, max(0.0, end - time.monotonic()))
             else:
                 time.sleep(0.1)
@@ -742,7 +921,7 @@ class AutoMid:
         """Give the feed a moment (FIRST_WAIT s) to deliver the symbol's first live quote, so
         the first order is priced from it rather than the REST snapshot."""
         sym, end = self.inst.streamer, time.monotonic() + FIRST_WAIT
-        while self.quotes.get(sym) is None and time.monotonic() < end:
+        while streamed(self.inst) and self.quotes.get(sym) is None and time.monotonic() < end:
             self.quotes.wait(sym, self.quotes.version(sym), max(0.0, end - time.monotonic()))
 
     def run(self):

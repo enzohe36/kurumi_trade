@@ -22,6 +22,13 @@ class ApiError(RuntimeError):
         super().__init__(f"HTTP {status}: {message}")
         self.status, self.body = status, body
 
+    @property
+    def definite(self):
+        """The server's answer about the request itself (4xx: not found, invalid), as opposed to
+        no answer yet (5xx, timeout 408, rate limit 429, expired login 401): asking again later
+        can't change it."""
+        return 400 <= self.status < 500 and self.status not in (401, 408, 429)
+
     def reasons(self):
         """The API's own error messages ("errors"[].message, else "error".message), or str(self)."""
         try:
@@ -41,7 +48,10 @@ def read_secret(name, env=None):
     raise FileNotFoundError(f"missing {p}" + (f" (or env {env})" if env else ""))
 
 
-def request(method, path, token=None, form=None, body=None):
+def request(method, path, token=None, form=None, body=None, retry=True):
+    """retry: a 401 with the cached access token is sent once more with a new token (a 401 is
+    refused unprocessed, so resending an order is safe)."""
+    body_arg = body
     headers = {"User-Agent": UA, "Accept": "application/json"}
     data = None
     if form is not None:
@@ -59,6 +69,9 @@ def request(method, path, token=None, form=None, body=None):
             return json.loads(raw) if raw.strip() else {}  # e.g. a DELETE answered with no body
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")  # error pages can come gzipped
+        if e.code == 401 and retry and token and token == _tok["v"]:
+            renew(token)  # the cached token expired (e.g. across a sleep): once more with a new one
+            return request(method, path, access_token(), form, body_arg, retry=False)
         raise ApiError(e.code, f"{method} {path}: {body[:500]}", body) from None
 
 
@@ -75,8 +88,17 @@ _tok_lock = threading.Lock()
 
 
 def access_token():
-    """Cached access token, renewed every 10 minutes (they expire after ~15)."""
+    """Cached access token, renewed every 10 minutes (they expire after ~15). Wall-clock age:
+    time.monotonic() stops while the Mac sleeps, so after a sleep it would keep an expired one."""
     with _tok_lock:
-        if time.monotonic() - _tok["t"] > 600:
-            _tok["v"], _tok["t"] = get_access_token(), time.monotonic()
+        if time.time() - _tok["t"] > 600:
+            _tok["v"], _tok["t"] = get_access_token(), time.time()
         return _tok["v"]
+
+
+def renew(token):
+    """A request with `token` got 401: drop it if it is still the cached one (the next
+    access_token() gets a new one)."""
+    with _tok_lock:
+        if _tok["v"] == token:
+            _tok["t"] = -1e18

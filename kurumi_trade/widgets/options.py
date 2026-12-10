@@ -1,26 +1,43 @@
 """Options widget: the option chain of an underlying (stock, ETF, index, or futures product),
 one expiration at a time: calls left, strikes in the middle, puts right.
 
-- Top bar: link-group chip, symbol box (as the chart's) for the underlying, the expiration
-  (date, days left, option root; futures: the underlying contract too; "AM" for AM-settled),
-  and the underlying's price.
+- Top bar: link-group chip, symbol box for the underlying, the expiration ("SPY 12/08 Tue
+  0d": option root, date, weekday, days left; exp_label). The underlying's
+  price is the spot button on the chain.
+- Dragged onto a chart, options or trade window, a call / put side gives it the option, and
+  its link group follows (ui.Carry, session op drop; clicks
+  act on release).
 - Link group: a call or put side is one button (as a watchlist row): clicking it selects it, the
   group takes that option (charts chart it, trade windows open it, auto mid by default), and so
   does every ungrouped trade window (none: one opens beside this window). An option
   from the group opens its underlying at its expiration, the option selected. Calls / puts
   light up only while hovered (as orders / portfolio rows); nothing stays highlighted; a plain symbol
   from the group (or typed) opens its chain with nothing selected, and the group takes it.
-- Columns per side: vol, oi, iv, delta, bid, ask (calls), mirrored for puts (bid, ask, delta,
-  iv, oi, vol). iv in percent; delta and iv are tastytrade's model values. Missing values show
-  "-", never 0 (open interest 0 is a real 0).
+- Spot (the price line's button, in the money shading, P(T)): the underlying's own price; an
+  index's own value is old while it isn't calculated (SPX outside 09:30-16:00 while its options
+  trade overnight), so then the options' implied price (implied_spot: put-call parity at the
+  strike where the call and put mids are closest; far expirations: the forward), shown with
+  "~"; without one, the index's old value dim, and no P(T) or shading from it.
+- Columns per side: vol, oi, P(T), bid, ask (calls), mirrored for puts (bid, ask, P(T), oi,
+  vol). Missing values show
+  "-", never 0 (open interest 0 is a real 0). A new window (DEFAULT_CELLS) holds the
+  columns at SIDE_CHARS / STRIKE_CHARS, 1 char apart; a wider one widens them by the table
+  rules (ui.columns: gaps, the price columns (bid, ask, strike), others (none: vol, oi and
+  P(T) are at their max), a char each in turn); what's left over is at the right edge.
+- P(T), per option (as thinkorswim's "Probability of Touching"): the probability the
+  underlying trades at the strike before the expiration, from that option's own IV
+  (tastytrade's "volatility"; a strike's call and put can differ). touch_prob: driftless
+  lognormal, 2·N(-|ln(K/S)|/(σ√t)); S the underlying's price as on the spot button, t calendar
+  time to the settlement (expires_at). A model value, not a market price: "-" without an IV
+  or a price; dim with the rest when the quotes are old.
 - Strikes ascending; a line at the underlying's price (its mark) between the strikes, with the
   price boxed on it as a button; in-the-money cells shaded. The chain opens centered on that line (every load: a
   new symbol or option, a restart, a refresh, a new expiration);
   the trackpad scrolls. Scrolled away, the price button stays at the top / bottom edge; clicking
   it centers the chain on the price again.
 - Only standard chains (100 shares per contract) are shown: adjusted chains (after splits,
-  special dividends) deliver something else and their prices mislead; when an underlying has
-  some, "+N adjusted hidden" shows (dim). Expirations that have stopped trading are left
+  special dividends) deliver something else and their prices mislead (left out without a
+  note). Expirations that have stopped trading are left
   out (futures: their stop time; equity options: after 16:15 ET on the day, AM-settled ones
   from the day itself).
 - Quotes: the REST market-data snapshot (as the trade widget and auto mid) every QUOTE_EVERY s
@@ -30,6 +47,7 @@ one expiration at a time: calls left, strikes in the middle, puts right.
 
 Standalone (development): python3 -m kurumi_trade.widgets.options [SYMBOL]
 """
+import math
 import threading
 import time
 import tkinter as tk
@@ -39,18 +57,22 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from .. import orders, ui
+from .. import market, orders, ui
 from ..api import ApiError, access_token, request
-from ..ui import clip, fit
+from ..ui import clip
 from .base import Link, parse_args, setup_window
-from .symbolbox import SYMBOL_CHARS, SymbolBox, box_widths
+from .symbolbox import SYMBOL_CHARS, SymbolBox, default_px
 
-CALLS = ["vol", "oi", "iv", "Δ", "bid", "ask"]
-PUTS = ["bid", "ask", "Δ", "iv", "oi", "vol"]
-SIDE_MAX = {"vol": 7, "oi": 7, "iv": 5, "Δ": 5, "bid": 8, "ask": 8}
-SIDE_MIN = {"vol": 3, "oi": 3, "iv": 3, "Δ": 3, "bid": 4, "ask": 4}
-STRIKE_MAX, STRIKE_MIN = 9, 5
-PAD, GAP, SCROLL_PT = 4, 1, 10.0
+CALLS = ["vol", "oi", "P(T)", "bid", "ask"]
+PUTS = ["bid", "ask", "P(T)", "oi", "vol"]
+SIDE_CHARS = {"vol": 6, "oi": 6, "P(T)": 4, "bid": 6, "ask": 6}  # a new window's; P(T): "100%", "37%", "<1%"
+SIDE_KIND = {"vol": "other", "oi": "other", "P(T)": "other", "bid": "price", "ask": "price"}
+SIDE_TOP = {"vol": 6, "oi": 6, "P(T)": 4}  # the others' max (vol, oi: 999999 covers any one strike)
+SIDE_MIN = {"vol": 3, "oi": 3, "P(T)": 3, "bid": 4, "ask": 4}
+STRIKE_CHARS, STRIKE_MIN = 8, 5  # the strike (a price column): 8 chars in a new (11-cell) window
+SPOT_CHARS = 10  # the spot button's price: a longer one is cut with "…" (never rounded)
+YEAR_S = 365.25 * 86400  # calendar time
+PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0
 QUOTE_EVERY, STALE_S = 2.0, 15
 AROUND = 4             # rows quoted beyond the visible ones
 CHUNK = 100            # symbols per market-data request
@@ -58,7 +80,8 @@ ITM_BG = "#151515"     # in-the-money cells
 SPOT_HOVER = ui.SEL_HOVER  # the spot button under the pointer (as a selected button)
 ET = ZoneInfo("America/New_York")
 
-DEFAULT_CELLS = (14, 15)  # a new window's size in grid cells (cols, rows)
+MIN_ROWS = 7  # the least height in grid cells (the other list widgets: ui.MIN_ROWS)
+DEFAULT_CELLS = (11, 15)  # a new window's size in grid cells (cols, rows): the columns at SIDE_CHARS / STRIKE_CHARS, 1 char apart, fill it (also the optimal width)
 link = None
 
 
@@ -73,6 +96,26 @@ def num(v):
 def pos(v):
     d = num(v)
     return d if d is not None and d > 0 else None
+
+
+def mid(q):
+    """A quote's mid, or None unless it is two-sided (bid > 0, ask >= bid)."""
+    bid, ask = pos((q or {}).get("bid")), pos((q or {}).get("ask"))
+    return (bid + ask) / 2 if bid is not None and ask is not None and ask >= bid else None
+
+
+def implied_spot(strikes, quotes):
+    """The underlying price an expiration's options imply (put-call parity without carry:
+    strike + call mid - put mid) at the strike where the call and put mids are closest; None
+    if no strike has a two-sided call and put. For far expirations it is the forward price."""
+    best = None
+    for st in strikes:
+        c, p = mid(quotes.get(st["call"])), mid(quotes.get(st["put"]))
+        if c is None or p is None:
+            continue
+        if best is None or abs(c - p) < best[0]:
+            best = (abs(c - p), st["strike"] + c - p)
+    return None if best is None else best[1]
 
 
 def strike_text(k):
@@ -101,14 +144,31 @@ def exp_key(e):
     return f"{e['date']} {e['root']}"
 
 
-def exp_label(e, today, futures):
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]  # (not %a: it follows the locale)
+
+
+def exp_label(e, today, futures=False):
+    """An expiration in the contract dropdown: option root, MM/DD, weekday, days left
+    ("SPY 12/08 Tue 0d";
+    the root tells SPXW from SPX, EW2 from ES)."""
     d = date.fromisoformat(e["date"])
-    text = f"{d:%b} {d.day} {(d - today).days}d {e['root']}"
-    if e["settlement"] == "AM":
-        text += " AM"
-    if futures:
-        text += f" {e['underlying']}"
-    return text
+    return f"{e['root']} {d:%m/%d} {WEEKDAYS[d.weekday()]} {(d - today).days}d"
+
+
+CONTRACT_LABEL = "GOOGL 12/09 Wed 374d"  # the contract box shows this in full (a 5-letter root, 3-digit days)
+
+
+def contract_px(root, font):
+    """The contract box's width: CONTRACT_LABEL in full, besides the box's own frame, padding
+    and arrow (ui.Dropdown)."""
+    cw = tkfont.Font(font=font).measure("0")
+    tmp = tk.Frame(root)
+    d = ui.Dropdown(tmp, font, [], None, lambda v: None)
+    d.pack()
+    tmp.update_idletasks()
+    arrow = d.arrow.winfo_reqwidth()
+    tmp.destroy()
+    return 2 + cw + len(CONTRACT_LABEL) * cw + cw + cw // 2 + arrow  # frame, label pad, text, arrow pads, arrow
 
 
 def link_of(strike, side, ch):
@@ -116,19 +176,43 @@ def link_of(strike, side, ch):
     return strike[side] if ch["kind"] == "Future Option" else strike[f"{side}_streamer"]
 
 
-def side_cells(q, inst):
-    """Cell texts of one option (q: its market-data item or None), by column name."""
+def expires_at(e):
+    """When an expiration's settlement price is set: futures options at their stop time; equity
+    and index options at 16:00 ET on the day (AM-settled: 9:30 ET, the opening prints)."""
+    if e["stops"] is not None:
+        return e["stops"]
+    d = date.fromisoformat(e["date"])
+    return datetime(d.year, d.month, d.day, *((9, 30) if e["settlement"] == "AM" else (16, 0)), tzinfo=ET)
+
+
+def touch_prob(spot, strike, iv, years):
+    """P(T): the probability the underlying trades at strike before expiration, driftless
+    lognormal (reflection): 2·N(-|ln(K/S)| / (σ√t)), σ the implied volatility, t in years.
+    None without a spot, an IV or time left."""
+    if not spot or not iv or years <= 0:
+        return None
+    z = abs(math.log(float(strike) / float(spot))) / (float(iv) * math.sqrt(years))
+    return min(1.0, math.erfc(z / math.sqrt(2)))  # 2·N(-z) = erfc(z/√2)
+
+
+def pt_text(p):
+    if p is None:
+        return "-"
+    return "<1%" if p < 0.005 else f"{p * 100:.0f}%"
+
+
+def side_cells(q, inst, spot=None, strike=None, years=0):
+    """Cell texts of one option (q: its market-data item or None), by column name. P(T) from
+    the option's own IV (tastytrade's "volatility"), as thinkorswim's per-option column."""
     if not q:
         return {c: "-" for c in CALLS}
     bid, ask = pos(q.get("bid")), pos(q.get("ask"))
-    iv, delta = pos(q.get("volatility")), num(q.get("delta"))
     oi, vol = num(q.get("open-interest")), num(q.get("volume"))
-    return {"bid": "-" if bid is None else f"{bid:,.{inst.decimals(bid)}f}",
-            "ask": "-" if ask is None else f"{ask:,.{inst.decimals(ask)}f}",
-            "iv": "-" if iv is None else f"{iv * 100:.1f}",
-            "Δ": "-" if delta is None else f"{delta:.2f}",
-            "oi": "-" if oi is None else f"{int(oi):,}",
-            "vol": "-" if vol is None else f"{int(vol):,}"}
+    pt = touch_prob(spot, strike, pos(q.get("volatility")), years) if spot and strike else None
+    return {"bid": "-" if bid is None else f"{bid:.{inst.decimals(bid)}f}",
+            "ask": "-" if ask is None else f"{ask:.{inst.decimals(ask)}f}", "P(T)": pt_text(pt),
+            "oi": "-" if oi is None else f"{int(oi)}",
+            "vol": "-" if vol is None else f"{int(vol)}"}
 
 
 def fetch(by_kind):
@@ -153,28 +237,29 @@ class Options:
         self.bar = bar = tk.Frame(root, bg=ui.BG)
         bar.pack(fill="x", padx=ui.MARGIN, pady=(ui.MARGIN, 0))
         self.gbtn = ui.GroupButton(bar, st.get("group"), self.set_group, self.font)
-        self.gbtn.pack(side="left", padx=(0, 4))
-        _, long_ = box_widths(root, self.font)  # symbol box and expirations: long
+        self.gbtn.pack(side="left", padx=(0, ui.CHIP_SPACE))
+        long_ = contract_px(root, self.font)  # the contract box: CONTRACT_LABEL in full
         self.box = SymbolBox(bar, self.font, st.get("symbol"), self.open_symbol, lambda: self.cv.focus_set(),
-                             width=SYMBOL_CHARS, px=long_)
-        self.box.pack(side="left", padx=(0, 12), ipady=3)
+                             width=SYMBOL_CHARS, px=default_px(root, self.font))  # every symbol box's (not the chart's)
+        self.box.pack(side="left", padx=(0, ui.BOX_SPACE), ipady=3)
         self.exp = st.get("expiration")
-        self.dd = ui.Dropdown(bar, self.font, [], self.exp, self.pick_exp, hint="+ contract")
-        # a long box: a long label is cut with "…" in the box; the list shows every label in full
+        self.dd = ui.Dropdown(bar, self.font, [], self.exp, self.pick_exp, hint="contract")
+        # as wide as the symbol box: a longer label is cut with "…" in the box; the list shows every label in full
         self.dd.configure(width=long_)
         self.dd.pack_propagate(False)
-        self.dd.pack(side="left", padx=(0, 12), fill="y")
-        self.price_l = tk.Label(bar, text="", font=self.font, bg=ui.BG, fg=ui.FG, padx=0, anchor="w")
-        self.price_l.pack(side="left")
-        # text after the price (information, dim): adjusted chains hidden
-        self.note = tk.Label(bar, text="", font=self.font, bg=ui.BG, fg=ui.DIM, padx=PAD)  # "+N adjusted hidden"
+        self.dd.pack(side="left", padx=(0, ui.BOX_SPACE), fill="y")
         tk.Frame(root, bg=ui.GRID, height=1).pack(fill="x", padx=ui.MARGIN, pady=(4, 0))
-        root.minsize(self.width_for(SIDE_MIN, STRIKE_MIN) + 2 * ui.MARGIN, 160)
-        self.cv = tk.Canvas(root, bg=ui.BG, highlightthickness=0, width=self.width_for(SIDE_MAX, STRIKE_MAX),
+        root.minsize(ui.min_width(root, DEFAULT_CELLS[0]), ui.min_height(root, MIN_ROWS))  # never narrower than a new window
+        # optimal: every column and gap at its max (ui.columns)
+        top = {c: ui.column_max(SIDE_KIND[c], SIDE_TOP.get(c)) for c in CALLS}
+        ui.cap_content(root, max(self.width_for(top, ui.PRICE_MAX, ui.GAP_MAX) + 2 * ui.MARGIN,
+                               ui.cells_size(root, *DEFAULT_CELLS)[0]))
+        self.cv = tk.Canvas(root, bg=ui.BG, highlightthickness=0, width=self.width_for(SIDE_CHARS, STRIKE_CHARS),
                             height=420)
         self.cv.pack(fill="both", expand=True, padx=ui.MARGIN, pady=(4, ui.MARGIN))
         self.cv.bind("<Configure>", lambda e: self.draw())
         self.cv.bind("<MouseWheel>", self.on_scroll)
+        self.carry = ui.Carry(self.cv, self.font, self.drop)  # a call / put dragged onto a chart
         # a redraw deletes the hovered items without a <Leave>: the pointer's moves and leaving
         # the canvas end a hover that no longer matches what is under the pointer
         self.cv.bind("<Motion>", lambda e: self.check_hover(), add="+")
@@ -186,6 +271,8 @@ class Options:
         # shared with the fetch thread
         self.symbol = None         # the underlying shown (chain key: SPY, /ES)
         self.chain = None          # orders.chain() of it
+        self.spot_inst = None      # the underlying's Instrument (its tick: the spot button's decimals)
+        self.index_cal = None      # an index underlying's Calendar (when its value is calculated)
         self.loading = None        # (seq, result or exception) from a chain load
         self.seq = 0
         self.want = {}             # QUOTE_KIND key -> [symbols] to quote (rows on screen, underlying)
@@ -198,8 +285,8 @@ class Options:
         self.open_symbol(st.get("symbol") or "SPY")
         root.after(100, self.tick)
 
-    def width_for(self, side, strike):
-        chars = 2 * sum(side.values()) + strike + GAP * (2 * len(CALLS))
+    def width_for(self, side, strike, gap=GAP):
+        chars = 2 * sum(side.values()) + strike + gap * (2 * len(CALLS))
         return 2 * PAD + chars * self.cw
 
     # ---- underlying / expiration ----
@@ -214,23 +301,37 @@ class Options:
         def work():
             try:
                 opt = orders.instrument(raw) if (raw.startswith(".") or orders.OCC.match(raw)
-                                                 or orders.FUT_OPTION.match(raw)) else None
-                self.loading = (seq, raw, orders.chain(opt.underlying if opt else raw), opt)
+                                                 or orders.fut_option(raw)) else None
+                ch = orders.chain(opt.underlying if opt else raw)
+                spot = None  # the underlying's tick (spot button): stocks / indexes need no lookup
+                cal = None  # an index underlying's hours: when its own value is calculated
+                if any(e["underlying_type"] == "Index" for e in ch["expirations"]):
+                    try:
+                        cal = market.Calendar("index", market.load_holidays(access_token()),
+                                              market.index_hours(ch["underlying"]))
+                    except Exception:  # unknown: the options' implied price where there is one
+                        cal = None
+                if ch["kind"] == "Future Option":
+                    try:
+                        spot = orders.instrument(ch["underlying"])  # front contract: the product's tick (cached)
+                    except Exception:  # unknown: at least 2 decimals (show_price)
+                        spot = None
+                self.loading = (seq, raw, ch, opt, spot, cal)
             except Exception as e:
-                self.loading = (seq, raw, e, None)
+                self.loading = (seq, raw, e, None, None, None)
         threading.Thread(target=work, daemon=True).start()
 
-    def show_chain(self, raw, ch, opt=None):
+    def show_chain(self, raw, ch, opt=None, spot=None):
         self.chain, self.symbol, self.quotes = ch, ch["underlying"], {}
+        self.spot_inst = spot if ch["kind"] == "Future Option" else orders.Instrument("Equity", "")
         self.box.show(ch["underlying"])
-        self.root.title(f"options {ch['underlying']}")
+        self.root.title(ch["underlying"])  # the window's title: just the symbol
         if opt is not None:
             self.exp = opt.expiration
         exps = open_expirations(ch["expirations"])
         if not any(exp_key(e) == self.exp for e in exps):
             self.exp = exp_key(exps[0]) if exps else None
         self.set_exp(self.exp)
-        self.show_note()
         self.selected = opt.link if opt is not None and self.exp == opt.expiration else None
         link.report(symbol=self.selected or ch["underlying"], expiration=self.exp)
 
@@ -299,6 +400,22 @@ class Options:
             return None
         return pos(q.get("mark")) or pos(q.get("last"))
 
+    def spot(self, e):
+        """(price, how): the chain's reference price. "own": the underlying's price; an index
+        while its value isn't calculated (outside its hours, e.g. SPX overnight while its
+        options trade): "implied", the options' price (implied_spot), or "old", its last value
+        when they give none (drawn dim, no P(T) or in the money shading from it)."""
+        own = self.under_price(e)
+        if e["underlying_type"] != "Index":
+            return own, "own"
+        cal = self.index_cal
+        if cal is not None and cal.session_at(int(time.time() * 1000)):
+            return own, "own"
+        imp = implied_spot(e["strikes"], self.quotes)
+        if imp is not None:
+            return imp, "implied"
+        return own, "old" if own is not None else None
+
     # ---- drawing ----
     def on_scroll(self, e):
         if not e.delta:
@@ -316,20 +433,22 @@ class Options:
         if e is None:
             if self.chain is not None:
                 cv.create_text(PAD, self.rh / 2, text="no open expirations", anchor="w", font=self.font, fill=ui.DIM)
-            self.price_l.configure(text="")
             return
         inst = orders.Instrument(self.chain["kind"], "", ticks=e["ticks"])
-        s = self.under_price(e)
-        stext = "-" if s is None else self.price_text(s, e)
-        self.price_l.configure(text=f"{e['underlying']} {stext}")
-        avail = (w - 2 * PAD) // self.cw - GAP * 2 * len(CALLS)
-        mx = [SIDE_MAX[c] for c in CALLS] + [STRIKE_MAX] + [SIDE_MAX[c] for c in PUTS]
+        s, how = self.spot(e)
+        stext = ("~" if how == "implied" else "") + orders.show_price(s, self.spot_inst)
+        live = None if how == "old" else s  # P(T) and the in the money shading: not from an old value
+        avail = (w - 2 * PAD) // self.cw  # the columns and their gaps
+        start = [SIDE_CHARS[c] for c in CALLS] + [STRIKE_CHARS] + [SIDE_CHARS[c] for c in PUTS]
         mn = [SIDE_MIN[c] for c in CALLS] + [STRIKE_MIN] + [SIDE_MIN[c] for c in PUTS]
-        widths = fit(mx, mn, avail)
+        kinds = [SIDE_KIND[c] for c in CALLS] + ["price"] + [SIDE_KIND[c] for c in PUTS]
+        top = [ui.column_max(k, SIDE_TOP.get(c)) for k, c in zip(kinds, CALLS + ["strike"] + PUTS)]
+        years = (expires_at(e) - datetime.now(timezone.utc)).total_seconds() / YEAR_S
+        widths, gap = ui.columns(start, kinds, top, avail, 2 * len(CALLS), mn)
         xs, x = [], PAD
         for n in widths:
             xs.append(x)
-            x += (n + GAP) * self.cw
+            x += (n + gap) * self.cw
         strikes = e["strikes"]
         # rows: strikes, and the price line between the strikes below / above it; the header
         # row stays at the top, the rows scroll under it
@@ -373,14 +492,14 @@ class Options:
             for side, names, i0 in (("call", CALLS, 0), ("put", PUTS, len(CALLS) + 1)):
                 sym = st[side]
                 q = self.quotes.get(sym)
-                cells = side_cells(q, inst)
-                itm = s is not None and (k_ < s if side == "call" else k_ > s)
+                cells = side_cells(q, inst, live, k_, years)
+                itm = live is not None and (k_ < live if side == "call" else k_ > live)
                 lsym = link_of(st, side, self.chain)
                 bg = ITM_BG if itm else ui.BG
                 # the whole side: a click selects this option (tag: no spaces allowed)
                 stag = f"s{k}{side}"
-                x0 = xs[i0] - GAP * self.cw / 2 if i0 else 0
-                x1 = xs[i0 + len(names) - 1] + widths[i0 + len(names) - 1] * self.cw + GAP * self.cw / 2
+                x0 = xs[i0] - gap * self.cw / 2 if i0 else 0
+                x1 = xs[i0 + len(names) - 1] + widths[i0 + len(names) - 1] * self.cw + gap * self.cw / 2
                 srect = cv.create_rectangle(x0, y, x1 if i0 == 0 else w, y + self.rh, fill=bg, outline="", tags=stag)
                 texts = [self.text(xs[i0 + j], widths[i0 + j], ym, cells[c], ui.DIM if self.stale else ui.FG,
                                    True, tag=stag) for j, c in enumerate(names)]
@@ -392,7 +511,8 @@ class Options:
             self.text(xs[i], widths[i], ym, strike_text(k_), ui.HI, False, center=True)
         if atm is not None:
             i = len(CALLS)
-            self.spot_button(xs[i], widths[i], self.rh + atm * self.rh - self.top, stext, h)
+            self.spot_button(xs[i], widths[i], self.rh + atm * self.rh - self.top, stext, h,
+                             ui.DIM if how == "old" or self.stale else ui.HI)
         # the header, over rows scrolled up under it
         cv.create_rectangle(0, 0, w, self.rh, fill=ui.BG, outline="")
         for i, c in enumerate(cols):
@@ -429,21 +549,22 @@ class Options:
             paint()
         cv.tag_bind(tag, "<Enter>", enter)
         cv.tag_bind(tag, "<Leave>", leave)
-        cv.tag_bind(tag, "<Button-1>", lambda e: on_click())
+        # click on release; dragged onto a chart / options / trade window, it takes the option (ui.Carry)
+        cv.tag_bind(tag, "<Button-1>", lambda e: self.carry.start(e, lsym, on_click))
         paint()  # a redraw under the pointer keeps the highlight
 
-    def spot_button(self, x, n, y, stext, h):
-        """The underlying's price, boxed like selected text, on its line between the strikes; when
-        that line is scrolled out of view it stays at the top / bottom edge. Clicking it centers
-        the chain on the price again."""
+    def spot_button(self, x, n, y, stext, h, fg=ui.HI):
+        """The underlying's price (SPOT_CHARS at most), boxed like selected text, centered on the
+        strike column (n chars) on its line between the strikes; when that line is scrolled out of
+        view it stays at the top / bottom edge. Clicking it centers the chain on the price again."""
         cv = self.cv
         y = max(self.rh, min(y, h - self.rh))
-        text = clip(stext, n)
+        text = clip(stext, SPOT_CHARS)
         tw = len(text) * self.cw
         x0 = x + (n * self.cw - tw) / 2
         box = cv.create_rectangle(x0 - 4, y + 1, x0 + tw + 4, y + self.rh - 1, fill=ui.SEL_BG, outline="",
                                   tags="spot")
-        cv.create_text(x0, y + self.rh / 2, text=text, anchor="w", font=self.font, fill=ui.HI, tags="spot")
+        cv.create_text(x0, y + self.rh / 2, text=text, anchor="w", font=self.font, fill=fg, tags="spot")
         cv.itemconfigure(box, fill=SPOT_HOVER if self.hover == "spot" else ui.SEL_BG)
 
         def hover(on):
@@ -457,11 +578,6 @@ class Options:
         self.center = True
         self.draw()
 
-    @staticmethod
-    def price_text(s, e):
-        """The underlying's price: cents for stocks / indexes, as quoted for futures."""
-        return f"{s:,.2f}" if e["underlying_type"] != "Future" else f"{s.normalize():,f}"
-
     def text(self, x, n, ym, text, fg, right, center=False, tag=None):
         text = clip(text, n)
         if center:
@@ -472,12 +588,11 @@ class Options:
             anchor = "w"
         return self.cv.create_text(x, ym, text=text, anchor=anchor, font=self.font, fill=fg, tags=tag or ())
 
-    def show_note(self):
-        """The adjusted chains hidden, if any, after the price (plain dim text)."""
-        text = f"+{self.chain['hidden']} adjusted hidden" if self.chain and self.chain["hidden"] else ""
-        if text:
-            self.note.configure(text=text)
-        ui.show_text(self.note, bool(text))
+    def drop(self, symbol, pid):
+        """A call / put dropped on a window (process pid): a chart, options or trade window there
+        takes the option, and its link group (session op drop)."""
+        link.request({"op": "drop", "symbol": symbol, "pid": pid},
+                     lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
 
     def flash(self, text):
         """A failed action: the reason drops down under the top row until the next click / key."""
@@ -494,26 +609,24 @@ class Options:
             if op == "close":
                 self.root.destroy()
                 return
-            if op == "raise":
-                ui.raise_windows(m.get("below"))
-            elif op == "set":
+            if op == "set":
                 if "group" in m:
                     self.set_group(m["group"])
                 if m.get("symbol"):
                     self.open_symbol(m["symbol"])
         if self.loading:
-            (seq, raw, res, opt), self.loading = self.loading, None
+            (seq, raw, res, opt, spot, cal), self.loading = self.loading, None
             if seq == self.seq:
                 if isinstance(res, Exception):
                     self.box.failed(res.reasons() if isinstance(res, ApiError) else str(res))
                 else:
-                    self.show_chain(raw, res, opt)
+                    self.index_cal = cal
+                    self.show_chain(raw, res, opt, spot)
         if self.ok_at:
             stale = self.failed or time.time() - self.ok_at > STALE_S
             link.health("quotes", f"option quotes: {self.err if self.failed else 'no update'}" if stale else None)
             if stale != self.stale:  # old quotes: dim (the board says why)
                 self.stale, self.dirty = stale, True
-                self.price_l.configure(fg=ui.DIM if stale else ui.FG)
         elif self.failed:
             link.health("quotes", f"option quotes: {self.err}")
         if self.dirty:
@@ -532,7 +645,7 @@ def main():
     st = a.state if wid is not None else {"symbol": a.symbol}
     link = Link(wid)
     root = tk.Tk()
-    root.title("options")
+    root.title(st.get("symbol") or "options")  # (the underlying, once its chain has loaded)
     setup_window(root, link, st.get("geometry"), cells=DEFAULT_CELLS)
     Options(root, st)
     root.protocol("WM_DELETE_WINDOW", root.destroy)

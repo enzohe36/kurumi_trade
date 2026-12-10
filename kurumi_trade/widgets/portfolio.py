@@ -1,10 +1,10 @@
 """Portfolio widget: the account's balances and open positions with their open P/L.
 
-- Top line: net (liquidating value), cash, bp (cents), uncolored: three equal-width fields that
+- Top line: net (liquidating value), bp (cents), uncolored: two equal-width fields that
   together span the table's full width.
 - Row per position: symbol, quantity (short < 0), average open price (to the tick's decimals:
   stocks cents), mark (to the nearest tick
-  of the instrument), open p/l (cents), open p/l %. P/L = (mark - average) x quantity x
+  of the instrument), open p/l (cents). P/L = (mark - average) x quantity x
   multiplier, from the mark as shown. No day P/L: for positions opened today the
   previous close would give a false number.
 - Marks are tastytrade's REST snapshot (the price source of the trade widget and auto mid),
@@ -15,8 +15,11 @@
   chart's trade button): clicking a position gives its symbol to the group (trade windows
   there: default form) and to every ungrouped trade window (none: one opens beside this
   window). A symbol from the group changes nothing here (the portfolio shows every position).
-- Columns have a full width (MAX_CHARS); a narrower window shrinks them in proportion down
-  to MIN_CHARS, cut text ends in "…" (as the orders widget). Trackpad scrolls.
+  Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and
+  its link group follows (session op drop); clicks act on release.
+- Columns: DEFAULT_CHARS in a new window; a wider one widens them by the table rules
+  (ui.columns: gaps, prices, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX;
+  what's left over is at the right edge); cut text ends in "…". Trackpad scrolls.
 
 Standalone (development): python3 -m kurumi_trade.widgets.portfolio
 """
@@ -29,21 +32,25 @@ from decimal import Decimal
 
 from .. import orders, ui
 from ..api import access_token, request
-from ..ui import clip, fit
+from ..ui import clip
 from .base import Link, parse_args, setup_window
+from .trade import DEFAULT_ROWS
 
-HEAD = ["symbol", "qty", "avg", "mark", "p/l", "%"]
-COLORED = {4, 5}  # p/l and %: green up, red down (as the watchlist's chg and %); the rest plain
-MAX_CHARS = [8, 6, 10, 10, 11, 8]
-MIN_CHARS = [4, 3, 4, 4, 4, 3]
-RIGHT = {1, 2, 3, 4, 5}  # numbers right aligned
-PAD, GAP, SCROLL_PT = 4, 2, 10.0
+HEAD = ["symbol", "qty", "avg", "mark", "p/l"]
+COLORED = {4}  # p/l: green up, red down (as the watchlist's %); the rest plain
+DEFAULT_CHARS = [7, 4, 8, 8, 8]   # symbol, qty, avg, mark, p/l (+1234.56): in a new window (6 cells)
+KINDS = ["symbol", "other", "price", "price", "price"]
+MAX_CHARS = [ui.column_max(k, m) for k, m in zip(KINDS, [None, 6, None, None, None])]  # qty: -10000
+MIN_CHARS = [6, 3, 4, 4, 4]
+RIGHT = {1, 2, 3, 4}  # numbers right aligned
+PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0  # 1 char between columns in a new window (ui.columns)
 QUOTE_EVERY, ACCOUNT_EVERY = 2.0, 4.0
 STALE_S = 15  # no good update for this long: the update time turns red
+TICKED = ("Equity", "Future", "Equity Option", "Future Option")  # positions whose prices go on their tick
 QUOTE_TYPE = {"Equity": "equity", "Future": "future", "Equity Option": "equity-option",
               "Future Option": "future-option", "Cryptocurrency": "cryptocurrency"}
 
-DEFAULT_CELLS = (7, 8)  # a new window's size in grid cells (cols, rows)
+DEFAULT_CELLS = (6, DEFAULT_ROWS)  # a new window's size in grid cells: DEFAULT_CHARS in full
 link = None
 
 
@@ -54,15 +61,13 @@ def num(v):
         return None
 
 
-def price(d):
-    """At least 2 decimals, more when the price has them (0.0035, futures ticks)."""
-    if d is None:
-        return "-"
-    return f"{d:,.{min(7, max(2, -d.normalize().as_tuple().exponent))}f}"
+def price(d, inst=None):
+    """To the tick's decimals; unknown instrument: at least 2 decimals, more when it has them."""
+    return orders.show_price(d, inst)
 
 
 def money(d):
-    return "-" if d is None else f"{d:,.2f}"
+    return "-" if d is None else f"{d:.2f}"
 
 
 def rows(positions, marks, insts=None):
@@ -79,17 +84,16 @@ def rows(positions, marks, insts=None):
             mark = inst.to_tick(mark)  # the nearest tick
         mult = num(p.get("multiplier")) or Decimal(1)
         if mark is None or avg is None:
-            pl = pct = None
+            pl = None
             total = None
         else:
             pl = (mark - avg) * q * mult
-            pct = (mark - avg) / avg * 100 * (1 if q > 0 else -1) if avg else None
             total = None if total is None else total + pl
         out.append({"symbol": p["symbol"], "pl": pl,
-                    "cells": [p["symbol"], f"{q.normalize():f}",
-                              "-" if avg is None else (inst or orders.Instrument("Equity", "")).average(avg),
-                              price(mark) if inst is None or mark is None else f"{mark:,.{inst.decimals(mark)}f}",
-                              "-" if pl is None else f"{pl:+,.2f}", "-" if pct is None else f"{pct:+.2f}"]})
+                    "cells": [orders.short_symbol(p["symbol"]), f"{q.normalize():f}",
+                              price(avg, inst),
+                              price(mark, inst),
+                              "-" if pl is None else f"{pl:+.2f}"]})
     return out, total
 
 
@@ -116,16 +120,19 @@ class Portfolio:
         top.pack(fill="x", padx=ui.MARGIN, pady=(ui.MARGIN, 0))
         # link group: a row click gives the symbol to this group (ungrouped: the ungrouped widgets)
         self.gbtn = ui.GroupButton(top, st.get("group"), self.set_group, self.font)
-        self.gbtn.pack(side="left", padx=(0, 4))
+        self.gbtn.pack(side="left", padx=(0, ui.CHIP_SPACE))
         self.summary = tk.Label(top, text="", font=self.font, bg=ui.BG, fg=ui.FG, anchor="w", padx=PAD, width=1)
         self.summary.pack(side="left", fill="x", expand=True)  # as wide as the table below
         # over the right end of the top line, only while the data is old (takes no width otherwise)
         tk.Frame(root, bg=ui.GRID, height=1).pack(fill="x", padx=ui.MARGIN, pady=(4, 0))
-        root.minsize(self.width_for(MIN_CHARS) + 2 * ui.MARGIN, 120)
-        self.cv = tk.Canvas(root, bg=ui.BG, highlightthickness=0, width=self.width_for(MAX_CHARS), height=200)
+        root.minsize(ui.min_width(root, DEFAULT_CELLS[0]), ui.min_height(root))  # never narrower than a new window
+        # optimal: every column and gap at its max
+        ui.cap_content(root, self.width_for(MAX_CHARS, ui.GAP_MAX) + 2 * ui.MARGIN)
+        self.cv = tk.Canvas(root, bg=ui.BG, highlightthickness=0, width=self.width_for(DEFAULT_CHARS), height=200)
         self.cv.pack(fill="both", expand=True, padx=ui.MARGIN, pady=(4, ui.MARGIN))
         self.cv.bind("<Configure>", lambda e: self.draw())
         self.cv.bind("<MouseWheel>", self.on_scroll)
+        self.carry = ui.Carry(self.cv, self.font, self.drop)  # a row dragged onto a chart
         self.top = 0
         self.pos = 0.0  # where the fingers scrolled to (ui.scroll_rows); top: drawn at
         self.hover = None  # the hovered row's key (symbol)
@@ -138,8 +145,12 @@ class Portfolio:
         threading.Thread(target=self.fetch_loop, daemon=True).start()
         root.after(100, self.tick)
 
-    def width_for(self, cols):
-        return 2 * PAD + (sum(cols) + GAP * (len(cols) - 1)) * self.cw
+    def avail(self, w):
+        """Chars for the columns and their gaps in a canvas w px wide."""
+        return (w - 2 * PAD) // self.cw
+
+    def width_for(self, cols, gap=GAP):
+        return 2 * PAD + (sum(cols) + gap * (len(cols) - 1)) * self.cw
 
     # ---- data (thread) ----
     def fetch_loop(self):
@@ -154,11 +165,15 @@ class Portfolio:
                     bal = request("GET", f"/accounts/{acct}/balances", tok)["data"]
                     self.positions, self.balances, last_acct = pos, bal, time.monotonic()
                 self.marks = fetch_marks(self.positions)
-                for p in self.positions:  # tick sizes, once per symbol (orders caches them)
-                    if p["symbol"] not in self.insts and p["instrument-type"] in ("Equity", "Future"):
+                self.dirty = True  # the rows first; then the ticks of symbols new here
+                for p in self.positions:  # tick sizes, once per symbol (orders caches them; stocks: no request)
+                    if p["symbol"] not in self.insts and p["instrument-type"] in TICKED:
                         try:
                             self.insts[p["symbol"]] = orders.typed(p["instrument-type"], p["symbol"])
-                        except LookupError:
+                        except (OSError, orders.ApiError) as e:  # no answer: asked again next time
+                            if isinstance(e, orders.ApiError) and e.definite:
+                                self.insts[p["symbol"]] = None
+                        except Exception:  # not listed / not understood: shown as given
                             self.insts[p["symbol"]] = None
                 self.ok_at, self.failed = time.time(), False
             except Exception as e:  # network / API: keep the last values, show the failure
@@ -183,11 +198,10 @@ class Portfolio:
         data, _ = rows(self.positions, self.marks, self.insts)
         b = self.balances or {}
         parts = [f"net {money(num(b.get('net-liquidating-value')))}",
-                 f"cash {money(num(b.get('cash-balance')))}",
                  f"bp {money(num(b.get('equity-buying-power')))}"]
-        # three equal-width fields, text left aligned, together as wide as the table at full width;
+        # equal-width fields, text left aligned, together as wide as the table at full width;
         # narrower window: all shrink alike, with "…"
-        full = (sum(MAX_CHARS) + GAP * (len(MAX_CHARS) - 1)) // len(parts)
+        full = (sum(MAX_CHARS) + ui.GAP_MAX * (len(MAX_CHARS) - 1)) // len(parts)
         room = max(len(parts), (self.summary.winfo_width() - 2 * PAD) // self.cw)  # as the table's
         n = min(full, room // len(parts))
         self.summary.configure(text="".join(clip(t, n - 1).ljust(n) for t in parts).rstrip(),
@@ -195,8 +209,8 @@ class Portfolio:
         if not data:
             cv.create_text(PAD, self.rh / 2, text="no positions", anchor="w", font=self.font, fill=ui.DIM)
             return
-        avail = (w - 2 * PAD) // self.cw - GAP * (len(HEAD) - 1)
-        widths = fit(MAX_CHARS, MIN_CHARS, avail)
+        avail = self.avail(w)
+        widths, gap = ui.columns(DEFAULT_CHARS, KINDS, MAX_CHARS, avail, len(DEFAULT_CHARS) - 1, MIN_CHARS)
         lines = [(HEAD, ui.DIM)] + [(r["cells"], ui.FG if not r["pl"] else (ui.UP if r["pl"] > 0 else ui.DN))
                                     for r in data]
         self.pos, self.top = ui.scroll_rows(self.pos, self.rh, len(lines) * self.rh, h, self.top)
@@ -213,10 +227,10 @@ class Portfolio:
                                anchor="e" if right else "w", font=self.font,
                                fill=ui.DIM if not k or (self.stale and i) else fg if i in COLORED else ui.FG,
                                tags=tag)
-                x += (n + GAP) * self.cw
+                x += (n + gap) * self.cw
             if k:  # after its text: the hover brightens it
                 sym = data[k - 1]["symbol"]
-                ui.clickable_row(cv, tag, rect, sym, self, lambda s=sym: self.trade(s))
+                ui.clickable_row(cv, tag, rect, sym, self, lambda s=sym: self.trade(s), carry=(self.carry, sym))
 
     def trade(self, symbol):
         """A row click: the portfolio's link group takes symbol (its trade windows: default
@@ -225,6 +239,12 @@ class Portfolio:
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))
         link.request({"op": "link_symbol", "symbol": symbol, "trade": True, "free": True}, done)
+
+    def drop(self, symbol, pid):
+        """A row dropped on a window (process pid): a chart, options or trade window there takes
+        the symbol, and its link group (session op drop)."""
+        link.request({"op": "drop", "symbol": symbol, "pid": pid},
+                     lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
 
     def flash(self, text):
         """A failed action: the reason drops down under the top row until the next click / key."""
@@ -241,9 +261,7 @@ class Portfolio:
             if op == "close":
                 self.root.destroy()
                 return
-            if op == "raise":
-                ui.raise_windows(m.get("below"))
-            elif op == "orders":
+            if op == "orders":
                 self.refresh.set()  # a fill changes positions and balances
             elif op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])

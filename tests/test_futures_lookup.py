@@ -39,6 +39,10 @@ def api(monkeypatch):
             return {"data": {"items": items}}
         if path.startswith("/instruments/equities/"):
             return {"data": {"is-index": False}}
+        if path.startswith("/instruments/cryptocurrencies/"):
+            if path.endswith("/BTC%2FUSD"):
+                return {"data": {"symbol": "BTC/USD", "tick-size": "0.01"}}
+            raise market.ApiError(404, "Not Found")
         raise AssertionError(f"unexpected request {path}")
 
     monkeypatch.setattr(market, "request", fake)
@@ -48,6 +52,7 @@ def api(monkeypatch):
     orders._instruments.clear()
     orders._fronts.clear()
     market.clear_futures()
+    market._crypto.clear()
     return seen
 
 
@@ -81,10 +86,23 @@ def test_a_root_costs_one_request_and_carries_its_tick(api):
     assert (f["symbol"], f["streamer-symbol"]) == ("/NESZ6", "/NESZ26:XCME") and len(api) == 1
 
 
-def test_an_explicit_contract_falls_back_to_the_symbol_lookup(api):
-    f = market.futures_contract("/NESH7", "tok")            # "NESH7" is no product code
+def test_an_explicit_contract_is_found_in_its_products_listing(api):
+    f = market.futures_contract("/NESH7", "tok")            # "NESH7" is no product code: its product NES
     assert f["symbol"] == "/NESH7"
-    assert len(api) == 2 and "product-code[]=NESH7" in api[0] and "symbol[]=/NESH7" in api[1]
+    assert len(api) == 2 and "product-code[]=NESH7" in api[0] and "product-code[]=NES" in api[1]
+
+
+def test_the_feeds_two_digit_year_finds_the_contract(api):
+    """/MBTZ26 is the feed's name (/MBTZ26:XCME); tastytrade's is /MBTZ6."""
+    assert market.futures_contract("/NESZ26", "tok")["symbol"] == "/NESZ6"
+    assert market.futures_contract("/nesh27", "tok")["symbol"] == "/NESH7"
+    assert market.futures_contract("/NESZ26:XCME", "tok")["symbol"] == "/NESZ6"   # what a chart shares
+
+
+def test_a_contract_outside_its_products_listing_is_asked_by_symbol(api):
+    with pytest.raises(LookupError):
+        market.futures_contract("/NESM9", "tok")
+    assert "symbol[]=/NESM9" in api[-1]
 
 
 def test_nothing_listed_raises(api):
@@ -97,7 +115,19 @@ def test_resolve_symbol_still_resolves(api):
     assert market.resolve_symbol("AAPL", "tok") == "AAPL"        # no request for a stock
     assert market.resolve_symbol("BTC/USD", "tok") == "BTC/USD:CXTALP"
     assert market.resolve_symbol("/NESZ26:XCME", "tok") == "/NESZ26:XCME"
-    assert len(api) == 1                                          # only the futures root asked
+    assert len(api) == 2                                          # the futures root and the pair
+
+
+def test_a_slash_is_crypto_only_when_listed(api):
+    """BRK/A is a stock (share class A), not a crypto pair: tastytrade says, not the slash."""
+    assert market.resolve_symbol("BRK/A", "tok") == "BRK/A"
+    assert market.symbol_kind("BRK/A", "tok") == "equity"
+    assert "/instruments/equities/BRK%2FA" in api
+    assert market.symbol_kind("BTC/USD:CXTALP", "tok") == "crypto"
+    assert orders.instrument("brk/b").symbol == "BRK/B"
+    n = len(api)
+    market.resolve_symbol("BRK/A", "tok")
+    assert len(api) == n                                          # looked up once
 
 
 # ---- orders.instrument / typed / fronts ----

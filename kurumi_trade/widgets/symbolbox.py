@@ -19,31 +19,89 @@ from ..api import ApiError, access_token, request
 from .base import Link
 
 
-FULL_SYMBOL_CHARS = 24  # the chart's symbol box: the longest symbols, futures options
-                        # ("./ESZ6 EW2Z6 261211C6040"), in full. Its width is the LONG box width
-SYMBOL_CHARS = 17       # a box's width in chars before box_widths() sets its pixels
-SHORT_COLS = 7          # the watchlist's default width (cells): its top row (chip, a short box,
-                        # a long box) fills it, which sets the SHORT box width
+FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6
+                        # 261211C6040"), in full (trade's value boxes)
+SYMBOL_CHARS = 17       # a box's width in chars before its pixels are set
+BOX_GAP = (2, 1)        # chars between a box and the outline of the button next to it: wanted, cramped (ui.ButtonRow.box_gap)
 _widths = {}
 
+# Box widths, each measured once per font. Each is what a widget's new (default-size) top row
+# leaves for it, so every top row fits at its default width:
+#   default_px  every symbol search box but the chart's: BOX_CHARS (BOX_SYMBOL and a char)
+#   list_px     the watchlist's list box and the controller's "widget" box
+#   symbol_px   the chart's symbol box
+#   long_px     trade's value boxes (FULL_SYMBOL_CHARS)
+# A longer text shows cut with "…" (in full while typing and in the lists).
 
-def box_widths(root, font):
-    """(short, long) top-row box widths in px. Long: the chart's symbol box (chart and trade
-    symbol boxes, trade's value boxes, the watchlist symbol box, the options expiration box).
-    Short: what is left of the watchlist's default top row next to the chip and a long box (the
-    watchlist's list box, the options symbol box)."""
-    if font not in _widths:
+
+def _measure(root, font, key, fn):
+    if (key, font) not in _widths:
         tmp = tk.Frame(root)
-        e = ui.entry(tmp, font, FULL_SYMBOL_CHARS)
-        chip = ui.GroupButton(tmp, None, lambda g: None, font)
-        e.box.pack()
-        chip.pack()
-        tmp.update_idletasks()
-        long_px, chip_px = e.box.winfo_reqwidth(), chip.winfo_reqwidth()
+        _widths[(key, font)] = fn(tmp, tkfont.Font(font=font).measure("0"))
         tmp.destroy()
-        row = ui.cells_size(root, SHORT_COLS, 1)[0] - 2 * ui.MARGIN
-        _widths[font] = (row - (chip_px + 4) - long_px - 12, long_px)  # chip gap 4, box gap 12
-    return _widths[font]  # every top-row box and dropdown (symbol boxes, the watchlist's list and name boxes, the options expiration, the controller's add box): the most that leaves a new (9-cell) chart's buttons 2 chars apart; equity options (.SPXW261218P6000, 16) fit, futures options (24) are cut with …
+    return _widths[(key, font)]
+
+
+def _req(*ws):
+    """Total requested width of widgets packed in a scratch frame."""
+    for w in ws:
+        w.pack()
+    ws[0].update_idletasks()
+    return sum(w.winfo_reqwidth() for w in ws)
+
+
+def _chip(tmp, font):
+    return _req(ui.GroupButton(tmp, None, lambda g: None, font)) + ui.CHIP_SPACE
+
+
+def _row(root, cells):
+    """A top row's width in a window `cells` grid cells wide."""
+    return ui.cells_size(root, cells, 1)[0] - 2 * ui.MARGIN
+
+
+def long_px(root, font):
+    """FULL_SYMBOL_CHARS: trade's value boxes."""
+    return _measure(root, font, "long", lambda tmp, cw: _req(ui.entry(tmp, font, FULL_SYMBOL_CHARS).box))
+
+
+BOX_SYMBOL = ".GOOGL261209C282.5"  # the symbol a symbol search box shows in full: an equity option
+BOX_CHARS = len(BOX_SYMBOL) + 1     # the box: BOX_SYMBOL and a char more
+
+
+def default_px(root, font):
+    """Every symbol search box but the chart's: BOX_CHARS (BOX_SYMBOL in full and a char more)."""
+    return _measure(root, font, "default", lambda tmp, cw: _req(ui.entry(tmp, font, BOX_CHARS).box))
+
+
+LIST_CELLS = 6  # list_px: measured on a top row this many grid cells wide
+
+
+def list_px(root, font):
+    """The list boxes (watchlist, mini charts, the controller's widget box): a LIST_CELLS top
+    row less its chip, BOX_SPACE and a default_px symbol box."""
+    return _measure(root, font, "list", lambda tmp, cw: (
+        _row(root, LIST_CELLS) - _chip(tmp, font) - ui.BOX_SPACE - default_px(root, font)))
+
+
+def watch_px(root, font):
+    """The watchlist's symbol box: what its new (DEFAULT_CELLS) top row leaves next to its chip,
+    BOX_SPACE and its list box (list_px)."""
+    from .watchlist import DEFAULT_CELLS
+    return _measure(root, font, "watch", lambda tmp, cw: (
+        _row(root, DEFAULT_CELLS[0]) - _chip(tmp, font) - ui.BOX_SPACE - list_px(root, font)))
+
+
+def symbol_px(root, font):
+    """The chart's new (START_CELLS) toolbar less its chip, the cramped BOX_GAP and its buttons,
+    cramped (as Chart.fit_bar)."""
+    from .chart import BAR_MIN, PERIODS, START_CELLS
+
+    def fn(tmp, cw):
+        row = ui.ButtonRow(tmp, font, [[(p, None, None) for p in PERIODS], [("trade", None, BAR_MIN)],
+                                       [("-", None, None), ("+", None, None)]])
+        cramped = row.layout(row.SPACE[1] * cw, [len(b.label) for b in row.all()])[0]
+        return _row(root, START_CELLS[0]) - _chip(tmp, font) - BOX_GAP[1] * cw - cramped
+    return _measure(root, font, "symbol", fn)
 
 
 def exact_first(q, items):
@@ -63,14 +121,21 @@ def exact_first(q, items):
 
 
 class SymbolBox:
-    def __init__(self, parent, font, symbol, on_pick, blur, width=SYMBOL_CHARS, hint="+ symbol", px=None):
+    """A symbol search box. Boxes narrower than default_px (the chart's, the watchlist's) widen
+    with the window (grow), up to default_px: the longest symbol (BOX_SYMBOL) and a char."""
+
+    def __init__(self, parent, font, symbol, on_pick, blur, width=SYMBOL_CHARS, hint="symbol", px=None,
+                 clearable=False):
         """blur(): moves keyboard focus out of the box (e.g. to the widget's canvas). hint: a dim
-        placeholder while the box is empty and not focused."""
+        placeholder while the box is empty and not focused. clearable: Enter on an emptied box
+        picks "" (the orders filter: all symbols)."""
+        self.clearable = clearable
         self.root = parent.winfo_toplevel()
         self.font, self.symbol, self.on_pick, self.blur = font, symbol or "", on_pick, blur
         self.var = tk.StringVar(value=self.symbol)
         self.entry = e = ui.entry(parent, font, width, self.var)
-        if px:  # an exact width (box_widths)
+        self.px = self.base_px = px  # its least width (a new window's); grow() widens it
+        if px:  # an exact width (symbol_px)
             e.set_px(px)
         e.bind("<FocusIn>", lambda ev: e.after_idle(e.select_range, 0, "end"), add="+")
         e.bind("<KeyRelease>", self.on_type)
@@ -89,6 +154,16 @@ class SymbolBox:
         self.full = ""      # the box's whole text (the box may show it cut: put())
         self.put(self.symbol)
 
+
+    def grow(self, room):
+        """Widen (or narrow back) to room px, between its least width and default_px; only
+        when that changes (set_px re-measures the box)."""
+        if not self.base_px:
+            return
+        px = max(self.base_px, min(int(room), default_px(self.root, self.font)))
+        if px != self.px:
+            self.px = px
+            self.entry.set_px(px)
     def pack(self, **kw):
         self.entry.pack(**kw)
 
@@ -97,6 +172,8 @@ class SymbolBox:
         width with "…" (the full text comes back when it is clicked)."""
         self.full = text
         n = int(self.entry.cget("width"))
+        if self.entry.winfo_width() > 1:  # shown: as many chars as fit (a box filling its cell has width 1)
+            n = max(n, self.entry.winfo_width() // tkfont.Font(font=self.font).measure("0"))
         self.var.set(text if self.root.focus_get() is self.entry else ui.clip(text, n))
 
     # ---- widget side ----
@@ -218,6 +295,10 @@ class SymbolBox:
             self.picked = sym.upper()
             self.put(self.picked)
             self.on_pick(sym)
+        elif self.clearable:
+            self.picked = None
+            self.put("")
+            self.on_pick("")
         self.blur()  # leave the box
         return "break"
 

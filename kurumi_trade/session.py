@@ -32,7 +32,8 @@ from . import ipc, orders, ui
 from .api import ApiError
 from .paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, ROOT, RUN_DIR
 from .widgets import WIDGETS
-from .widgets.symbolbox import SYMBOL_CHARS
+from .widgets.symbolbox import BOX_GAP, SYMBOL_CHARS, list_px
+from .widgets.trade import DEFAULT_COLS, DEFAULT_ROWS
 
 LAYOUT_FILE = DATA_DIR / "layout.json"
 SERVICES = {}  # name -> module run for the whole session (e.g. an order monitor); none yet
@@ -48,9 +49,13 @@ class Widget:
         self.started = time.monotonic()
         self.alive = None   # monotonic time of its last heartbeat (its window loop runs)
         self.problems = {}  # what it reports as not working: key -> message
+        self.quote_gen = 0  # its quote requests so far: a newer one stops the older pusher (push_quotes)
 
 
-ADDER_CELLS = (7, 7)  # a new controller's size in grid cells (title bar included)
+ADDER_CELLS = (DEFAULT_COLS, DEFAULT_ROWS)  # a new controller's size in grid cells: a new trade window's
+RAISE_WAIT = 0.3  # s raise_chain waits for a window to be in place before the next
+RAISE_POLL_MS = 15  # the adder handles raise requests this soon
+QUOTE_EVERY = 1.0  # a watched quote (op quote) is sent at least this often; REST is read this often
 GRACE_S = 10     # a problem shows once it has lasted this long (reconnects, loads are brief)
 SILENT_S = 15    # no heartbeat for this long: "not responding"
 UNSURE_S = 5     # an order / cancel request without an answer stays a problem until the orders
@@ -73,8 +78,11 @@ class Session:
         self.refreshing = False  # refresh(): widget processes are restarting (reap waits)
         self.dir = None          # the session temp dir (main sets it)
         self.ui = queue.Queue()  # requests for the Tk thread: "show", "quit"
-        self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto)  # polled from main()
-        self.quotes = QuoteFeed()  # live bid / ask for auto mid (connects on first use)
+        self.ui_raise = queue.Queue()  # (below, Event or None): the adder below a window, handled at once
+        self.raised = {}    # widget id -> Event set by its "raised" (raise_chain)
+        self.raise_gen = 0  # raise_all calls so far: a newer one stops an older chain
+        self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto, ticks=orders.with_ticks)  # polled from main()
+        self.quotes = QuoteFeed()  # live bid / ask for auto mid and trade windows (connects on first use)
         self.auto = {}      # "auto-N" -> orders.AutoMid (this session's auto-mid orders)
         self.unsure = {}    # key -> (problem, time.time()): order requests with an unknown outcome
         self.unsure_n = 0
@@ -221,15 +229,68 @@ class Session:
         return sent + [self.open("trade", front=True, symbol=symbol, group=None, beside=beside,
                                  **({"form": form} if form else {}))]
 
-    def raise_all(self, origin, below):
-        """A session window was activated: bring all the others forward, directly below it
-        (window number `below`), without activating them. origin: widget id, None = the adder."""
+    def drop(self, symbol, pid):
+        """A watchlist / portfolio row or an option chain call / put dropped on the window of
+        process pid: if that widget takes symbols (chart, options, trade), it takes this one
+        (trade: form reset to the defaults) and its link group follows, as on a row click
+        (link_symbol). Any other window: nothing. Returns the ids that take it."""
         with self.lock:
-            for i, w in self.widgets.items():
-                if i != origin and w.conn:
-                    w.conn.send({"op": "raise", "below": below})
+            wid = next((i for i, w in self.widgets.items() if w.proc and w.proc.pid == pid and w.conn
+                        and "symbol" in WIDGETS.get(w.kind, {})), None)
+            if wid is None:
+                return []
+            w = self.widgets[wid]
+            w.conn.send({"op": "set", "symbol": symbol, **({"reset": True} if w.kind == "trade" else {})})
+        return [wid] + self.link_symbol(wid, symbol)
+
+    def raise_all(self, origin, below):
+        """A session window was activated (window number `below`, widget origin; None = the
+        adder): bring the others forward, directly below it, without activating them, in the
+        order they were in (front to back), so a click changes nothing but the clicked window's
+        place. Already right below it (no other app's window between): nothing moves. Else one
+        window after another, each below the one before (raise_chain)."""
+        with self.lock:
+            procs = {w.proc.pid: i for i, w in self.widgets.items() if i != origin and w.proc and w.conn}
+            self.raise_gen += 1
+            gen = self.raise_gen
         if origin is not None:
-            self.ui.put(("raise", below))  # the adder window, on the Tk thread
+            procs[os.getpid()] = None  # the adder
+        stack = ui.window_stack()
+        if stack is None or all(n != below for _, n in stack):  # can't tell the order: all at once
+            with self.lock:
+                for i in procs.values():
+                    if i is not None:
+                        self.widgets[i].conn.send({"op": "raise", "below": below})
+            if origin is not None:
+                self.ui_raise.put((below, None))
+            return
+        k = next(j for j, (_, n) in enumerate(stack) if n == below)
+        mine = {stack[k][0]}
+        rest = [(p, n) for p, n in stack if p in procs and n != below and p not in mine and not mine.add(p)]
+        ours = [x for x in stack if x[0] in procs and x[1] != below]
+        if stack[k + 1:k + 1 + len(ours)] == ours:
+            return
+        threading.Thread(target=self.raise_chain, args=(gen, below, rest, procs), daemon=True).start()
+
+    def raise_chain(self, gen, below, rest, procs):
+        """Each process's windows directly below the window before (front to back), one at a
+        time: each waits for the one before to be done (its "raised"), up to RAISE_WAIT s."""
+        prev = below
+        for pid, n in rest:
+            if self.raise_gen != gen:  # another window was activated since: its order wins
+                return
+            ev, wid = threading.Event(), procs[pid]
+            if wid is None:
+                self.ui_raise.put((prev, ev))
+            else:
+                with self.lock:
+                    w = self.widgets.get(wid)
+                    if not (w and w.conn):
+                        continue
+                    self.raised[wid] = ev
+                    w.conn.send({"op": "raise", "below": prev, "ack": True})
+            ev.wait(RAISE_WAIT)
+            prev = n
 
     def send(self, wid, msg):
         w = self.widgets.get(wid)
@@ -250,21 +311,97 @@ class Session:
                 if "orders" in w.want and w.conn:
                     w.conn.send({"op": "orders", "orders": items})
 
+    # ---- quotes ----
+    def watch_quote(self, wid, symbol):
+        """Op quote: push symbol's bid / ask to widget wid ({"op": "quote", ...}) until it asks
+        for another (symbol None: none) or disconnects."""
+        with self.lock:
+            w = self.widgets.get(wid)
+            if not w:
+                return
+            w.quote_gen += 1
+            gen = w.quote_gen
+        if symbol:
+            threading.Thread(target=self.push_quotes, args=(wid, gen, symbol), daemon=True).start()
+
+    def push_quotes(self, wid, gen, symbol):
+        """Send {"op": "quote", "symbol", "bid", "ask"} on every live quote update and at least
+        every QUOTE_EVERY s (a quiet book is not an old one): the live feed (self.quotes, the one
+        auto mid prices from) while it is live and orders.streamed() trusts it, else the REST
+        snapshot every QUOTE_EVERY s ({"error": ...} when that fails)."""
+        def conn():
+            with self.lock:
+                w = self.widgets.get(wid)
+                return w.conn if w and w.quote_gen == gen else None
+
+        def send(**m):  # False once the widget is gone or wants another symbol
+            c = conn()
+            c and c.send({"op": "quote", "symbol": symbol, **m})
+            return c is not None
+
+        def why(e):
+            return e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
+
+        try:
+            inst = orders.instrument(symbol)
+        except Exception as e:
+            send(error=why(e))
+            return
+        sym = inst.streamer
+        self.quotes.watch(sym)
+        try:
+            while True:
+                seen = self.quotes.version(sym)
+                q = self.quotes.get(sym) if orders.streamed(inst) else None
+                if q:
+                    ok = send(bid=str(q[0]), ask=str(q[1]))
+                else:
+                    try:
+                        b, a = orders.quote(inst)
+                        ok = send(bid=str(b), ask=str(a))
+                    except Exception as e:  # network hiccup / no quote: the widget keeps the last
+                        ok = send(error=why(e))
+                if not ok:
+                    return
+                if q:
+                    self.quotes.wait(sym, seen, QUOTE_EVERY)
+                else:
+                    time.sleep(QUOTE_EVERY)
+        finally:
+            self.quotes.unwatch(sym)
+
     # ---- orders ----
     def order(self, msg):
         """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES,
         /MESZ6), side (buy|sell),
-        quantity, type, tif, price, stop. Returns the API reply (order, buying-power-effect,
+        quantity, type, tif, price, stop; a condition (optional): if_symbol (AAPL, /ES, VIX, an
+        option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel). Returns the API reply (order, buying-power-effect,
         fee-calculation, order-costs, warnings)."""
         try:
             inst = orders.instrument(msg["symbol"])
         except LookupError as e:
             raise ValueError(str(e)) from None
+        cond = None
+        if msg.get("if_symbol"):  # a condition: sent / cancelled when another symbol's last crosses a price
+            if msg.get("type") == orders.AUTO_MID:
+                raise ValueError("auto mid can't have a condition (it places its own orders)")
+            try:
+                cond = orders.condition(msg["if_symbol"], msg.get("if_cmp"), msg.get("if_price"),
+                                        msg.get("if_action", "route"))
+            except LookupError as e:
+                raise ValueError(f"condition: {e}") from None
+            # already met: tastytrade would send (or cancel) it at once; most likely ≥ / ≤ mixed up
+            last = orders.last_price(cond["symbol"], cond["instrument-type"])
+            if last is None:
+                raise ValueError(f"condition: no last price for {orders.short_symbol(cond['symbol'])} to check it against")
+            if orders.condition_met(cond, last):
+                raise ValueError(f"condition already met: {orders.short_symbol(cond['symbol'])} last {last:f} "
+                                 f"{orders.CMP[cond['comparator']]} {cond['threshold']} (it would act at once)")
         held, _ = orders.position(inst)
         if msg.get("type") == orders.AUTO_MID:
             return self.start_auto(inst, msg, held)
         body = orders.build(inst, msg.get("side"), msg.get("quantity"), msg.get("type", "Limit"),
-                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held)
+                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held, cond)
         if msg.get("dry_run"):
             return {"ok": True, "dry_run": True, **orders.preview(body)}
         what = f"{msg.get('side')} {msg.get('quantity')} {inst.symbol}"
@@ -336,7 +473,7 @@ class Session:
             a.cancel()
             return {"ok": True}
         with self.lock:
-            run = next((a for a in self.auto.values() if a.status == "Working" and int(oid) in a.children), None)
+            run = next((a for a in self.auto.values() if a.status == "Live" and int(oid) in a.children), None)
         if run:  # an auto-mid order: stop the run, or it would just place the next one
             run.cancel()
             self.feed.refresh()
@@ -431,6 +568,10 @@ class Session:
                 if w and w.proc:
                     self.ui.put(("activate", (w.proc.pid, msg.get("below"))))  # on the Tk thread
                 return None
+            if op == "raised":  # a widget's windows are in place (raise_chain)
+                ev = self.raised.pop(msg.get("id"), None)
+                ev and ev.set()
+                return None
             if op == "raise_all":  # a widget window was activated
                 self.raise_all(msg["id"], msg["below"])
                 return None
@@ -448,6 +589,8 @@ class Session:
                 return {"ok": False, "error": "layout is locked: groups can't change"}
             if op == "trade_symbol":  # scripts / the client: the ungrouped trade windows (widgets use link_symbol)
                 return {"ok": True, "trade": self.trade_symbol(msg["symbol"], bool(msg.get("open")), msg.get("form"))}
+            if op == "drop":  # a row dragged from a widget onto the window of process pid
+                return {"ok": True, "ids": self.drop(msg["symbol"], int(msg["pid"]))}
             if op == "link_symbol":
                 return {"ok": True, "ids": self.link_symbol(msg["id"], msg["symbol"], msg.get("sync", True),
                                                             bool(msg.get("trade")), msg.get("form"), msg.get("group"),
@@ -466,6 +609,9 @@ class Session:
                 return self.order(msg)
             if op == "cancel":
                 return self.cancel(msg["order_id"])
+            if op == "quote":  # a widget wants a symbol's bid / ask pushed (push_quotes)
+                self.watch_quote(msg["id"], msg.get("symbol"))
+                return None
             if op == "orders":
                 self.feed.refresh()
                 return {"ok": True, "orders": self.feed.list()}
@@ -594,7 +740,7 @@ class GridBackdrop:
 
 
 class AdderWindow:
-    """The session's only window: the add-widget box ("+ widget", ▾; as wide as a symbol box)
+    """The session's only window: the add-widget box ("widget", ▾; as wide as a symbol box)
     at the left, lock and refresh (restart every widget on fresh data) at the right, and the
     problems board under them. Resizable, snapping to the grid like the widgets; the content
     never changes its size: the widget kinds drop down over the board (as few rows as fit, the
@@ -624,7 +770,7 @@ class AdderWindow:
         arrow.pack(side="right", padx=(cw, cw // 2), before=e)
         e.box.configure(width=bw, height=bh)
         e.box.pack_propagate(False)  # the arrow inside: still as wide as a symbol box
-        e.set_hint("+ widget")
+        e.set_hint("widget")
         e.pack(side="left", ipady=3)
         self.arrow = arrow
         # at the right, as every top row's buttons (ui.ButtonRow): lock (inverted while locked) refresh
@@ -632,8 +778,12 @@ class AdderWindow:
                                              ("refresh", self.refresh, None)]])
         self.row.pack(side="right")
         self.lockb, self.refreshb = self.row.buttons["lock"], self.row.buttons["refresh"]
-        lead = bw + 3 * cw  # the add box, 3 chars from the buttons
-        top.bind("<Configure>", lambda ev: self.row.fit(ev.width - lead), add="+")
+        # the add box: what a new (ADDER_CELLS) controller's top row leaves next to lock / refresh,
+        # (symbolbox.list_px: every list box's width)
+        bw = list_px(root, font)
+        e.box.configure(width=bw)
+        lead = bw  # the add box; the buttons' outline BOX_GAP from it (2 chars, cramped 1)
+        top.bind("<Configure>", lambda ev: self.row.fit(ev.width - lead, box=True), add="+")
         self.top = top
         self.list = None  # the widget kinds (ui.drop_list), while open; over the board
         self.font = font
@@ -654,7 +804,7 @@ class AdderWindow:
         self.show_problems(session.problems())
         self.board_tick = 0
         self.matches = []
-        e.bind("<FocusIn>", lambda ev: self.focused(), add="+")  # (add: the "+ widget" hint listens too)
+        e.bind("<FocusIn>", lambda ev: self.focused(), add="+")  # (add: the "widget" hint listens too)
         e.bind("<KeyRelease>", lambda ev: ev.keysym in ("Return", "Up", "Down", "Escape") or self.filter())
         e.bind("<Return>", lambda ev: self.list and self.pick(0 if self.list.sel is None else self.list.sel))
         e.bind("<Down>", lambda ev: self.list and self.list.move(1))
@@ -664,8 +814,8 @@ class AdderWindow:
         # least size: the top row in full (box, lock, refresh) over one line of the board. A new
         # controller (or one saved smaller, as the old auto-sized one) is ADDER_CELLS
         root.update_idletasks()
-        least = (lead + self.row.least + 2 * ui.MARGIN,
-                 top.winfo_reqheight() + 2 * ui.MARGIN + 5 + 4 + tkfont.Font(font=font).metrics("linespace") + 2)
+        least = (max(lead + BOX_GAP[1] * cw + self.row.least + 2 * ui.MARGIN, ui.min_width(root, ADDER_CELLS[0])),  # never narrower than new
+                 ui.min_height(root))  # MIN_ROWS grid cells: the top row over a few lines of the board
         root.minsize(*least)
         size = (session.adder_geometry or "").split("+")[0]
         try:
@@ -688,6 +838,16 @@ class AdderWindow:
         # activating the adder (click, Cmd-Tab, dock) brings every widget window forward too
         root.bind("<Activate>", lambda e: e.widget is root and root.after_idle(self.activated), add="+")
         root.after(200, self.poll)
+        self.raises()
+
+    def raises(self):
+        """The adder below a window another session window's activation names (raise_all),
+        handled at once: the chain waits for it."""
+        while not self.s.ui_raise.empty():
+            below, done = self.s.ui_raise.get()
+            ui.raise_windows(below)
+            done and done.set()
+        self.root.after(RAISE_POLL_MS, self.raises)
 
     def moved(self, e):
         if e.widget is self.root:
@@ -785,8 +945,6 @@ class AdderWindow:
                 return self.quit()
             if op == "show":
                 self.show()
-            if op == "raise":
-                ui.raise_windows(arg)
             if op == "activate":  # a widget the user just opened: activate it, the controller below it
                 pid, below = arg
                 ui.activate_pid(pid)

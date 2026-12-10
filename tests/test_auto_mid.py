@@ -50,6 +50,7 @@ def patch(monkeypatch, broker):
     for name in ("quote", "place", "get", "cancel"):
         monkeypatch.setattr(orders, name, getattr(broker, name))
     monkeypatch.setattr(orders, "sessions", lambda inst: None)  # (session rules: not looked up)
+    monkeypatch.setattr(orders, "streamed", lambda inst, now=None: True)  # (not the clock's overnight)
     for name, v in (("STATUS_EVERY", 0.001), ("REST_EVERY", 0.001), ("FRESH_WAIT", 0.05)):
         monkeypatch.setattr(orders, name, v)
 
@@ -176,6 +177,27 @@ def test_every_live_quote_is_checked(monkeypatch):
     f = Feed([("11.94", "11.96"), ("11.95", "11.96"), ("11.95", "11.96"), ("11.95", "11.97"), ("11.94", "11.97")])
     a = run("buy", 1, b, quotes=f)
     assert prices(b) == ["11.95", "11.96"] and a.status == "Filled" and f.watched == []  # unwatched at the end
+
+
+def test_overnight_a_stock_is_priced_from_rest_not_the_live_feed(monkeypatch):
+    # DXLink keeps the last after-hours quote overnight: it looks live but isn't
+    b = FakeBroker([(3,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    monkeypatch.setattr(orders, "streamed", lambda inst, now=None: False)
+    f = Feed([("20.00", "20.10")])  # live, but stale
+    a = run("buy", 1, b, quotes=f)
+    assert prices(b) == ["11.95"] and a.status == "Filled"
+
+
+def test_streamed_hours():
+    from datetime import datetime
+    from kurumi_trade.market import NY
+    stock, opt = orders.Instrument("Equity", "SPY"), orders.Instrument("Equity Option", "SPY   261218C00700000")
+    fut = orders.Instrument("Future", "/ESZ6")
+    at = lambda h, m=0: datetime(2026, 12, 9, h, m, tzinfo=NY)  # noqa: E731
+    assert orders.streamed(stock, at(4)) and orders.streamed(stock, at(19, 59)) and orders.streamed(opt, at(9, 30))
+    assert not orders.streamed(stock, at(20)) and not orders.streamed(stock, at(3, 59)) and not orders.streamed(opt, at(23))
+    assert orders.streamed(fut, at(23))
 
 
 def test_cancel_stops_the_loop(monkeypatch):
