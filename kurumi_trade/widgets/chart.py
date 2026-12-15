@@ -370,9 +370,9 @@ def unit_text(u, key, tm):
     kind, n = u
     if kind == "m":
         b = key[2]
-        return time.strftime("%m-%d", tm) if b == 0 else f"{b // 60:02d}:{b % 60:02d}"
+        return time.strftime("%m/%d", tm) if b == 0 else f"{b // 60:02d}:{b % 60:02d}"
     if kind == "d":
-        return time.strftime("%m-%d", tm)
+        return time.strftime("%m/%d", tm)
     if kind == "M":
         m0 = key[1] * n
         return str(key[0]) if m0 == 0 else MONTHS[m0]
@@ -813,15 +813,15 @@ class Chart:
         if intraday:  # first bar of each new day (midnight or after a session break): the date
             for i in range(1, len(cands)):
                 if day(tms[i]) != day(tms[i - 1]):
-                    place(i, time.strftime("%m-%d", tms[i]))
+                    place(i, time.strftime("%m/%d", tms[i]))
         for i in range(1, len(cands)):  # regular unit boundaries fill the remaining space
             if keys[i] != keys[i - 1] and i not in placed:
                 place(i, unit_text(u, keys[i], tms[i]))
         if intraday and placed:  # the left-most label always says which day the frame starts on
             i0 = min(placed)
-            placed[i0] = time.strftime("%m-%d", tms[i0])
+            placed[i0] = time.strftime("%m/%d", tms[i0])
         for i, text in placed.items():
-            date = intraday and "-" in text  # MM-DD labels: inline-code style box
+            date = intraday and "/" in text  # MM/DD labels: inline-code style box
             it = self.text(self.geo["sx"][i] + 0.5, h - self.PAD_B + 4, anchor="n",
                            fill=self.HI if date else self.FG, tags="axis", text=text)
             if date:
@@ -852,7 +852,7 @@ class Chart:
         cv.create_line(self.PAD_L, my, w - self.PAD_R, my, fill=self.XH, dash=(2, 4), tags="xh")
         cv.create_rectangle(w - self.PAD_R, my - 9, w, my + 9, fill=self.XH_BG, outline=self.XH_BG, tags="xh")
         self.text(w - self.PAD_R + 4, my, anchor="w", text=ui.clip(fp(price), self.axis_chars), fill=self.BG, tags="xh")
-        fmt = "%Y-%m-%d" if PMIN[g["period"]] >= 1440 else "%m-%d %H:%M"
+        fmt = "%m/%d/%Y" if PMIN[g["period"]] >= 1440 else "%m/%d %H:%M"  # (dates: MM/DD, the year MM/DD/YYYY)
         tl = time.strftime(fmt, to_tm(t, g["period"]))
         cv.create_rectangle(xc - 50, h - self.PAD_B, xc + 50, h, fill=self.XH_BG, outline=self.XH_BG, tags="xh")
         self.text(xc, h - self.PAD_B / 2, text=tl, fill=self.BG, tags="xh")

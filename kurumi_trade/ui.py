@@ -362,17 +362,43 @@ def show_text(label, on, before=None):
         label.pack_forget()
 
 
-class FillButton(tk.Label):
+class FillButton(tk.Frame):
     """A filled button (as a selected toolbar button): text in the background color, centered,
-    on `color`; a lighter fill under the pointer, a dim one when disabled."""
+    on `color`; a lighter fill under the pointer, a dim one when disabled. sub: a second line
+    under the text (set_sub; dim: its text faded into the fill)."""
 
-    def __init__(self, parent, text, command, font, color):
-        super().__init__(parent, text=text, font=font, bg=color, fg=BG, padx=0, pady=2, anchor="center")
+    def __init__(self, parent, text, command, font, color, sub=False):
+        super().__init__(parent, bg=color)
         self.command, self.color = command, color
-        self.disabled, self.hover = False, False
-        self.bind("<Button-1>", lambda e: None if self.disabled else self.command())
-        self.bind("<Enter>", lambda e: self._set(hover=True))
-        self.bind("<Leave>", lambda e: self._set(hover=False))
+        self.disabled, self.hover, self.sub_dim = False, False, False
+        self.label = tk.Label(self, text=text, font=font, bg=color, fg=BG, padx=0, pady=0, anchor="center")
+        self.label.pack(fill="x", pady=(2, 0 if sub else 2))
+        self.sub = None
+        if sub:
+            self.sub = tk.Label(self, text="", font=font, bg=color, fg=BG, padx=0, pady=0, width=1,
+                                anchor="center")
+            self.sub.pack(fill="x", pady=(0, 2))
+        for w in self.parts():
+            w.bind("<Button-1>", lambda e: None if self.disabled else self.command())
+            w.bind("<Enter>", lambda e: self._set(hover=True))
+            w.bind("<Leave>", lambda e: self.after_idle(self.left))
+
+    def parts(self):
+        return [self, self.label] + ([self.sub] if self.sub else [])
+
+    def left(self):
+        """The pointer left one of its parts: unhovered unless it is still over another."""
+        try:
+            over = self.winfo_containing(*self.winfo_pointerxy())
+        except (tk.TclError, KeyError):
+            over = None
+        if over not in self.parts():
+            self._set(hover=False)
+
+    def set_sub(self, text, dim=False):
+        if self.sub and (self.sub.cget("text") != text or self.sub_dim != dim):
+            self.sub.config(text=text)
+            self._set(sub_dim=dim)
 
     def _set(self, **kw):
         for k, v in kw.items():
@@ -381,7 +407,10 @@ class FillButton(tk.Label):
             bg = blend(self.color, BG, 0.35)
         else:
             bg = blend(self.color, HI, 0.8) if self.hover else self.color
-        self.config(bg=bg)
+        for w in self.parts():
+            w.config(bg=bg)
+        if self.sub:
+            self.sub.config(fg=blend(BG, bg, 0.5) if self.sub_dim else BG)
 
 
 class Entry(tk.Entry):
@@ -424,6 +453,14 @@ class Entry(tk.Entry):
         self.bind("<FocusIn>", lambda e: self.show_hint(), add="+")
         self.bind("<FocusOut>", lambda e: self.show_hint(), add="+")
         self.show_hint()
+
+    def hint(self, text):
+        """Set (or change) the dim placeholder: a demo value, live ones included (the trade
+        window's mid); "" for none."""
+        if self.hint_l is None:
+            self.set_hint(text)
+        elif self.hint_l.cget("text") != text:
+            self.hint_l.configure(text=text)
 
     def show_hint(self):
         if self.hint_l is None:
@@ -727,6 +764,7 @@ class Dropdown(tk.Frame):
         self.hint = hint
         self.cw = cw = tkfont.Font(font=font).measure("0")
         self.enabled = True
+        self.demo = False  # the value shown dim: a default not known to apply yet (set_demo)
         self.arrow = arrow = DropArrow(self, font, self.toggle)
         arrow.pack(side="right", padx=(cw, cw // 2))  # packed first: it stays when space runs out
         # width=1: the box can shrink with its window; the text is cut to fit (fit_text)
@@ -742,6 +780,13 @@ class Dropdown(tk.Frame):
     def set(self, value):
         self.value = value
         self.fit_text()
+
+    def set_demo(self, on):
+        """Show the value dim, as a hint (e.g. trade's session auto before the symbol's sessions
+        are known); it is still the value."""
+        if self.demo != on:
+            self.demo = on
+            self.fit_text()
 
     def set_off(self, values):
         """Choices that can't be picked now (dim in the list, skipped)."""
@@ -761,7 +806,7 @@ class Dropdown(tk.Frame):
         empty = self.value is None or self.value == ""
         text = (self.hint or "") if empty else dict(self.choices).get(self.value, str(self.value))
         self.label.configure(text=clip(text, max(1, self.label.winfo_width() // self.cw)),
-                             fg=DIM if empty or not self.enabled else HI)
+                             fg=DIM if empty or not self.enabled or self.demo else HI)
 
     def toggle(self):
         if self.menu or not self.enabled:
@@ -1182,11 +1227,17 @@ def key_window_number():
     return _call(w, "windowNumber", ctypes.c_long) if w else None
 
 
+def _normal(ws):
+    """The windows at the normal level (not the session's grid backdrop, below every app)."""
+    return [w for w in ws if _call(w, "level", ctypes.c_long) == 0]
+
+
 def window_number():
-    """Window-server number of this process's first visible window (the widget's), or None."""
+    """Window-server number of this process's first visible normal-level window (the widget's,
+    the controller's), or None."""
     if sys.platform != "darwin":
         return None
-    ws = _windows()
+    ws = _normal(_windows())
     return _call(ws[0], "windowNumber", ctypes.c_long) if ws else None
 
 
@@ -1231,7 +1282,7 @@ def raise_windows(below=None):
     window the user just activated stays on top."""
     if sys.platform != "darwin":
         return
-    for w in _windows():
+    for w in _normal(_windows()):
         if below:
             _call(w, "orderWindow:relativeTo:", None, ctypes.c_long(-1), ctypes.c_long(below))  # NSWindowBelow
         else:

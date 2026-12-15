@@ -1,6 +1,7 @@
 import time
 import threading
 from decimal import Decimal
+from decimal import Decimal as D
 
 from kurumi_trade import orders
 from kurumi_trade.api import ApiError
@@ -12,11 +13,16 @@ class FakeBroker:
     it still works (a partial fill), 0 by default)."""
 
     def __init__(self, script, books):
-        self.script, self.books = list(script), [tuple(map(Decimal, b)) for b in books]
+        self.script = list(script)
+        self.books = [("old", *map(Decimal, b[1:])) if b[0] == "old" else tuple(map(Decimal, b)) for b in books]
         self.placed, self.cancels, self.orders = [], [], {}
 
     def quote(self, inst):
-        return self.books.pop(0) if len(self.books) > 1 else self.books[0]
+        """A REST snapshot: taken now, or (a book given as "old", ...) before any cancel."""
+        b = self.books.pop(0) if len(self.books) > 1 else self.books[0]
+        q = orders.Quote(b[1:] if b[0] == "old" else b)
+        q.at = 0.0 if b[0] == "old" else time.time()
+        return q
 
     def place(self, body):
         self.placed.append(body)
@@ -51,8 +57,12 @@ def patch(monkeypatch, broker):
         monkeypatch.setattr(orders, name, getattr(broker, name))
     monkeypatch.setattr(orders, "sessions", lambda inst: None)  # (session rules: not looked up)
     monkeypatch.setattr(orders, "streamed", lambda inst, now=None: True)  # (not the clock's overnight)
-    for name, v in (("STATUS_EVERY", 0.001), ("REST_EVERY", 0.001), ("FRESH_WAIT", 0.05)):
+    for name, v in (("STATUS_EVERY", 0.001),):
         monkeypatch.setattr(orders, name, v)
+    from kurumi_trade import quotes
+    monkeypatch.setattr(quotes, "REST_EVERY", 0.0)  # (every book read a new REST quote)
+    monkeypatch.setattr(quotes, "REST_RETRY", 0.0)
+    monkeypatch.setattr(quotes.RestQuotes, "margin", 0.0)
 
 
 def run(side, qty, b, held=0, **kw):
@@ -65,9 +75,8 @@ def prices(b):
     return [o["price"] for o in b.placed]
 
 
-def test_keeps_the_order_while_the_far_side_holds(monkeypatch):
-    # our 11.95 bid becomes the best bid: the mid with it would be 11.955 -> 11.96 (chasing
-    # ourselves); the ask hasn't moved, so the order stays
+def test_keeps_the_order_while_it_is_the_best_bid(monkeypatch):
+    # our 11.95 bid becomes the best bid (the quote shows it): it stays
     b = FakeBroker([(4,)], [("11.94", "11.96"), ("11.95", "11.96")])
     patch(monkeypatch, b)
     a = run("buy", 3, b)
@@ -75,55 +84,49 @@ def test_keeps_the_order_while_the_far_side_holds(monkeypatch):
     assert (a.status, a.summary()["filled"], a.summary()["fill_price"]) == ("Filled", "3", "11.95")
 
 
-def test_a_flickering_ask_that_keeps_the_rounded_mid_keeps_the_order(monkeypatch):
-    # placed at ceil((11.94 + 11.97) / 2) = 11.96; the ask flickers 11.97 <-> 11.98:
-    # ceil((11.94 + 11.98) / 2) = 11.96 too: kept, no cancel
-    b = FakeBroker([(6,)], [("11.94", "11.97"), ("11.96", "11.98"), ("11.96", "11.97"), ("11.96", "11.98")])
+def test_the_far_side_moving_doesnt_move_the_order(monkeypatch):
+    # placed at 11.95; the ask runs to 11.99 and falls back to 11.96: still the best bid, kept
+    b = FakeBroker([(6,)], [("11.94", "11.96"), ("11.95", "11.99"), ("11.95", "11.97"), ("11.95", "11.96")])
     patch(monkeypatch, b)
     run("buy", 1, b)
-    assert prices(b) == ["11.96"] and b.cancels == []
+    assert prices(b) == ["11.95"] and b.cancels == []
 
 
-def test_a_moved_ask_cancels_and_prices_from_the_book_without_the_order(monkeypatch):
-    # ask 11.96 -> 11.98: cancelled; the book without it (11.94 / 11.98): ceil(11.96) = 11.96
-    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.95", "11.98"), ("11.94", "11.98")])
-    patch(monkeypatch, b)
-    a = run("buy", 2, b)
-    assert prices(b) == ["11.95", "11.96"] and b.cancels == [100]
-    assert a.children == [100, 101] and (a.status, a.summary()["fill_price"]) == ("Filled", "11.96")
-
-
-def test_a_quote_still_showing_the_cancelled_order_is_not_priced_from(monkeypatch):
-    # after the cancel the feed still shows our 11.95 bid once: priced from the next quote
-    # (11.94 / 11.98 -> 11.96), not from 11.95 / 11.98 (-> 11.97, chasing ourselves)
-    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.95", "11.98"), ("11.95", "11.98"),
-                                     ("11.94", "11.98")])
-    patch(monkeypatch, b)
-    run("buy", 1, b)
-    assert prices(b) == ["11.95", "11.96"]
-
-
-def test_someone_elses_order_at_the_old_price_counts_after_a_wait(monkeypatch):
-    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.95", "11.98")])  # 11.95 stays: not ours
-    patch(monkeypatch, b)
-    run("buy", 1, b)
-    assert prices(b) == ["11.95", "11.97"]
-
-
-def test_outbid_reprices_from_the_new_bid(monkeypatch):
+def test_outbid_reprices_from_the_quote_that_showed_it(monkeypatch):
+    # someone bids 11.97 above our 11.95: cancelled, then placed at that quote's mid, ceil(11.98),
+    # without waiting for another quote (the next one would still be 11.97 / 11.99 anyway)
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99")])
     patch(monkeypatch, b)
+    a = run("buy", 1, b)
+    assert prices(b) == ["11.95", "11.98"] and b.cancels == [100]
+    assert a.children == [100, 101] and (a.status, a.summary()["fill_price"]) == ("Filled", "11.98")
+
+
+def test_outbid_takes_a_newer_quote_that_still_shows_it(monkeypatch):
+    # outbid at 11.97 / 11.99; by the time the cancel is confirmed the quote is 11.98 / 12.00:
+    # newer and still outbidding us -> priced from it, 11.99
+    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99"), ("11.98", "12.00")])
+    patch(monkeypatch, b)
     run("buy", 1, b)
-    assert prices(b) == ["11.95", "11.98"]  # ceil((11.97 + 11.99) / 2)
+    assert prices(b) == ["11.95", "11.99"]
+
+
+def test_outbid_ignores_a_newer_quote_at_our_old_price(monkeypatch):
+    # outbid at 11.97 / 11.99; the next quote shows 11.95 (our cancelled price, maybe still us):
+    # not used, the outbidding quote is -> 11.98
+    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99"), ("11.95", "11.99")])
+    patch(monkeypatch, b)
+    run("buy", 1, b)
+    assert prices(b) == ["11.95", "11.98"]
 
 
 def test_sell_mirrors(monkeypatch):
-    # sell at floor(11.95); our ask is the best ask (11.95), the bid drops to 11.92: cancelled,
-    # the book without it 11.92 / 11.96 -> floor(11.94) = 11.94
-    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.94", "11.95"), ("11.92", "11.95"), ("11.92", "11.96")])
+    # sell at floor(11.95) = 11.95; the bid dropping changes nothing; someone asks 11.93 below
+    # us: cancelled, placed at floor((11.90 + 11.93) / 2) = 11.91
+    b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.90", "11.95"), ("11.90", "11.93")])
     patch(monkeypatch, b)
     run("sell", 1, b, held=1)
-    assert prices(b) == ["11.95", "11.94"]
+    assert prices(b) == ["11.95", "11.91"] and b.cancels == [100]
 
 
 def test_partial_fill_keeps_working(monkeypatch):
@@ -134,59 +137,11 @@ def test_partial_fill_keeps_working(monkeypatch):
 
 
 def test_partial_fill_then_a_move_places_the_rest(monkeypatch):
-    b = FakeBroker([(None, 1), (2,)], [("11.94", "11.96"), ("11.95", "11.98"), ("11.94", "11.98")])
+    b = FakeBroker([(None, 1), (2,)], [("11.94", "11.96"), ("11.97", "11.99")])
     patch(monkeypatch, b)
     a = run("buy", 3, b)
     assert b.cancels == [100] and [o["legs"][0]["quantity"] for o in b.placed] == [3, 2]
     assert a.status == "Filled" and a.summary()["filled"] == "3"
-
-
-class Feed:
-    """A live QuoteFeed: each wait() delivers the next scripted quote."""
-
-    def __init__(self, books):
-        self.books, self.ver, self.watched = [tuple(map(Decimal, x)) for x in books], 1, []
-
-    def watch(self, s):
-        self.watched.append(s)
-
-    def unwatch(self, s):
-        self.watched.remove(s)
-
-    def live(self):
-        return True
-
-    def version(self, s):
-        return self.ver
-
-    def get(self, s):
-        return self.books[0]
-
-    def wait(self, s, seen, timeout):
-        if len(self.books) > 1:
-            self.books.pop(0)
-            self.ver += 1
-        else:
-            time.sleep(min(timeout, 0.001))
-        return self.ver
-
-
-def test_every_live_quote_is_checked(monkeypatch):
-    b = FakeBroker([(None,), (3,)], [("1", "2")])  # (REST: not used while the feed is live)
-    patch(monkeypatch, b)
-    f = Feed([("11.94", "11.96"), ("11.95", "11.96"), ("11.95", "11.96"), ("11.95", "11.97"), ("11.94", "11.97")])
-    a = run("buy", 1, b, quotes=f)
-    assert prices(b) == ["11.95", "11.96"] and a.status == "Filled" and f.watched == []  # unwatched at the end
-
-
-def test_overnight_a_stock_is_priced_from_rest_not_the_live_feed(monkeypatch):
-    # DXLink keeps the last after-hours quote overnight: it looks live but isn't
-    b = FakeBroker([(3,)], [("11.94", "11.96")])
-    patch(monkeypatch, b)
-    monkeypatch.setattr(orders, "streamed", lambda inst, now=None: False)
-    f = Feed([("20.00", "20.10")])  # live, but stale
-    a = run("buy", 1, b, quotes=f)
-    assert prices(b) == ["11.95"] and a.status == "Filled"
 
 
 def test_streamed_hours():
@@ -195,9 +150,18 @@ def test_streamed_hours():
     stock, opt = orders.Instrument("Equity", "SPY"), orders.Instrument("Equity Option", "SPY   261218C00700000")
     fut = orders.Instrument("Future", "/ESZ6")
     at = lambda h, m=0: datetime(2026, 12, 9, h, m, tzinfo=NY)  # noqa: E731
-    assert orders.streamed(stock, at(4)) and orders.streamed(stock, at(19, 59)) and orders.streamed(opt, at(9, 30))
-    assert not orders.streamed(stock, at(20)) and not orders.streamed(stock, at(3, 59)) and not orders.streamed(opt, at(23))
-    assert orders.streamed(fut, at(23))
+    assert orders.streamed(fut, at(23)) and orders.streamed(fut, at(12))  # futures: always (one exchange)
+    assert not orders.streamed(stock, at(12)) and not orders.streamed(opt, at(12))  # STREAM_STOCKS off: REST
+    orders.STREAM_STOCKS = True
+    try:
+        sa = []
+        orig = orders.session_at
+        orders.session_at = lambda i, allowed=None, t=None: sa.append(t) or ("regular" if 9.5 <= datetime.fromtimestamp(t, NY).hour + datetime.fromtimestamp(t, NY).minute / 60 < 16 else None)
+        assert orders.streamed(stock, at(9, 30)) and orders.streamed(opt, at(15, 59))
+        assert not orders.streamed(stock, at(9, 29)) and not orders.streamed(stock, at(16)) and not orders.streamed(opt, at(23))
+    finally:
+        orders.STREAM_STOCKS = False
+        orders.session_at = orig
 
 
 def test_cancel_stops_the_loop(monkeypatch):
@@ -325,7 +289,7 @@ def test_mid_rounds_half_up_shown_and_toward_the_side_for_orders():
 
 
 def test_unconfirmed_cancel_stops_instead_of_placing_again(monkeypatch):
-    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.95", "11.98")])  # the ask moves: cancel
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])  # outbid: cancel
     patch(monkeypatch, b)
     monkeypatch.setattr(orders, "cancel", lambda oid: b.cancels.append(oid))  # never takes effect
     real = orders.AutoMid._settle
@@ -345,3 +309,160 @@ def test_child_orders_rest_in_every_session_never_ioc():
     with pytest.raises(ValueError, match="not IOC"):
         orders.AutoMid("auto-1", "F", "buy", 1, "IOC", 0, lambda: None)
 
+
+
+def test_auto_mid_prices_at_the_plain_mid_toward_the_fill_side(monkeypatch):
+    # 11.90 x 300 / 12.01 x 100: the mid 11.955, sizes ignored; buying up 11.96, selling down 11.95
+    b = FakeBroker([(2,)], [("11.90", "12.01", "300", "100")])
+    patch(monkeypatch, b)
+    run("buy", 1, b)
+    assert prices(b) == ["11.96"]
+    b = FakeBroker([(2,)], [("11.90", "12.01", "300", "100")])
+    patch(monkeypatch, b)
+    run("sell", 1, b)
+    assert prices(b) == ["11.95"]
+
+
+def test_the_order_stays_while_nobody_is_better_on_its_side(monkeypatch):
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    assert a.keep(D("11.95"), D("11.95"), D("12.00"), D(150), D(1))   # sizes don't count
+    assert a.keep(D("11.95"), D("11.95"), D("12.10"))                   # the ask ran away: kept
+    assert a.keep(D("11.95"), D("11.95"), D("11.96"))                   # the ask came closer: kept
+    assert a.keep(D("11.95"), D("11.94"), D("11.97"))                   # (a bid below ours)
+    assert not a.keep(D("11.95"), D("11.96"), D("12.00"))               # someone bids above it
+    assert a.keep(D("11.95"), D("11.97"), D("11.96"))                   # crossed: no move on it
+    s = orders.AutoMid("auto-1", "F", "sell", 1, "Day", 0, lambda: None)
+    assert s.keep(D("11.95"), D("11.80"), D("11.95"))                   # the bid fell: kept
+    assert not s.keep(D("11.95"), D("11.90"), D("11.94"))               # someone asks below it
+
+
+def test_a_cancel_ends_the_run_at_once(monkeypatch):
+    b = FakeBroker([(None,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    t = threading.Thread(target=a.run)
+    t.start()
+    while not b.placed:
+        time.sleep(0.01)
+    t0 = time.monotonic()
+    a.cancel()
+    t.join(5)
+    assert not t.is_alive() and time.monotonic() - t0 < 1 and a.status == "Cancelled"
+
+
+def test_a_fill_ends_the_run(monkeypatch):
+    b = FakeBroker([(3,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    t0 = time.monotonic()
+    a.run()
+    assert a.status == "Filled" and time.monotonic() - t0 < 1  # (status read every STATUS_EVERY)
+
+
+def test_session_refuses_a_rest(tmp_path, monkeypatch):
+    from test_session import make
+    s, _ = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(orders, "instrument", lambda sym: orders.Instrument("Equity", "F"))
+    monkeypatch.setattr(orders, "position", lambda inst: (Decimal(0), None))
+    monkeypatch.setattr(orders, "sessions", lambda inst: None)
+    monkeypatch.setattr(orders.AutoMid, "run", lambda self: None)  # (not started)
+    r = s.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Auto Mid"})
+    assert r["ok"] and "rest" not in r["auto"]
+    r = s.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Auto Mid", "rest": "3"})
+    assert not r["ok"] and "rest" in r["error"]
+
+
+def test_a_bad_quote_neither_prices_nor_moves_an_order(monkeypatch):
+    assert orders.usable(D("11.90"), D("12.00"))
+    for b, a in ((D("12.00"), D("12.00")), (D("12.01"), D("12.00")), (None, D("12.00")), (D(0), D("1"))):
+        assert not orders.usable(b, a)
+    monkeypatch.setattr(orders, "BAD_WAIT", 0.001)
+    # first a locked book (11.95 / 11.95), then a usable one: priced from that
+    b = FakeBroker([(2,)], [("11.95", "11.95"), ("11.94", "11.96")])
+    patch(monkeypatch, b)
+    run("buy", 1, b)
+    assert prices(b) == ["11.95"]
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    assert a.keep(D("11.95"), D("11.97"), D("11.96"))  # crossed: no move on it
+
+
+def test_a_live_update_moves_the_order_at_once(monkeypatch):
+    from kurumi_trade import quotes
+    b = FakeBroker([(None,), (2,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    monkeypatch.setattr(orders, "quote", lambda i: (_ for _ in ()).throw(AssertionError("no REST: live")))
+
+    class Feed:
+        def __init__(self):
+            self.q, self.v, self.c = (D("11.94"), D("11.96"), None, None), 1, threading.Condition()
+        def watch(self, s): pass
+        def unwatch(self, s): pass
+        def get(self, s): return self.q
+        def version(self, s): return self.v
+        def wait(self, s, seen, timeout):
+            with self.c:
+                self.c.wait_for(lambda: self.v != seen, timeout)
+            return self.v
+        def push(self, q):
+            with self.c:
+                self.q, self.v = q, self.v + 1
+                self.c.notify_all()
+    feed = Feed()
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=quotes.Books(feed))
+    t = threading.Thread(target=a.run)
+    t.start()
+    while not b.placed:
+        time.sleep(0.005)
+    feed.push((D("11.95"), D("11.98"), None, None))  # the ask moved: no move
+    time.sleep(0.15)
+    assert b.cancels == []
+    feed.push((D("11.97"), D("11.99"), None, None))  # outbid: a move
+    t0 = time.monotonic()
+    while not b.cancels and time.monotonic() - t0 < 2:
+        time.sleep(0.005)
+    took = time.monotonic() - t0
+    t.join(5)
+    assert b.cancels == [100] and took < 0.2  # (at once)
+    assert prices(b) == ["11.95", "11.98"]
+
+
+def test_a_slow_status_read_doesnt_hold_up_an_outbid(monkeypatch):
+    from kurumi_trade import quotes
+    b = FakeBroker([(None,), (2,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    monkeypatch.setattr(orders, "STATUS_EVERY", 0.05)
+    slow = threading.Event()
+    real_get = b.get
+    monkeypatch.setattr(orders, "get", lambda oid: (slow.is_set() and time.sleep(1.0)) or real_get(oid))
+
+    class Feed:
+        def __init__(self):
+            self.q, self.v, self.c = (D("11.94"), D("11.96"), None, None), 1, threading.Condition()
+        def watch(self, s): pass
+        def unwatch(self, s): pass
+        def get(self, s): return self.q
+        def version(self, s): return self.v
+        def wait(self, s, seen, timeout):
+            with self.c:
+                self.c.wait_for(lambda: self.v != seen, timeout)
+            return self.v
+        def push(self, q):
+            with self.c:
+                self.q, self.v = q, self.v + 1
+                self.c.notify_all()
+    feed = Feed()
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=quotes.Books(feed))
+    t = threading.Thread(target=a.run)
+    t.start()
+    while not b.placed:
+        time.sleep(0.005)
+    slow.set()  # status reads now take 1 s
+    time.sleep(0.1)  # (one is under way)
+    t0 = time.monotonic()
+    feed.push((D("11.97"), D("11.99"), None, None))  # outbid
+    while not b.cancels and time.monotonic() - t0 < 3:
+        time.sleep(0.005)
+    took = time.monotonic() - t0
+    slow.clear()
+    t.join(5)
+    assert b.cancels == [100] and took < 0.2  # (not after the slow read)

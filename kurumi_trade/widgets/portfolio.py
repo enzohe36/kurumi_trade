@@ -30,7 +30,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from decimal import Decimal
 
-from .. import orders, ui
+from .. import orders, shared, ui
 from ..api import access_token, request
 from ..ui import clip
 from .base import Link, parse_args, setup_window
@@ -158,11 +158,13 @@ class Portfolio:
         while True:
             try:
                 if self.positions is None or time.monotonic() - last_acct >= ACCOUNT_EVERY or self.refresh.is_set():
+                    since = time.time() if self.refresh.is_set() else None  # (orders changed: fresh balances)
                     self.refresh.clear()
                     acct = orders.account()
                     tok = access_token()
                     pos = request("GET", f"/accounts/{acct}/positions", tok)["data"]["items"]
-                    bal = request("GET", f"/accounts/{acct}/balances", tok)["data"]
+                    path = f"/accounts/{acct}/balances"  # (shared with trade windows' buying power)
+                    bal = shared.get(path, ACCOUNT_EVERY, since, fetch=lambda: request("GET", path, tok))[0]["data"]
                     self.positions, self.balances, last_acct = pos, bal, time.monotonic()
                 self.marks = fetch_marks(self.positions)
                 self.dirty = True  # the rows first; then the ticks of symbols new here

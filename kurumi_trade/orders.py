@@ -16,6 +16,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 
+from . import shared
 from .api import ApiError, access_token, request
 from .market import (NY, FUT_ROOT, clear_futures, futures_contract, futures_contracts, pick_contract,
                      symbol_kind)
@@ -23,8 +24,10 @@ from .market import (NY, FUT_ROOT, clear_futures, futures_contract, futures_cont
 TYPES = ["Limit", "Market", "Stop", "Stop Limit"]
 TIFS = ["Day", "GTC", "Ext", "GTC Ext", "Ext Overnight", "GTC Ext Overnight", "IOC"]
 AUTO_MID = "Auto Mid"  # not an API type: a loop of mid-price limit orders (AutoMid)
+BRACKET = "Bracket"    # not an API type: an OCO complex order closing a position (build_bracket)
 TYPE_LABEL = {AUTO_MID: "auto mid", "Limit": "limit", "Market": "market", "Stop Limit": "stop limit",
-              "Stop": "stop market"}
+              "Stop": "stop market", BRACKET: "bracket"}
+TYPE_CODE = {"Limit": "lmt", "Market": "mkt", "Stop": "stp", "Stop Limit": "stl", AUTO_MID: "mid"}  # 3 chars: orders list, trade's type buttons
 # time in force as the trade window splits it: time (day / gtc) and session (ext, ovn)
 TIF_LABEL = {"Day": "day", "GTC": "gtc", "Ext": "day ext", "GTC Ext": "gtc ext",
              "Ext Overnight": "day ovn", "GTC Ext Overnight": "gtc ovn", "IOC": "ioc"}
@@ -94,7 +97,9 @@ class Instrument:
         """The mid on the tick grid (Decimals in, Decimal out). side None (shown): rounded to the
         nearest tick, halves up; "buy": up, toward the ask; "sell": down, toward the bid (auto
         mid's orders lean to the side that fills)."""
-        m = (Decimal(str(bid)) + Decimal(str(ask))) / 2
+        return self._on_tick((Decimal(str(bid)) + Decimal(str(ask))) / 2, side)
+
+    def _on_tick(self, m, side):
         t = self.tick_at(m)
         how = {None: ROUND_HALF_UP, "buy": ROUND_CEILING, "sell": ROUND_FLOOR}[side]
         return ((m / t).to_integral_value(how) * t).quantize(t)
@@ -245,7 +250,7 @@ def short_symbol(s):
 
 def option_label(s):
     """An option symbol in words for window titles: "SPY 12/08 call 730" (equity options: their
-    root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12/11
+    root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12-11
     call 6040). None if s isn't an option symbol."""
     s = str(s).strip()
     m = EQ_STREAMER.match(s) or OCC.match(s)
@@ -381,7 +386,8 @@ def sessions(inst):
     if not sym:
         return None
     hit = _sessions.get(sym)
-    if not hit or time.monotonic() - hit[0] > SESSION_TTL:
+    if (not hit or time.monotonic() - hit[0] > SESSION_TTL
+            or inst.type == "Equity Option" and time.monotonic() - hit[0] > STALE_RETRY and not _covers_today(hit[1], inst.type)):
         try:
             d = request("GET", f"/instruments/equities/{urllib.parse.quote(sym, safe='')}", access_token())["data"]
         except (ApiError, OSError, KeyError):
@@ -392,6 +398,21 @@ def sessions(inst):
         return ["regular", "extended"] + (["overnight"] if d.get("overnight-trading-permitted") else [])
     found = {"regular"} | set(_option_sessions(d, inst.type))
     return [s for s in SESSIONS if s in found]
+
+
+def _covers_today(d, itype):
+    """True if d's option session times (today's only, as tastytrade gives them) still have one
+    ending after now, or there are none: older ones are yesterday's, looked up again (sessions)."""
+    found = _option_sessions(d, itype)
+    if not found:
+        return True
+    for _, b in found.values():
+        try:
+            if _ts(b) > time.time():
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _option_sessions(d, itype):
@@ -422,12 +443,83 @@ def session_hours(inst):
     return o.strftime("%H:%M"), (c.date() - o.date()).days, c.strftime("%H:%M")
 
 
-def auto_session(inst, type):
-    """The session an "auto" order goes in: the widest inst trades in (sessions()), for limit
-    orders (auto mid too: limits); market and stop orders: regular (outside it orders are
-    limit only)."""
-    allowed = sessions(inst) or ["regular"]
-    return allowed[-1] if type in ("Limit", AUTO_MID) else "regular"
+HOURS_TTL = 600.0  # seconds tastytrade's equity market times are reused
+STALE_RETRY = 60.0  # seconds before session data that no longer covers now is looked up again
+OVERNIGHT = ((20, 0), (4, 0))  # stocks' overnight session, ET: the night before a trading day
+PREMARKET = (7, 0)  # stocks' pre-market start, ET (tastytrade's pre-market, 6:00 CT; the API's start-at, 08:15, is later:
+                    # F traded and took Ext orders at 07:49 with start-at 08:15); the earlier of the two
+_hours = []  # [(monotonic time, /market-time/equities/sessions/current data)]
+
+
+def load_hours():
+    """tastytrade's equity market times (previous, current and next sessions), looked up again
+    after HOURS_TTL. Network: call off the Tk thread. True if there are some."""
+    if _hours and time.monotonic() - _hours[0][0] < HOURS_TTL:
+        return True
+    try:
+        d = request("GET", "/market-time/equities/sessions/current", access_token())["data"]
+    except (ApiError, OSError, KeyError):
+        return bool(_hours)
+    _hours[:] = [(time.monotonic(), d)]
+    return True
+
+
+def _ts(v):
+    return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+
+
+def _equity_windows():
+    """[(session, start, end)] (epoch s) of the stock sessions around now, from load_hours'
+    data: regular open-at -> close-at; extended PREMARKET (or start-at, if earlier) -> open-at and
+    close-at -> close-at-ext;
+    overnight 20:00 -> 04:00 ET before each session date (OVERNIGHT)."""
+    if not _hours:
+        return []
+    d, out = _hours[0][1], []
+    for ses in (d.get("previous-session"), d, d.get("next-session")):
+        if not ses:
+            continue
+        try:
+            start, op, cl, ext = (_ts(ses[k]) for k in ("start-at", "open-at", "close-at", "close-at-ext"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        day = datetime.fromtimestamp(op, NY).date()
+        start = min(start, datetime(day.year, day.month, day.day, *PREMARKET, tzinfo=NY).timestamp())
+        (h0, m0), (h1, m1) = OVERNIGHT
+        night = (datetime(day.year, day.month, day.day, h0, m0, tzinfo=NY) - timedelta(days=1)).timestamp()
+        dawn = datetime(day.year, day.month, day.day, h1, m1, tzinfo=NY).timestamp()
+        out += [("overnight", night, dawn), ("extended", start, op), ("regular", op, cl), ("extended", cl, ext)]
+    return out
+
+
+def session_at(inst, allowed=None, t=None):
+    """The session inst trades in on tastytrade at t (default now): "regular", "extended" or
+    "overnight", or None (none open for it, or the times aren't loaded yet: load_hours /
+    sessions). allowed: sessions(inst), as the caller has it (None: regular and extended).
+    Futures and futures options: regular. Stocks: load_hours' times, overnight only where
+    permitted. Equity options: the underlying's session rules (opens-at / closes-at, as
+    tastytrade lists them: QQQ extended 07:30-16:15, XSP overnight from the close before; AAPL's
+    extended spans the whole day, when tastytrade takes Ext orders and rests them while closed),
+    from the sessions() cache; regular wins where they overlap; an underlying with none listed
+    (SOFI): the stock regular session. No network."""
+    inst, t = _inst(inst), time.time() if t is None else t
+    if inst.type in ("Future", "Future Option"):
+        return "regular"
+    allowed = allowed or ["regular", "extended"]
+    if inst.type == "Equity":
+        found = [name for name, a, b in _equity_windows() if a <= t < b]
+    else:
+        hit = _sessions.get(inst.underlying)
+        rules = _option_sessions(hit[1], inst.type) if hit else {}
+        found = [] if rules or not hit else [n for n, a, b in _equity_windows() if n == "regular" and a <= t < b]
+        for name, (a, b) in rules.items():
+            try:
+                if _ts(a) <= t < _ts(b):
+                    found.append(name)
+            except (TypeError, ValueError):
+                continue
+    found = [x for x in SESSIONS if x in found and x in allowed]
+    return found[0] if found else None
 
 
 def clear_caches():
@@ -436,6 +528,7 @@ def clear_caches():
     _instruments.clear()
     _no_ticks.clear()
     _sessions.clear()
+    _hours.clear()
     _fronts.clear()
     clear_futures()
     with _chains_lock:
@@ -458,26 +551,52 @@ def position(inst):
     return Decimal(0), None
 
 
+def _size(v):
+    """A quote size as a Decimal above zero, else None (missing, NaN, 0: options before the open)."""
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return d if d.is_finite() and d > 0 else None
+
+
+class Quote(tuple):
+    """(bid, ask, bid size, ask size), with .at: the snapshot's time (updated-at, epoch s)."""
+    at = None
+
+
 def quote(inst):
-    """(bid, ask) now, from the REST market data snapshot."""
+    """(bid, ask, bid size, ask size) now, from the REST market data snapshot (a size: None
+    when missing); .at its updated-at (tastytrade refreshes it once a second). Read it through
+    quotes.RestQuotes (at most once a second per symbol), not in a loop of your own."""
     inst = _inst(inst)
     sym = urllib.parse.quote(inst.symbol, safe="/")
     q = request("GET", f"/market-data/by-type?{QUOTE_KIND[inst.type]}={sym}", access_token())["data"]["items"][0]
-    return Decimal(q["bid"]), Decimal(q["ask"])
+    out = Quote((Decimal(q["bid"]), Decimal(q["ask"]), _size(q.get("bid-size")), _size(q.get("ask-size"))))
+    try:
+        out.at = datetime.fromisoformat(str(q["updated-at"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        pass
+    return out
 
 
-STREAM_HOURS = (4, 20)  # ET hours: a stock's / equity option's live feed quote is used only from 04:00 to 20:00
+STREAM_STOCKS = False  # stocks / equity options from the live feed in regular hours: off until verified that
+                       # DXLink's regular-hours stock quote is the consolidated one (outside them it is one
+                       # exchange's: F 11.62 / 11.81 against REST's 11.69 / 11.70 after hours)
 
 
 def streamed(inst, now=None):
-    """Whether inst's bid / ask may come from the live feed (DXLink) now. Stocks and equity
-    options: only 04:00-20:00 ET (pre-market to after-hours). Overnight DXLink keeps the last
-    after-hours quote, which looks live but isn't (unverified that it has none; until then the
-    REST snapshot is used there). Futures and the rest: always."""
-    if _inst(inst).type not in ("Equity", "Equity Option"):
+    """Whether inst's bid / ask may come from the live feed (DXLink) now. Futures and futures
+    options: always (one exchange). Stocks and equity options: only in their regular session
+    (orders.session_at), and only once STREAM_STOCKS is on; outside it DXLink's stock quote is
+    one exchange's (Nasdaq) and overnight it keeps the last after-hours quote, which looks live."""
+    inst = _inst(inst)
+    if inst.type not in ("Equity", "Equity Option"):
         return True
-    h = (now or datetime.now(timezone.utc)).astimezone(NY).hour
-    return STREAM_HOURS[0] <= h < STREAM_HOURS[1]
+    if not STREAM_STOCKS:
+        return False
+    t = None if now is None else now.timestamp()
+    return session_at(inst, ["regular"], t) == "regular"
 
 
 def show_price(p, inst=None):
@@ -499,10 +618,12 @@ def to_tick(p):
     return Instrument("Equity", "").to_tick(p)
 
 
-def buying_power(inst=None):
+def buying_power(inst=None, max_age=0.0):
     """What an order can use (after working orders): equity buying power for stocks,
-    derivative buying power for futures and options."""
-    b = request("GET", f"/accounts/{account()}/balances", access_token())["data"]
+    derivative buying power for futures and options. max_age: an answer that old another
+    window of the session fetched will do (shared.get; the portfolio's balances)."""
+    path = f"/accounts/{account()}/balances"
+    b = shared.get(path, max_age, fetch=lambda: request("GET", path, access_token()))[0]["data"]
     deriv = inst is not None and _inst(inst).type != "Equity"
     return Decimal(b["derivative-buying-power" if deriv else "equity-buying-power"])
 
@@ -523,6 +644,8 @@ def margin(inst, side, price):
 
 
 def _num(v, name, positive=True):
+    if v is None or not str(v).strip():
+        raise ValueError(f"{name}: none entered")
     try:
         d = Decimal(str(v).strip())
     except (InvalidOperation, ValueError):
@@ -588,10 +711,12 @@ def condition_text(c):
     return words if c.get("action", "route") == "route" else f"{COND_ACTIONS.get(c['action'], c['action'])} {words}"
 
 
-def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=None):
+def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=None, after=None):
     """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current
     signed position; it decides open vs close (selling a long closes it, selling with none opens
-    a short). cond: a condition() (not for auto mid, which places its own orders)."""
+    a short). cond: a condition() (not for auto mid, which places its own orders). after: a
+    send-after time (UTC datetime, order_time()): tastytrade holds the order (Contingent) until
+    then."""
     inst = _inst(inst)
     if side not in ("buy", "sell"):
         raise ValueError("side must be buy or sell")
@@ -618,9 +743,117 @@ def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=N
         body["price-effect"] = "Debit" if side == "buy" else "Credit"
     if type in ("Stop", "Stop Limit"):
         body["stop-trigger"] = str(_num(stop, "stop"))
+    rules = {}
     if cond:
-        body["rules"] = {"conditions": [cond]}
+        rules["conditions"] = [cond]
+    if after:
+        rules["route-after"] = _iso(after)
+    if rules:
+        body["rules"] = rules
     return body
+
+
+def _iso(t):
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+_TIME = re.compile(r"^(?:(\d{1,2})/(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?$")
+
+
+def order_time(text, now=None):
+    """A send / cancel time as typed, in ET: "09:45", "09:45:30" (today) or "12/11 09:45" (the
+    next such date: a date before today is next year's) -> an aware datetime; None for "".
+    ValueError when it isn't one, or is already past (a time meant for today that has passed is
+    a mistake, not tomorrow's)."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    m = _TIME.match(text)
+    if not m:
+        raise ValueError(f"time {text!r}: HH:MM or MM/DD HH:MM (ET)")
+    now = now or datetime.now(NY)
+    mo, d, h, mi, sec = m.groups()
+    year = now.year + 1 if mo and (int(mo), int(d)) < (now.month, now.day) else now.year  # 01/02 in December
+    try:
+        t = datetime(year, int(mo) if mo else now.month, int(d) if d else now.day, int(h), int(mi),
+                     int(sec or 0), tzinfo=NY)
+    except ValueError:
+        raise ValueError(f"time {text!r}: no such date / time") from None
+    if t <= now:
+        raise ValueError(f"time {text} ET has passed")
+    return t
+
+
+def time_text(iso):
+    """An order's rule time (API ISO, UTC) as the trade window takes it: "12/11 09:45" ET."""
+    t = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(NY)
+    return t.strftime("%m/%d %H:%M") + (t.strftime(":%S") if t.second else "")
+
+
+_CP = re.compile(r"\d{6}([CP])[\d.]+$")  # an option symbol's call / put letter (OCC or futures option)
+
+
+def gain_side(inst, held, trigger):
+    """Which way of trigger (a condition's symbol) the position gains: "gte" (it rises), "lte",
+    or None when that can't be told (no position, or trigger isn't the position, the same
+    futures product, or an option's underlying). Long stock / futures: rising; options by the
+    underlying: a long call or short put rising, a long put or short call falling."""
+    held = Decimal(held or 0)
+    if not held:
+        return None
+    t = str(trigger).strip().upper()
+    sym = inst.symbol.upper()
+    rise = held > 0
+    def product(x):  # a futures contract's root (/ESZ6 -> /ES); anything else itself
+        return (future_root(x) or x) if x.startswith("/") else x
+    same = t == sym or (inst.type == "Future" and product(t) == product(sym))
+    if not same and inst.option and inst.underlying:
+        u = str(inst.underlying).upper()
+        if product(t) == product(u):
+            m = _CP.search(sym.replace(" ", ""))
+            if not m:
+                return None
+            rise = rise == (m.group(1) == "C")
+            same = True
+    if not same:
+        return None
+    return "gte" if rise else "lte"
+
+
+def build_bracket(inst, side, quantity, tif, price, stop, held=0, cond=None, stop_cond=None, after=None):
+    """A bracket: tastytrade's OCO complex order closing a position, a limit order at price
+    (take profit) and a stop market order at stop; once one fills the other is cancelled. Each
+    side may have its own condition (cond: the limit's, stop_cond: the stop's; kept apart by
+    tastytrade, seen on a real order). Only closing (one closing order per position: the
+    bracket is it), and the limit on the profit side of the stop (selling: above it). after: a
+    send time, on both sides (a dry run takes it; unverified live)."""
+    inst = _inst(inst)
+    held = Decimal(held)
+    if (held <= 0 if side == "sell" else held >= 0):
+        raise ValueError(f"a bracket closes a position: {'no long' if side == 'sell' else 'no short'}"
+                         f" {inst.display} position to {side} (held {held:f})")
+    lim = build(inst, side, quantity, "Limit", tif, price, held=held, cond=cond, after=after)
+    stp = build(inst, side, quantity, "Stop", tif, stop=stop, held=held, cond=stop_cond, after=after)
+    p, s = Decimal(lim["price"]), Decimal(stp["stop-trigger"])
+    if (p <= s) if side == "sell" else (p >= s):
+        raise ValueError(f"bracket: the limit ({p:f}) must be {'above' if side == 'sell' else 'below'} "
+                         f"the stop ({s:f}) when {'selling' if side == 'sell' else 'buying'}")
+    return {"type": "OCO", "orders": [lim, stp]}
+
+
+def preview_complex(body):
+    """Dry run of a complex order (build_bracket). Raises ApiError."""
+    return request("POST", f"/accounts/{account()}/complex-orders/dry-run", access_token(), body=body)["data"]
+
+
+def place_complex(body):
+    """Submit a complex order for real: {complex-order: {id, orders}, buying-power-effect, ...}."""
+    return request("POST", f"/accounts/{account()}/complex-orders", access_token(), body=body)["data"]
+
+
+def cancel_complex(cid):
+    """Cancel a complex order: all its orders (a bracket's two)."""
+    return request("DELETE", f"/accounts/{account()}/complex-orders/{cid}", access_token())["data"]
 
 
 def preview(body):
@@ -654,12 +887,17 @@ def summary(o):
             "type": o["order-type"], "tif": o["time-in-force"], "price": o.get("price"),
             "stop": o.get("stop-trigger"), "status": o["status"], "cancellable": o.get("cancellable", False),
             "error": (o.get("reject-reason") or "").strip() or None,  # why it was rejected
+            "complex_id": o.get("complex-order-id"),  # a bracket's sides share it (None: alone)
+            "after": (o.get("rules") or {}).get("route-after"),  # send-after time (ISO), or None
             "condition": _condition_of(o)}
 
 
 def _condition_of(o):
-    """An API order's first condition: {symbol, comparator, threshold, action}, or None."""
-    for c in (o.get("order-rule") or {}).get("order-conditions") or []:
+    """An API order's first condition: {symbol, comparator, threshold, action}, or None. Orders
+    come back with it under rules.conditions, as they are placed (order-rule.order-conditions:
+    an older name, still read)."""
+    conds = (o.get("rules") or {}).get("conditions") or (o.get("order-rule") or {}).get("order-conditions") or []
+    for c in conds:
         return {"symbol": c.get("symbol"), "instrument-type": c.get("instrument-type"),
                 "comparator": c.get("comparator"), "threshold": c.get("threshold"),
                 "action": (c.get("action") or "route").lower()}
@@ -744,26 +982,37 @@ class OrderFeed:
             time.sleep(self.interval)
 
 
-STATUS_EVERY = 0.2  # auto mid: seconds between reads of the working order's status
-REST_EVERY = 1.0    # auto mid without the live feed: seconds between REST quotes
-FRESH_WAIT = 0.5    # auto mid: longest wait for a quote without the order just cancelled
-FIRST_WAIT = 3.0    # auto mid: longest wait for the feed's first quote of the symbol
+STATUS_EVERY = 0.5  # auto mid: s between reads of the working order's status (a fill ends the run)
+BAD_WAIT = 1.0      # auto mid: s between looks for a usable book (a side missing, bid >= ask)
+
+
+def usable(bid, ask):
+    """A book auto mid can price from: both sides there and the bid below the ask (a crossed or
+    locked quote, a side missing: wait for the next)."""
+    try:
+        return bid is not None and ask is not None and 0 < bid < ask
+    except TypeError:
+        return False
 
 
 class AutoMid:
-    """Buy / sell `quantity` at the mid: a limit order at the mid on the tick (buying: up,
-    selling: down) of a book without any order of ours, watched on every live quote update
-    (QuoteFeed; REST every REST_EVERY s if it isn't live, or isn't streamed()) until everything is filled or cancel()
-    is called. It stays (its place in line, partial fills included) while keep() holds: nobody
-    better on its own side and the rounded mid unchanged. Otherwise it is cancelled, and once
-    that is confirmed it is priced again from the book without it. tastytrade has no pegged
-    order type and its feed no market depth, so the real mid without our order can only be read
-    with the order out of the book. Every session the same way (no IOC): limit orders for that
-    session (regular: Day). A cancel that can't be confirmed stops the run rather than place
-    another order (two working orders could overfill). Shown as one order (summary()); its API
-    orders are `children`."""
+    """Buy / sell `quantity` quickly and as far from the far side as it can: a limit order at the
+    plain mid, (bid + ask) / 2 (Instrument.mid; sizes don't count), on the tick toward the fill
+    side (buying: up, selling: down), of a book without any order of ours (quotes.Books: the live
+    feed where trusted, else the REST quote). It doesn't chase the mid: sellers hit the best bid
+    first, so the order stays while it is the best price on its side (keep(): the far side moving
+    changes nothing; its place in line and partial fills are kept). Outbid (someone bids above it,
+    buying; asks below it, selling), it is cancelled, the cancel confirmed (never skipped: the old
+    order could fill meanwhile, and two working orders could overfill), and placed again at the
+    mid of the quote that showed it outbid: that quote holds nothing of ours (the better price is
+    someone else's, and our order isn't on the far side), so no fresh quote is waited for; a newer
+    quote still outbidding it is taken instead. Every session the same way (no IOC): limit orders
+    for that session (regular: Day). A cancel that can't be confirmed stops the run. Shown as one
+    order (summary()); its API orders are `children`."""
 
-    def __init__(self, aid, inst, side, quantity, tif, held, on_change, quotes=None):
+    def __init__(self, aid, inst, side, quantity, tif, held, on_change, books=None):
+        from .quotes import Books
+        self.books = books or Books()  # (the session's: its live feed and its REST reads, shared)
         self.inst = inst = _inst(inst)
         self.id, self.symbol, self.side, self.tif = aid, inst.symbol, side, tif
         self.quantity = int(_num(quantity, "quantity"))
@@ -771,16 +1020,15 @@ class AutoMid:
             raise ValueError("auto mid rests limit orders: tif Day, GTC or an extended / overnight one, not IOC")
         build(inst, side, self.quantity, "Limit", "Day", "1", held=held)  # validate up front
         self.held, self.on_change = held, on_change
-        self.ref = None  # the (bid, ask) the working order was priced from (a book without it)
         # a limit order for the order's session: Day (regular), Ext, Overnight (GTC ... -> ...)
         self.child_tif = "Day" if tif in ("Day", "GTC") else tif.replace("GTC ", "")
         self.children, self.fills = [], []  # API order ids; (price, quantity)
-        self.quotes = quotes  # QuoteFeed: live bid / ask (None: the REST snapshot)
         # held from sending an order until its id is in children: the feed's merge waits on it,
         # so an order the feed already sees is never shown as a row of its own
         self.placing = threading.Lock()
         self.status, self.error, self.price, self.live = "Live", None, None, None
         self.cancelled = False
+        self.stopped = threading.Event()  # cancel(): ends a rest at once
         self.time = datetime.now(timezone.utc).isoformat()
         self.action = build(inst, side, self.quantity, "Limit", "Day", "1", held=held)["legs"][0]["action"]
 
@@ -801,6 +1049,7 @@ class AutoMid:
 
     def cancel(self):
         self.cancelled = True
+        self.stopped.set()
         live = self.live
         if live:
             try:
@@ -839,36 +1088,32 @@ class AutoMid:
                 return o
             time.sleep(0.2)
 
-    def streaming(self):
-        """Whether quotes come from the live feed now: it is live and streamed() trusts it."""
-        return self.quotes is not None and self.quotes.live() and streamed(self.inst)
-
     def book(self):
-        """(bid, ask) now: the live feed (self.quotes, QuoteFeed) while streaming(), else the
-        REST snapshot."""
-        q = self.quotes.get(self.inst.streamer) if self.streaming() else None
-        return q or quote(self.inst)
+        """(bid, ask, bid size, ask size) now (a size: None when missing): the live feed where
+        trusted, else the REST snapshot, read at most once a second (quotes.Books)."""
+        return (*self.books.book(self.inst)[0], None, None)[:4]
 
-    def keep(self, price, ref, bid, ask):
-        """Whether the working order at price stays. ref: the (bid, ask) its price came from, a
-        book without it. The book now includes the order itself (it is the best price on its side
-        whenever the spread is wider than a tick), and without market depth the price level
-        under it can't be seen, so its own side is taken from ref while nobody is better than the
-        order there. Buying: it stays while nobody bids above it and the mid of that bid and the
-        ask now rounds to its price (an ask flickering by a tick that doesn't change the rounded
-        mid doesn't cost its place in line); selling mirrored. Otherwise the real mid may have
-        moved: it is cancelled and priced again from the book without it."""
-        b0, a0 = ref
-        if self.side == "buy":
-            return bid <= price and self.inst.mid(b0, ask, "buy") == price
-        return ask >= price and self.inst.mid(bid, a0, "sell") == price
+    def keep(self, price, bid, ask, bid_size=None, ask_size=None):
+        """Whether the working order at price stays: while nobody is better on its own side
+        (buying: no bid above it; selling: no ask below it). The far side moving doesn't move it
+        (it stays first in line, further from the far side or closer to a fill); a bad book
+        (usable() false) moves nothing."""
+        if not usable(bid, ask):
+            return True
+        return bid <= price if self.side == "buy" else ask >= price
+
+    def outbid(self, book, price):
+        """Whether book shows someone better than price on the order's side (a book without it)."""
+        if not usable(book[0], book[1]):
+            return False
+        return book[0] > price if self.side == "buy" else book[1] < price
 
     def _cancel_confirmed(self, oid):
         """Cancel oid and wait for its final state; raise (the run stops) if that can't be
         confirmed: it may still fill, so no other order may be placed beside it."""
         try:
-            cancel(oid)
-        except Exception:
+            cancel(oid)  # (its reply says "Cancel Requested": the status read confirms it, measured
+        except Exception:  # ~0.2 s later, already Cancelled at the first read)
             pass  # it finished meanwhile
         o = self._settle(oid, time.monotonic() + 5)
         if o["status"] not in DONE:
@@ -876,63 +1121,59 @@ class AutoMid:
         return o
 
     def _watch(self, o):
-        """Work order o until it is done, cancelled here, or the market moves (keep() false):
-        every live quote update is checked as it comes (no feed: a REST quote every
-        REST_EVERY s); the order's status is read every STATUS_EVERY s. Returns its last state."""
-        sym, live = self.inst.streamer, self.quotes is not None
-        seen = self.quotes.version(sym) if live else 0
-        next_status = 0.0
-        while True:
-            now = time.monotonic()
-            if now >= next_status:
-                o = get(o["id"])
-                next_status = now + STATUS_EVERY
-                if o["status"] in DONE or self.cancelled:
-                    return o
-            if live and self.streaming():
-                ver = self.quotes.wait(sym, seen, max(0.0, next_status - time.monotonic()))
-                if ver == seen:
-                    continue  # no update: time to read the order's status
-                seen = ver
-            else:
-                time.sleep(REST_EVERY)
-            bid, ask = self.book()
-            if not self.keep(self.price, self.ref, bid, ask):
-                return o
+        """Work order o until it is done, cancelled here, or outbid: every new book (a live update
+        as it comes, ~every 0.5 s at most: tastytrade conflates them; a REST quote as soon as its
+        slot is read) is checked with keep() at once. Its status is read every STATUS_EVERY s on a
+        thread of its own (a fill ends the run), so a slow status read never holds up a quote.
+        Returns (its last state, the book that showed it outbid or None)."""
+        state, done, stop = {"o": o}, threading.Event(), threading.Event()
 
-    def _fresh_book(self, old):
-        """The book without our order just cancelled at price `old`: while the side it was on
-        still shows `old`, the quote may predate the cancel (pricing from it would chase our own
-        order), so wait for updates until it changes; still `old` after FRESH_WAIT s: someone
-        else's order is there."""
-        sym = self.inst.streamer
-        end = time.monotonic() + FRESH_WAIT
-        while True:
-            seen = self.quotes.version(sym) if self.quotes is not None else 0
-            bid, ask = self.book()
-            if (bid if self.side == "buy" else ask) != old or time.monotonic() >= end:
-                return bid, ask
-            if self.streaming():
-                self.quotes.wait(sym, seen, max(0.0, end - time.monotonic()))
-            else:
-                time.sleep(0.1)
+        def poll():
+            while not stop.wait(STATUS_EVERY):
+                try:
+                    x = get(o["id"])
+                except Exception as e:  # (network, API: the run stops with it)
+                    state["error"] = e
+                    done.set()
+                    return
+                state["o"] = x
+                if x["status"] in DONE:
+                    done.set()
+                    return
 
-    def _first_quote(self):
-        """Give the feed a moment (FIRST_WAIT s) to deliver the symbol's first live quote, so
-        the first order is priced from it rather than the REST snapshot."""
-        sym, end = self.inst.streamer, time.monotonic() + FIRST_WAIT
-        while streamed(self.inst) and self.quotes.get(sym) is None and time.monotonic() < end:
-            self.quotes.wait(sym, self.quotes.version(sym), max(0.0, end - time.monotonic()))
+        threading.Thread(target=poll, daemon=True).start()
+        token = self.books.token(self.inst)
+        try:
+            while True:
+                if self.cancelled:
+                    return get(o["id"]), None
+                if done.is_set():
+                    if "error" in state:
+                        raise state["error"]
+                    return state["o"], None
+                new = self.books.wait_new(self.inst, token, 0.1)
+                if new != token:
+                    token = new
+                    q = self.books.latest(self.inst)  # (the book that just came, not another read)
+                    book = (*q, None, None)[:4] if q is not None else self.book()
+                    if not self.keep(self.price, *book):
+                        return state["o"], book
+        finally:
+            stop.set()
 
     def run(self):
+        self.books.watch(self.inst)
         try:
-            if self.quotes is not None:
-                self.quotes.watch(self.inst.streamer)
-                self._first_quote()
-            old = None  # the price of our order just cancelled
+            book = None  # a book without any order of ours to price from (None: read one)
             while not self.cancelled and self.filled() < self.quantity:
-                bid, ask = self.book() if old is None else self._fresh_book(old)  # (no order of ours in it)
-                self.price, self.ref = self.inst.mid(bid, ask, self.side), (bid, ask)  # toward the fill side
+                if book is None:
+                    book = self.book()
+                while not usable(book[0], book[1]) and not self.cancelled:  # (wait for a usable one)
+                    self.stopped.wait(BAD_WAIT)
+                    book = self.book()
+                if self.cancelled:
+                    break
+                self.price = self.inst.mid(book[0], book[1], self.side)  # toward the fill side
                 body = build(self.inst, self.side, self.quantity - self.filled(), "Limit",
                              self.child_tif, self.price, held=self.held)
                 with self.placing:
@@ -947,10 +1188,13 @@ class AutoMid:
                     self.children.append(o["id"])
                     self.live = o["id"]
                 self.on_change()
-                o = self._watch(o)  # works on through partial fills, at its price
-                if o["status"] not in DONE:  # the market moved, or cancelled by the user
+                o, shown = self._watch(o)  # works on through partial fills, at its price
+                book = None
+                if o["status"] not in DONE:  # outbid, or cancelled by the user
                     o = self._cancel_confirmed(o["id"])
-                    old = self.price
+                    if shown is not None:  # (the newest book, while it still shows us outbid)
+                        now = self.book()
+                        book = now if self.outbid(now, self.price) else shown
                 self.live = None
                 self.fills += [(Decimal(f["fill-price"]), Decimal(str(f["quantity"])))
                                for lg in o["legs"] for f in lg.get("fills", [])]
@@ -962,7 +1206,6 @@ class AutoMid:
             self.status = "Rejected" if not self.fills else "Cancelled"
             self.error = e.reasons() if hasattr(e, "reasons") else str(e)
         finally:
-            if self.quotes is not None:
-                self.quotes.unwatch(self.inst.streamer)
+            self.books.unwatch(self.inst)
         self.live = None
         self.on_change()

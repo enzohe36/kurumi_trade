@@ -11,3 +11,6 @@ __pycache__/
 .venv/
 *.egg-info/
 .DS_Store
+
+# action items (local)
+todo.md

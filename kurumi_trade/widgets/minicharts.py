@@ -40,7 +40,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
 
-from .. import dxlink, orders, ui
+from .. import dxlink, orders, shared, ui
 from ..api import access_token, request
 from ..market import NY, Calendar, future_hours, index_hours, load_holidays
 from ..ui import clip
@@ -316,6 +316,7 @@ class MiniCharts:
         self.ok_at, self.failed, self.err = None, False, None
         self.holidays = None
         self.wake = threading.Event()
+        self.reload = None          # a watchlist window changed the lists then (op watchlists): re-read now
         self.dirty = True
         self.feed = Feed(lambda: setattr(self, "dirty", True))
         threading.Thread(target=self.fetch_loop, daemon=True).start()
@@ -331,8 +332,10 @@ class MiniCharts:
         last_lists = 0.0
         while True:
             try:
-                if self.lists is None or time.monotonic() - last_lists >= LIST_EVERY:
-                    self.lists = request("GET", "/watchlists", access_token())["data"]["items"]
+                if self.lists is None or self.reload or time.monotonic() - last_lists >= LIST_EVERY:
+                    since, self.reload = self.reload, None
+                    self.lists = shared.get("/watchlists", LIST_EVERY, since,  # (shared with watchlists)
+                                            fetch=lambda: request("GET", "/watchlists", access_token()))[0]["data"]["items"]
                     last_lists = time.monotonic()
                 name, ents = self.list, self.current()
                 fronts, quotes = list_quotes(ents, self.insts)
@@ -498,6 +501,9 @@ class MiniCharts:
                 return
             if op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])
+            if op == "watchlists":  # a watchlist window changed the lists: re-read now
+                self.reload = time.time()
+                self.wake.set()
         if not self.ok_at:
             link.health("quotes", f"mini charts: {self.err}" if self.failed else None)
         else:

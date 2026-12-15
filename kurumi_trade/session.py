@@ -27,7 +27,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from .quotes import QuoteFeed
+from .quotes import Books, QuoteFeed
 from . import ipc, orders, ui
 from .api import ApiError
 from .paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, ROOT, RUN_DIR
@@ -37,6 +37,9 @@ from .widgets.trade import DEFAULT_COLS, DEFAULT_ROWS
 
 LAYOUT_FILE = DATA_DIR / "layout.json"
 SERVICES = {}  # name -> module run for the whole session (e.g. an order monitor); none yet
+
+
+WATCHLIST_KINDS = ("watchlist", "minicharts")  # widgets showing the account's watchlists (op watchlists)
 
 
 class Widget:
@@ -55,6 +58,8 @@ class Widget:
 ADDER_CELLS = (DEFAULT_COLS, DEFAULT_ROWS)  # a new controller's size in grid cells: a new trade window's
 RAISE_WAIT = 0.3  # s raise_chain waits for a window to be in place before the next
 RAISE_POLL_MS = 15  # the adder handles raise requests this soon
+RAISE_SETTLE = 0.15  # s after a raise chain before the stack is checked again
+RAISE_ROUNDS = 3  # raise chain rounds at most (a check after each)
 QUOTE_EVERY = 1.0  # a watched quote (op quote) is sent at least this often; REST is read this often
 GRACE_S = 10     # a problem shows once it has lasted this long (reconnects, loads are brief)
 SILENT_S = 15    # no heartbeat for this long: "not responding"
@@ -82,7 +87,8 @@ class Session:
         self.raised = {}    # widget id -> Event set by its "raised" (raise_chain)
         self.raise_gen = 0  # raise_all calls so far: a newer one stops an older chain
         self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto, ticks=orders.with_ticks)  # polled from main()
-        self.quotes = QuoteFeed()  # live bid / ask for auto mid and trade windows (connects on first use)
+        self.quotes = QuoteFeed()  # live bid / ask (connects on first use)
+        self.books = Books(self.quotes)  # trade windows' and auto mid's bid / ask: live feed or REST (1/s per symbol, shared)
         self.auto = {}      # "auto-N" -> orders.AutoMid (this session's auto-mid orders)
         self.unsure = {}    # key -> (problem, time.time()): order requests with an unknown outcome
         self.unsure_n = 0
@@ -255,8 +261,8 @@ class Session:
             gen = self.raise_gen
         if origin is not None:
             procs[os.getpid()] = None  # the adder
-        stack = ui.window_stack()
-        if stack is None or all(n != below for _, n in stack):  # can't tell the order: all at once
+        rest = self.raise_plan(below, procs)
+        if rest is None:  # can't tell the order: all at once
             with self.lock:
                 for i in procs.values():
                     if i is not None:
@@ -264,33 +270,57 @@ class Session:
             if origin is not None:
                 self.ui_raise.put((below, None))
             return
+        if rest:
+            threading.Thread(target=self.raise_chain, args=(gen, below, rest, procs), daemon=True).start()
+
+    @staticmethod
+    def raise_plan(below, procs):
+        """The windows to move, front to back, one per process ([(pid, window number)]): [] when
+        they are already in place, the activated window `below` in front of every other app's
+        window and the others directly below it; None when the order can't be told. A window
+        just activated may not be in front yet when the stack is read (a dock click): then
+        everything moves, so nothing is left behind another app's window."""
+        stack = ui.window_stack()
+        if stack is None or all(n != below for _, n in stack):
+            return None
         k = next(j for j, (_, n) in enumerate(stack) if n == below)
-        mine = {stack[k][0]}
-        rest = [(p, n) for p, n in stack if p in procs and n != below and p not in mine and not mine.add(p)]
         ours = [x for x in stack if x[0] in procs and x[1] != below]
-        if stack[k + 1:k + 1 + len(ours)] == ours:
-            return
-        threading.Thread(target=self.raise_chain, args=(gen, below, rest, procs), daemon=True).start()
+        if k == 0 and stack[1:1 + len(ours)] == ours:
+            return []
+        mine = {stack[k][0]}
+        return [(p, n) for p, n in stack if p in procs and n != below and p not in mine and not mine.add(p)]
 
     def raise_chain(self, gen, below, rest, procs):
         """Each process's windows directly below the window before (front to back), one at a
-        time: each waits for the one before to be done (its "raised"), up to RAISE_WAIT s."""
-        prev = below
-        for pid, n in rest:
-            if self.raise_gen != gen:  # another window was activated since: its order wins
+        time: each waits for the one before to be done (its "raised"), up to RAISE_WAIT s. Then
+        the stack is read again: a slow window (one that missed its RAISE_WAIT, so the next went
+        below it while it was still behind another app's) or the activated window coming
+        forward late is put right by another round, up to RAISE_ROUNDS in all."""
+        for _ in range(RAISE_ROUNDS):
+            prev = below
+            for pid, n in rest:
+                if self.raise_gen != gen:  # another window was activated since: its order wins
+                    return
+                ev, wid = threading.Event(), procs[pid]
+                if wid is None:
+                    self.ui_raise.put((prev, ev))
+                else:
+                    with self.lock:
+                        w = self.widgets.get(wid)
+                        if not (w and w.conn):
+                            continue
+                        self.raised[wid] = ev
+                        w.conn.send({"op": "raise", "below": prev, "ack": True})
+                ev.wait(RAISE_WAIT)
+                prev = n
+            time.sleep(RAISE_SETTLE)
+            if self.raise_gen != gen:
                 return
-            ev, wid = threading.Event(), procs[pid]
-            if wid is None:
-                self.ui_raise.put((prev, ev))
-            else:
-                with self.lock:
-                    w = self.widgets.get(wid)
-                    if not (w and w.conn):
-                        continue
-                    self.raised[wid] = ev
-                    w.conn.send({"op": "raise", "below": prev, "ack": True})
-            ev.wait(RAISE_WAIT)
-            prev = n
+            with self.lock:  # widgets closed since drop out
+                procs = {p: i for p, i in procs.items() if i is None or (i in self.widgets and self.widgets[i].conn)}
+            rest = self.raise_plan(below, procs)
+            if not rest:
+                return
 
     def send(self, wid, msg):
         w = self.widgets.get(wid)
@@ -325,10 +355,10 @@ class Session:
             threading.Thread(target=self.push_quotes, args=(wid, gen, symbol), daemon=True).start()
 
     def push_quotes(self, wid, gen, symbol):
-        """Send {"op": "quote", "symbol", "bid", "ask"} on every live quote update and at least
-        every QUOTE_EVERY s (a quiet book is not an old one): the live feed (self.quotes, the one
-        auto mid prices from) while it is live and orders.streamed() trusts it, else the REST
-        snapshot every QUOTE_EVERY s ({"error": ...} when that fails)."""
+        """Send {"op": "quote", "symbol", "bid", "ask", "bid_size", "ask_size"} on every live
+        quote update and at least every QUOTE_EVERY s (a quiet book is not an old one): the live
+        feed while it is live and orders.streamed() trusts it, else the REST snapshot (self.books:
+        read at most once a second per symbol, shared with auto mid; {"error": ...} when that fails)."""
         def conn():
             with self.lock:
                 w = self.widgets.get(wid)
@@ -348,67 +378,109 @@ class Session:
             send(error=why(e))
             return
         sym = inst.streamer
-        self.quotes.watch(sym)
+        self.books.watch(inst)
         try:
             while True:
                 seen = self.quotes.version(sym)
-                q = self.quotes.get(sym) if orders.streamed(inst) else None
-                if q:
-                    ok = send(bid=str(q[0]), ask=str(q[1]))
-                else:
-                    try:
-                        b, a = orders.quote(inst)
-                        ok = send(bid=str(b), ask=str(a))
-                    except Exception as e:  # network hiccup / no quote: the widget keeps the last
-                        ok = send(error=why(e))
+                src = None
+                try:
+                    (b, a, bs, as_), src = self.books.book(inst)
+                    ok = send(bid=str(b), ask=str(a), bid_size=bs and str(bs), ask_size=as_ and str(as_))
+                except Exception as e:  # network hiccup / no quote: the widget keeps the last
+                    ok = send(error=why(e))
                 if not ok:
                     return
-                if q:
+                if src == "live":
                     self.quotes.wait(sym, seen, QUOTE_EVERY)
-                else:
-                    time.sleep(QUOTE_EVERY)
+                else:  # (the next snapshot, read just after it is taken)
+                    time.sleep(min(QUOTE_EVERY, max(0.02, self.books.rest.due_in(inst))))
         finally:
-            self.quotes.unwatch(sym)
+            self.books.unwatch(inst)
 
     # ---- orders ----
     def order(self, msg):
         """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES,
         /MESZ6), side (buy|sell),
         quantity, type, tif, price, stop; a condition (optional): if_symbol (AAPL, /ES, VIX, an
-        option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel). Returns the API reply (order, buying-power-effect,
-        fee-calculation, order-costs, warnings)."""
+        option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel).
+        type=Bracket: an OCO closing a position on two conditions of if_symbol, if_gte and
+        if_lte (its last ≥ / ≤): the side the position gains on (orders.gain_side) a limit at
+        price, the side it loses on a stop market at stop (orders.build_bracket, as tastytrade
+        requires one of each); refused when the gain side can't be told (if_symbol isn't the
+        position or its underlying). Returns the API reply (order or complex-order,
+        buying-power-effect, fee-calculation, order-costs, warnings).
+        after (optional, ET: "09:45", "12/11 09:45"): tastytrade sends the order only from then on
+        (route-after; verified on a real order; a bracket's sides both take it, unverified live);
+        not for auto mid; a time already past is refused. until (cancel-at) was removed: refused,
+        not ignored, so no order is thought to cancel itself."""
+        if msg.get("until"):
+            raise ValueError("until: no longer supported (cancel the order yourself)")
+        after = orders.order_time(msg.get("after"))
+        if after and msg.get("type") == orders.AUTO_MID:
+            raise ValueError("auto mid: no send time (it places its own orders)")
         try:
             inst = orders.instrument(msg["symbol"])
         except LookupError as e:
             raise ValueError(str(e)) from None
-        cond = None
-        if msg.get("if_symbol"):  # a condition: sent / cancelled when another symbol's last crosses a price
-            if msg.get("type") == orders.AUTO_MID:
-                raise ValueError("auto mid can't have a condition (it places its own orders)")
+        bracket = msg.get("type") == orders.BRACKET
+        cond = stop_cond = None
+        held, _ = orders.position(inst)
+        if bracket:
+            if not msg.get("if_symbol"):
+                raise ValueError("bracket: an if symbol and both its ≥ and ≤ prices are needed")
             try:
-                cond = orders.condition(msg["if_symbol"], msg.get("if_cmp"), msg.get("if_price"),
-                                        msg.get("if_action", "route"))
+                trig, _ = orders.trigger(msg["if_symbol"])
             except LookupError as e:
                 raise ValueError(f"condition: {e}") from None
-            # already met: tastytrade would send (or cancel) it at once; most likely ≥ / ≤ mixed up
-            last = orders.last_price(cond["symbol"], cond["instrument-type"])
-            if last is None:
-                raise ValueError(f"condition: no last price for {orders.short_symbol(cond['symbol'])} to check it against")
-            if orders.condition_met(cond, last):
-                raise ValueError(f"condition already met: {orders.short_symbol(cond['symbol'])} last {last:f} "
-                                 f"{orders.CMP[cond['comparator']]} {cond['threshold']} (it would act at once)")
-        held, _ = orders.position(inst)
+            gain = orders.gain_side(inst, held, trig)
+            if gain is None:
+                raise ValueError("bracket: can't tell which of ≥ / ≤ is the gain side: "
+                                 + (f"no {inst.display} position" if not held else
+                                    f"{orders.short_symbol(trig)} isn't {inst.display} or its underlying"))
+            loss = "lte" if gain == "gte" else "gte"
+            cond = self.condition(trig, gain, msg.get(f"if_{gain}"), "route")        # the limit's
+            stop_cond = self.condition(trig, loss, msg.get(f"if_{loss}"), "route")   # the stop's
+        elif msg.get("if_symbol"):
+            if msg.get("type") == orders.AUTO_MID:
+                raise ValueError("auto mid can't have a condition (it places its own orders)")
+            cond = self.condition(msg["if_symbol"], msg.get("if_cmp"), msg.get("if_price"),
+                                  msg.get("if_action", "route"))
         if msg.get("type") == orders.AUTO_MID:
             return self.start_auto(inst, msg, held)
+        what = f"{msg.get('side')} {msg.get('quantity')} {inst.symbol}"
+        if bracket:
+            body = orders.build_bracket(inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
+                                        msg.get("price"), msg.get("stop"), held, cond, stop_cond, after)
+            if msg.get("dry_run"):
+                return {"ok": True, "dry_run": True, **orders.preview_complex(body)}
+            data = self.unanswered(lambda: orders.place_complex(body), f"bracket {what}: no answer from the "
+                                   "broker; it may have been placed: check orders")
+            self.feed.refresh()
+            return {"ok": True, **data}
         body = orders.build(inst, msg.get("side"), msg.get("quantity"), msg.get("type", "Limit"),
-                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held, cond)
+                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held, cond, after)
         if msg.get("dry_run"):
             return {"ok": True, "dry_run": True, **orders.preview(body)}
-        what = f"{msg.get('side')} {msg.get('quantity')} {inst.symbol}"
         data = self.unanswered(lambda: orders.place(body), f"order {what}: no answer from the broker; "
                                                            "it may have been placed: check orders")
         self.feed.refresh()
         return {"ok": True, **data}
+
+    @staticmethod
+    def condition(symbol, cmp, price, action):
+        """A checked condition: refused when its trigger has no last price, or when it is already
+        met (tastytrade would act at once: most likely ≥ / ≤ mixed up)."""
+        try:
+            cond = orders.condition(symbol, cmp, price, action)
+        except LookupError as e:
+            raise ValueError(f"condition: {e}") from None
+        last = orders.last_price(cond["symbol"], cond["instrument-type"])
+        if last is None:
+            raise ValueError(f"condition: no last price for {orders.short_symbol(cond['symbol'])} to check it against")
+        if orders.condition_met(cond, last):
+            raise ValueError(f"condition already met: {orders.short_symbol(cond['symbol'])} last {last:f} "
+                             f"{orders.CMP[cond['comparator']]} {cond['threshold']} (it would act at once)")
+        return cond
 
     def unanswered(self, call, problem):
         """call() an order request. If it fails without a definitive answer (network error,
@@ -444,10 +516,12 @@ class Session:
         """Auto mid: a background loop of mid-price limit orders until filled or cancelled."""
         if msg.get("dry_run"):
             raise ValueError("auto mid has no dry run")
+        if msg.get("rest") not in (None, ""):  # (removed: each new book is checked at once)
+            raise ValueError("rest: auto mid has none (each new quote is checked at once)")
         with self.lock:
             aid, self.next_auto = f"auto-{self.next_auto}", self.next_auto + 1
         a = orders.AutoMid(aid, inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
-                           held, self.feed.refresh, quotes=self.quotes)
+                           held, self.feed.refresh, books=self.books)
         with self.lock:
             self.auto[aid] = a
         threading.Thread(target=a.run, daemon=True).start()
@@ -478,6 +552,14 @@ class Session:
             run.cancel()
             self.feed.refresh()
             return {"ok": True, "auto": run.id}
+        cid = next((o.get("complex_id") for o in self.feed.list() if o["order_id"] == int(oid)), None)
+        if cid is None and not any(o["order_id"] == int(oid) for o in self.feed.list()):
+            cid = orders.get(int(oid)).get("complex-order-id")  # (not in the list: ask)
+        if cid:  # a bracket's side: the bracket, both sides (as tastytrade cancels them)
+            data = self.unanswered(lambda: orders.cancel_complex(cid), f"cancel bracket #{oid}: no answer from "
+                                   "the broker; the orders may still be working: check orders")
+            self.feed.refresh()
+            return {"ok": True, "complex": data}
         data = self.unanswered(lambda: orders.cancel(int(oid)), f"cancel #{oid}: no answer from the broker; "
                                                                 "the order may still be working: check orders")
         self.feed.refresh()
@@ -609,6 +691,13 @@ class Session:
                 return self.order(msg)
             if op == "cancel":
                 return self.cancel(msg["order_id"])
+            if op == "watchlists":  # a widget changed the account's watchlists: the others re-read them
+                with self.lock:
+                    conns = [w.conn for i, w in self.widgets.items()
+                             if i != msg.get("id") and w.conn and w.kind in WATCHLIST_KINDS]
+                for c in conns:
+                    c.send({"op": "watchlists"})
+                return None
             if op == "quote":  # a widget wants a symbol's bid / ask pushed (push_quotes)
                 self.watch_quote(msg["id"], msg.get("symbol"))
                 return None
@@ -929,14 +1018,19 @@ class AdderWindow:
         return "break"
 
     def activated(self):
-        n = ui.key_window_number()
+        """The session app was activated: the widgets below its key window (a dock click can
+        come before any window is key: the controller's)."""
+        n = ui.key_window_number() or ui.window_number()
         if n:
             self.s.raise_all(None, n)
 
     def show(self):
+        """Dock icon clicked: the controller and every widget forward. Its activation raises
+        them too, but a click while the session is already active activates nothing."""
         self.root.deiconify()
         self.root.lift()
-        self.root.focus_force()  # activation then raises the widgets
+        self.root.focus_force()
+        self.root.after(100, self.activated)
 
     def poll(self):
         while not self.s.ui.empty():

@@ -110,3 +110,58 @@ def test_delete_stays_hidden_until_a_later_fetch(monkeypatch):
     w.delete("AAPL")
     assert [e["symbol"] for e in w.current()] == ["SPY"]  # the old lists still have it: hidden
     assert w.removed[("main", "AAPL")] is not None
+
+
+def test_a_futures_search_lists_the_root_then_its_contracts_by_expiration(monkeypatch):
+    from kurumi_trade import market
+    from kurumi_trade.widgets import symbolbox
+    listed = [{"symbol": s, "expiration-date": d, "is-closing-only": c} for s, d, c in (
+        ("/ESH0", "2030-03-15", True), ("/ESZ6", "2026-12-18", False), ("/ESH7", "2027-03-19", False))]
+    monkeypatch.setattr(market, "futures_contracts", lambda codes, access: {"ES": listed})
+    search = [{"symbol": "/ES", "description": "E-Mini S&P 500", "instrument-type": "Future"},
+              {"symbol": "/ESH0", "instrument-type": "Future"}, {"symbol": "/ESH1", "instrument-type": "Future"},
+              {"symbol": "ESS", "instrument-type": "Equity"}]
+    got = symbolbox.futures_listed("/es", search, access="t")
+    assert [i["symbol"] for i in got] == ["/ES", "/ESZ6", "/ESH7", "/ESH0", "ESS"]  # (tastytrade's /ESH1: not listed)
+    assert got[0]["description"] == "E-Mini S&P 500" and got[3]["description"].endswith("closing only")
+    assert [i["symbol"] for i in symbolbox.futures_listed("/ESH", search, access="t")] == ["/ES", "/ESH7", "/ESH0", "ESS"]
+    assert symbolbox.futures_listed("ES", search, access="t") is search  # (no slash: tastytrade's order)
+
+
+def test_futures_and_options_show_their_last_trading_date(monkeypatch):
+    import pytest
+    from datetime import datetime as real_dt
+
+    class Now(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return real_dt(2026, 12, 11, 12, 0, tzinfo=tz)
+    monkeypatch.setattr(W, "datetime", Now)
+    monkeypatch.setattr(W, "futures_contracts", lambda codes, tok: {"ES": [
+        {"symbol": "/ESZ6", "last-trade-date": "2026-12-18"}, {"symbol": "/ESZ8", "last-trade-date": "2028-12-15"}]})
+    monkeypatch.setattr(W, "access_token", lambda: "t")
+    calls = []
+
+    def request(method, path, tok):
+        calls.append(path)
+        if "SPX%20" in path:  # AM-settled: stops the day before its 12/18 expiration (20:15 UTC on 12/17 is ET 15:15)
+            return {"data": {"expiration-date": "2026-12-18", "stops-trading-at": "2026-12-17T21:15:00.000+00:00"}}
+        raise OSError("down")
+    monkeypatch.setattr(W, "request", request)
+    monkeypatch.setattr(W, "_last_trade", {})
+    w = W.Watchlist.__new__(W.Watchlist)
+    w.fronts = {"/ES": orders.Instrument("Future", "/ESZ6", Decimal("0.25"))}
+    w.earnings = {}
+    ents = [{"symbol": "/ES", "instrument-type": "Future"}, {"symbol": "/ESZ8", "instrument-type": "Future"},
+            {"symbol": "SPX   261218C06000000", "instrument-type": "Equity Option"},
+            {"symbol": "SPY   261218C00700000", "instrument-type": "Equity Option"}]
+    with pytest.raises(OSError):  # (the failed one is raised: the dates dim, the board says why)
+        w.fetch_last_trade(ents)
+    assert w.date_text("/ES", "Future") == "12/18"                  # a root: its front contract's
+    assert w.date_text("/ESZ8", "Future") == "12/15/2028"           # a year or more ahead: with the year
+    assert w.date_text("SPX   261218C06000000", "Equity Option") == "12/17"
+    assert w.date_text("SPY   261218C00700000", "Equity Option") == ""  # failed: blank, tried again
+    n = len(calls)
+    with pytest.raises(OSError):
+        w.fetch_last_trade(ents)
+    assert len(calls) == n + 1  # SPX kept (never changes); only SPY asked again

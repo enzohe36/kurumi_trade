@@ -5,22 +5,6 @@ import pytest
 from kurumi_trade import orders
 
 
-@pytest.fixture
-def lookups(monkeypatch):
-    def instrument(s):
-        s = str(s).upper()
-        if s == "VIX":
-            raise LookupError("VIX: an index, can't be traded")
-        if s == "/ES":
-            return orders.Instrument("Future", "/ESZ6", Decimal("0.25"))
-        if s == "ZZZZQ":
-            raise LookupError("unknown symbol ZZZZQ")
-        return orders.Instrument("Equity", s)
-    monkeypatch.setattr(orders, "instrument", instrument)
-    monkeypatch.setattr(orders, "symbol_kind", lambda s, a: "index" if s == "VIX" else "equity")
-    monkeypatch.setattr(orders, "access_token", lambda: "t")
-    monkeypatch.setattr(orders, "sessions", lambda inst: None)
-
 
 def test_condition_bodies(lookups):
     assert orders.condition("aapl", "lte", "300") == {
@@ -58,6 +42,17 @@ def test_summary_reads_the_order_rule():
     assert orders.summary(o)["condition"] is None
 
 
+
+def test_summary_reads_rules_conditions():
+    # the shape tastytrade's /orders/live returns (seen on a Contingent order)
+    o = {"id": 2, "legs": [{"symbol": "QQQ   261210P00635000", "action": "Buy to Open", "quantity": 1}],
+         "order-type": "Limit", "time-in-force": "Day", "status": "Contingent", "size": 1, "price": "1.5",
+         "rules": {"conditions": [{"id": 3, "action": "route", "comparator": "gte", "indicator": "last",
+                                   "instrument-type": "Equity", "is-threshold-based-on-notional": False,
+                                   "symbol": "QQQ", "threshold": "641.2", "price-components": []}]}}
+    assert orders.summary(o)["condition"] == {"symbol": "QQQ", "instrument-type": "Equity",
+                                              "comparator": "gte", "threshold": "641.2", "action": "route"}
+
 def test_session_refuses_a_condition_already_met_and_on_auto_mid(tmp_path, monkeypatch, lookups):
     from test_session import make
     s, _ = make(tmp_path, monkeypatch)
@@ -76,3 +71,50 @@ def test_session_refuses_a_condition_already_met_and_on_auto_mid(tmp_path, monke
     monkeypatch.setattr(orders, "last_price", lambda sym, kind: None)
     r = s.handle(None, {**base, "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"})
     assert not r["ok"] and "no last price" in r["error"]
+
+
+def test_order_times(lookups):
+    from datetime import datetime
+    from kurumi_trade.market import NY
+    now = datetime(2026, 12, 10, 12, 44, tzinfo=NY)
+    assert orders.order_time("", now) is None
+    assert orders.order_time("13:05", now) == datetime(2026, 12, 10, 13, 5, tzinfo=NY)
+    assert orders.order_time("13:05:30", now).second == 30
+    assert orders.order_time("12/11 09:45", now) == datetime(2026, 12, 11, 9, 45, tzinfo=NY)
+    assert orders.order_time("01/02 09:45", now) == datetime(2027, 1, 2, 9, 45, tzinfo=NY)  # next year
+    with pytest.raises(ValueError, match="passed"):
+        orders.order_time("12/10 09:00", now)  # today, earlier
+    for bad, why in (("12:00", "passed"), ("9.45", "HH:MM"), ("02/30 09:45", "no such")):
+        with pytest.raises(ValueError, match=why):
+            orders.order_time(bad, now)
+    body = orders.build("F", "buy", 1, "Limit", "Day", "1.00", after=orders.order_time("13:05", now))
+    assert body["rules"] == {"route-after": "2026-12-10T18:05:00.000Z"}
+    assert orders.time_text("2026-12-10T18:05:00.000Z") == "12/10 13:05"
+    o = {"id": 1, "legs": [{"symbol": "F", "action": "Buy to Open", "quantity": 1}], "order-type": "Limit",
+         "time-in-force": "Day", "status": "Contingent", "size": 1, "price": "1.0",
+         "rules": {"route-after": "2026-12-10T17:47:07.000Z", "conditions": []}}  # as tastytrade returned it
+    assert orders.summary(o)["after"] == "2026-12-10T17:47:07.000Z" and orders.summary(o)["condition"] is None
+
+
+def test_session_refuses_bad_times(tmp_path, monkeypatch, lookups):
+    from test_session import make
+    s, _ = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(orders, "position", lambda inst: (Decimal(0), None))
+    sent = []
+    monkeypatch.setattr(orders, "preview", lambda b: sent.append(b) or {"order": {}})
+    base = {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Limit", "tif": "Day",
+            "price": "1", "dry_run": True}
+    assert not s.handle(None, {**base, "after": "00:00"})["ok"]                        # passed
+    r = s.handle(None, {**base, "until": "12/31 15:00"})  # removed: refused, not ignored
+    assert not r["ok"] and "until" in r["error"] and not sent
+    r = s.handle(None, {**base, "type": "Auto Mid", "after": "12/31 10:00"})
+    assert not r["ok"] and "auto mid" in r["error"]
+    r = s.handle(None, {**base, "after": "12/31 10:00"})
+    assert r["ok"] and set(sent[-1]["rules"]) == {"route-after"}
+
+
+def test_empty_price_is_refused_by_name(lookups):
+    with pytest.raises(ValueError, match="price: none entered"):
+        orders.build("F", "buy", 1, "Limit", "Day", "")
+    with pytest.raises(ValueError, match="stop: none entered"):
+        orders.build("F", "sell", 1, "Stop", "Day", stop=" ")

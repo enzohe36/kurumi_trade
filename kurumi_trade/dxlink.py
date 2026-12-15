@@ -29,12 +29,17 @@ async def wait_for(ws, pred, timeout=15):
 
 
 @asynccontextmanager
-async def connect(access, fields):
-    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}."""
+async def connect(access, fields, keepalive=60):
+    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}.
+    keepalive: the SETUP keepalive timeout (s), both ways: the server sends a KEEPALIVE every
+    keepalive / 2 s (measured: 5 -> every 2 s, 60 -> every 30 s) and closes the connection when
+    ours don't come within it, so the caller sends one more often than that.
+    Quotes come on a 0.5 s grid (measured on /ES: gaps 0.5 / 1.0 s within 3 ms), conflated at
+    tastytrade's end: contract STREAM with no aggregation gives the same."""
     qt = request("GET", "/api-quote-tokens", access)["data"]
     async with websockets.connect(qt["dxlink-url"], max_size=None) as ws:
         await send(ws, {"type": "SETUP", "channel": 0, "version": "0.1-DXF-JS/0.3.0",
-                        "keepaliveTimeout": 60, "acceptKeepaliveTimeout": 60})
+                        "keepaliveTimeout": keepalive, "acceptKeepaliveTimeout": keepalive})
         await wait_for(ws, lambda m: m.get("type") == "AUTH_STATE")
         await send(ws, {"type": "AUTH", "channel": 0, "token": qt["token"]})
         await wait_for(ws, lambda m: m.get("state") == "AUTHORIZED")

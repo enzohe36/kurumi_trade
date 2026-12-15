@@ -4,21 +4,26 @@ tastytrade app), with quotes; symbols can be added and deleted here.
 - Top bar: link-group chip, the list (dropdown of the account's watchlists, plus "new…" to
   create one and "delete <list>…" to delete the shown one, after a yes / no confirmation in
   the top bar), and the symbol box ("symbol" while empty): a picked stock, index (VIX, SPX),
-  futures contract or option is added at the end of the list. Futures are added as their root
-  (/NNQZ6 -> /NNQ, as tastytrade's own lists): the row follows the front contract (tastytrade's
-  active month, looked up again every orders.FRONT_TTL s, so a roll shows), quoted at that
-  contract and shown as /NNQ with its month in dim (Z6); a click gives the contract.
-- Row per symbol, in the list's own order (never sorted here): symbol, last, % change, earn,
+  futures contract or option is added at the end of the list. A futures root (/NNQ, listed
+  first in the search) is added as the root, as tastytrade's own lists: the row follows the
+  front contract (tastytrade's active month, looked up again every orders.FRONT_TTL s, so a roll
+  shows), quoted at that contract and shown as /NNQ with its month in dim (Z6); a click gives
+  the contract. A contract picked (/NNQH7) is added as that contract.
+- Row per symbol, in the list's own order (never sorted here): symbol, last, % change, date,
   and x, which deletes the symbol from the list. Columns: DEFAULT_CHARS at least, room left
   by the table rules (ui.columns: gaps, price, symbol, others, a char each in turn, up to
   MAX_CHARS / ui.GAP_MAX); x after the last column, a gap apart; what's left over is at the
-  right edge. earn: the next earnings report date (MM/DD; blank when tastytrade has none, or only the last
+  right edge. date: a stock's next earnings report date (MM/DD; blank when tastytrade has none, or only the last
   report's, which it keeps until the next is set), highlighted while the regular session now open
   (or else the next one) is the stock's last before its earnings report, the session to act
   in before the release (market.earnings_session: tastytrade's expected report date; AMC on
   D: D's session; BMO on D: the trading day before; an unknown time: either). It shows from
   the close before that session until its close. Dates are fetched every EARNINGS_EVERY s and
   at once for a symbol new to the list; if that fails, the dates dim (the board says why).
+  Futures and options: their last trading date instead (fetch_last_trade: a contract's
+  last-trade-date, a root's front contract's; an option's stops-trading-at, so AM-settled
+  index options show the day before expiration, SPX 12/18 -> 12/17), MM/DD, MM/DD/YYYY when a
+  year or more ahead or past; not highlighted; a failed fetch dims them (the board says why).
   The % change is from the previous close (stocks: the regular session's close; futures: the
   settlement), green up, red down. Before / after the regular session last can be an extended-hours trade;
   the change is still measured from the previous close, as brokers do. A missing value (no
@@ -54,23 +59,24 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from .. import orders, ui
+from .. import orders, shared, ui
 from ..api import access_token, request
-from ..market import Calendar, earnings_session, load_holidays, symbol_kind
+from ..market import FUT_ROOT, Calendar, earnings_session, futures_contracts, load_holidays, symbol_kind
 from ..ui import clip
 from .base import Link, parse_args, setup_window
 from .symbolbox import FULL_SYMBOL_CHARS, SYMBOL_CHARS, SymbolBox, list_px, watch_px
 
-HEAD = ["symbol", "last", "%", "earn"]
-DEFAULT_CHARS = [7, 8, 7, 5]  # symbol, last, %, earn (MM/DD): at least (room left: ui.columns); a new window's (5 cells)
+HEAD = ["symbol", "last", "%", "date"]
+DEFAULT_CHARS = [7, 8, 7, 5]  # symbol, last, %, date (MM/DD): at least (room left: ui.columns); a new window's (5 cells)
 KINDS = ["symbol", "price", "other", "other"]
-MAX_CHARS = [ui.column_max(k, m) for k, m in zip(KINDS, [None, None, 8, 5])]  # %: +123.45%
+MAX_CHARS = [ui.column_max(k, m) for k, m in zip(KINDS, [None, None, 8, 10])]  # %: +123.45%; date: MM/DD/YYYY
 MIN_CHARS = [4, 4, 4, 5]      # narrower than a new window
 RIGHT = {1, 2}
 X_CHARS = 1                 # x, a gap after the last column
 PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0  # 1 char between columns in a new window (ui.columns)
 QUOTE_EVERY, LIST_EVERY = 2.0, 30.0
 EARNINGS_EVERY = 1800.0     # earnings dates (market-metrics), and at once for symbols new to the list
+_last_trade = {}            # option symbol -> its last trading date (YYYY-MM-DD, ET): never changes, kept
 STALE_S = 15
 CHUNK = 100                 # symbols per market-data request
 NEW = object()              # the dropdown's "new…" choice
@@ -123,7 +129,9 @@ def fetch_quotes(ents):
         for e in todo[i:i + CHUNK]:
             by.setdefault(QUOTE_TYPE[e["instrument-type"]], []).append(urllib.parse.quote(e["symbol"], safe="/"))
         qs = "&".join(f"{t}={','.join(s)}" for t, s in by.items())
-        for x in request("GET", f"/market-data/by-type?{qs}", access_token())["data"]["items"]:
+        path = f"/market-data/by-type?{qs}"  # (the same list in another window: shared)
+        got, _ = shared.get(path, QUOTE_EVERY, fetch=lambda: request("GET", path, access_token()))
+        for x in got["data"]["items"]:
             out[x["symbol"]] = x
     return out
 
@@ -234,10 +242,13 @@ class Watchlist:
         self.cal = None             # the equity calendar (holidays), for the earnings mark
         self.earnings = {}          # stock symbol -> (expected report date, "BMO" / "AMC" / None)
         self.earn_err = None        # the last earnings fetch failed: the marks dim
+        self.last_trade = {}        # futures / option symbol -> last trading date (YYYY-MM-DD, ET)
+        self.trade_err = None       # the last last-trading-date fetch failed: those dates dim
         self.busy = set()          # symbols being added / deleted
         self.gone = set()          # lists being deleted: hidden until the account has dropped them
         self.wake = threading.Event()
-        self.reload = False        # an edit was written: re-read the lists now
+        self.reload = None         # the lists changed then (an edit here or in another window):
+                                   # re-read now, an answer from after it
         self.dirty = True
         self.msgs = []             # errors from edit threads, shown by tick()
         threading.Thread(target=self.fetch_loop, daemon=True).start()
@@ -264,9 +275,10 @@ class Watchlist:
         while True:
             try:
                 if self.lists is None or self.reload or time.monotonic() - last_lists >= LIST_EVERY:
-                    self.reload = False
-                    t0 = time.time()
-                    items = request("GET", "/watchlists", access_token())["data"]["items"]
+                    since, self.reload = self.reload, None
+                    got, t0 = shared.get("/watchlists", LIST_EVERY, since,  # (shared with mini charts)
+                                         fetch=lambda: request("GET", "/watchlists", access_token()))
+                    items = got["data"]["items"]
                     m = self.moved
                     if m and m["done"] and t0 > m["done"]:  # this fetch has the reorder: no override
                         self.moved = None
@@ -291,6 +303,11 @@ class Watchlist:
                     except Exception as e:  # keep the last dates; the marks dim, the board says why
                         self.earn_err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
                     last_earn = time.monotonic()
+                try:
+                    self.fetch_last_trade(ents)
+                    self.trade_err = None
+                except Exception as e:  # keep the last dates; they dim, the board says why
+                    self.trade_err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
             except Exception as e:  # network / API: keep the last values, show the failure
                 self.failed = True
                 self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
@@ -310,6 +327,60 @@ class Watchlist:
                 got[it["symbol"]] = (er.get("expected-report-date"), er.get("time-of-day")) if er.get("visible") else (None, None)
         self.earnings = {**{s: (None, None) for s in syms}, **got}
 
+    def fetch_last_trade(self, ents):
+        """Last trading dates of the list's futures and options. Futures (a root: its front
+        contract): the contract's last-trade-date, from the product listings (market.futures_contracts,
+        one request for every product, cached). Options: stops-trading-at (ET date; AM-settled
+        index options stop the day before expiration: SPX 12/18 on 12/17), one request per
+        option, once (kept for the process: it never changes), after the rows are drawn. A
+        failed one is tried again at the next fetch."""
+        out, codes = {}, {}
+        for e in ents:
+            if e["instrument-type"] == "Future":
+                f = self.fronts.get(e["symbol"])
+                sym = f.symbol if f else e["symbol"]
+                m = FUT_ROOT.match(sym)
+                if m:
+                    codes.setdefault(m.group(1), []).append((e["symbol"], sym))
+        if codes:
+            listed = futures_contracts(list(codes), access_token())
+            for code, pairs in codes.items():
+                by = {f["symbol"]: f.get("last-trade-date") for f in listed.get(code, [])}
+                for shown, sym in pairs:
+                    out[shown] = by.get(sym)
+        err = None
+        for e in ents:
+            kind, sym = e["instrument-type"], e["symbol"]
+            if kind not in ("Equity Option", "Future Option"):
+                continue
+            if sym not in _last_trade:
+                path = "/instruments/" + ("equity-options/" if kind == "Equity Option" else "future-options/")
+                try:
+                    d = request("GET", path + urllib.parse.quote(sym, safe=""), access_token())["data"]
+                    t = d.get("stops-trading-at") or d.get("expires-at")
+                    _last_trade[sym] = (datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(ET).date().isoformat()
+                                        if t else d.get("expiration-date"))
+                except Exception as x:  # (the others still go; this one again next time)
+                    err = x
+                    continue
+            out[sym] = _last_trade[sym]
+        self.last_trade = out
+        if err:
+            raise err
+
+    def date_text(self, sym, kind):
+        """The date column: a stock's next earnings report (earnings_date); a futures contract's
+        or option's last trading date, MM/DD, MM/DD/YYYY when a year or more ahead (or past:
+        an expired option kept in the list), "" when unknown."""
+        if kind not in ("Future", "Equity Option", "Future Option"):
+            return self.earnings_date(sym)
+        d = self.last_trade.get(sym)
+        if not d:
+            return ""
+        today = datetime.now(ET).date()
+        day = datetime.strptime(d[:10], "%Y-%m-%d").date()
+        return f"{d[5:7]}/{d[8:10]}" if 0 <= (day - today).days < 365 else f"{d[5:7]}/{d[8:10]}/{d[:4]}"
+
     def earnings_date(self, sym):
         """sym's next earnings report date as MM/DD, or "" (none, or tastytrade's date has
         passed: it keeps the last report until the next one is set)."""
@@ -328,7 +399,8 @@ class Watchlist:
         def go():
             try:
                 work()
-                self.reload = True
+                self.reload = time.time()
+                link.send({"op": "watchlists"})  # the other watchlist / mini charts windows re-read
             except Exception as e:
                 self.msgs.append(f"{label}: " + (getattr(e, "reasons", None) and e.reasons() or str(e)))
             self.busy.discard(label)
@@ -351,7 +423,7 @@ class Watchlist:
                 e = {"symbol": sym, "instrument-type": "Index"}  # VIX, SPX: quotes only, no orders
             else:
                 inst = orders.instrument(raw)  # stocks, futures contracts (/MES -> /MESZ6), options
-                if inst.type == "Future":  # futures: the root (/NNQ), shown at its front contract
+                if inst.type == "Future" and orders.is_future_root(sym):  # a root: the root (/NNQ), shown at its front contract
                     e = {"symbol": orders.future_root(inst.symbol) or inst.symbol, "instrument-type": "Future"}
                 else:
                     e = {"symbol": inst.symbol, "instrument-type": inst.type}
@@ -576,12 +648,12 @@ class Watchlist:
             return
         avail = (w - 2 * PAD) // self.cw - X_CHARS  # the columns and their gaps (the one before the x too)
         widths, gap = ui.columns(DEFAULT_CHARS, KINDS, MAX_CHARS, avail, len(HEAD), MIN_CHARS)
-        lines = [(HEAD, None, False, None)]
+        lines = [(HEAD, None, False, None, None)]
         for e in ents:
             cells, chg, halted = row(e, self.quotes.get(e["symbol"]), self.insts.get(e["symbol"]))
-            lines.append((cells + [""], chg, halted, e["symbol"]))  # (earn: drawn from the dates)
+            lines.append((cells + [""], chg, halted, e["symbol"], e["instrument-type"]))  # (date: drawn below)
         self.pos, self.top = ui.scroll_rows(self.pos, self.rh, len(lines) * self.rh, h, self.top)
-        for k, (cells, chg, halted, sym) in enumerate(lines):
+        for k, (cells, chg, halted, sym, kind) in enumerate(lines):
             y = k * self.rh - self.top
             if y + self.rh < 0 or y > h:
                 continue
@@ -595,15 +667,18 @@ class Watchlist:
                 if k and i and self.stale:  # old values: dim, not current-looking
                     fg = ui.DIM
                 right = i in RIGHT
-                if k and i == 3:  # earn: the next report; highlighted in the session to act in before it
-                    ed = self.earnings_date(sym)
+                if k and i == 3:  # date: a stock's next report (highlighted in the session to act in
+                    ed = self.date_text(sym, kind)  # before it); futures / options: the last trading date
                     if ed:
-                        mark = self.earnings_mark(sym)
+                        stock = kind not in ("Future", "Equity Option", "Future Option")
+                        mark = stock and self.earnings_mark(sym)
+                        err = self.earn_err if stock else self.trade_err
+                        ed = clip(ed, n)
                         if mark:
                             cv.create_rectangle(x, y + 1, x + len(ed) * self.cw, y + self.rh - 1, outline="",
                                                 fill=ui.SEL_BG, tags=tag)
                         cv.create_text(x, ym, text=ed, anchor="w", font=self.font, tags=tag,
-                                       fill=ui.DIM if self.earn_err else ui.HI if mark else ui.FG)
+                                       fill=ui.DIM if err else ui.HI if mark else ui.FG)
                     x += (n + gap) * self.cw
                     continue
                 f = self.fronts.get(sym) if k and i == 0 else None
@@ -669,6 +744,9 @@ class Watchlist:
                 return
             if op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])
+            if op == "watchlists":  # edited in another window: re-read now
+                self.reload = time.time()
+                self.wake.set()
         while self.msgs:
             self.flash(self.msgs.pop(0))
         if not self.ok_at:
@@ -679,6 +757,7 @@ class Watchlist:
             if stale != self.stale:
                 self.stale, self.dirty = stale, True
         link.health("earnings", f"watchlist earnings dates: {self.earn_err}" if self.earn_err else None)
+        link.health("last_trade", f"watchlist last trading dates: {self.trade_err}" if self.trade_err else None)
         if self.list is None and self.lists:  # first run: the first list
             self.show_list(self.lists[0]["name"])
         if self.dirty:

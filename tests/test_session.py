@@ -137,6 +137,30 @@ def test_raise_all_keeps_the_windows_order(tmp_path, monkeypatch):
     done.set()
 
 
+def test_raise_all_rechecks_and_repeats(tmp_path, monkeypatch):
+    import os
+    import time
+    s, _ = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(session, "RAISE_SETTLE", 0.01)
+    monkeypatch.setattr(session, "RAISE_WAIT", 0.01)
+    a, b = s.open("chart"), s.open("chart")
+    pa, pb, me = s.widgets[a].proc.pid, s.widgets[b].proc.pid, os.getpid()
+    ca, cb = connect(s, a), connect(s, b)        # never ack: each step times out
+    # the clicked window not in front yet (a dock click read too early): the others still move
+    stacks = [[(999, 9), (me, 4), (pa, 1), (pb, 2)],     # first read: adder behind another app
+              [(me, 4), (999, 9), (pa, 1), (pb, 2)],     # after round 1: still not right
+              [(me, 4), (pa, 1), (pb, 2), (999, 9)]]     # after round 2: in place
+    monkeypatch.setattr(session.ui, "window_stack", lambda: stacks[0] if len(stacks) == 1 else stacks.pop(0))
+    s.raise_all(None, 4)
+    for _ in range(200):
+        if len(cb.sent) == 2:
+            break
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert ca.sent == [{"op": "raise", "below": 4, "ack": True}] * 2
+    assert cb.sent == [{"op": "raise", "below": 1, "ack": True}] * 2   # two rounds, then in place
+
+
 def test_layout_lock(tmp_path, monkeypatch):
     s, spawned = make(tmp_path, monkeypatch)
     wid = s.open("chart")
@@ -460,6 +484,7 @@ def test_drop_gives_the_target_and_its_group_the_symbol(tmp_path, monkeypatch):
 
 def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkeypatch):
     import time
+    from kurumi_trade import quotes as quotes_mod
     from decimal import Decimal
     from kurumi_trade import orders
     s, _ = make(tmp_path, monkeypatch)
@@ -467,7 +492,7 @@ def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkey
     c = connect(s, wid)
     inst = orders.Instrument("Equity", "SPY")
     monkeypatch.setattr(orders, "instrument", lambda sym: inst)
-    monkeypatch.setattr(orders, "quote", lambda i: (Decimal("1.00"), Decimal("1.10")))
+    monkeypatch.setattr(orders, "quote", lambda i: (Decimal("1.00"), Decimal("1.10"), None, None))  # (no sizes)
     monkeypatch.setattr(session, "QUOTE_EVERY", 0.01)
     trusted = [True]
     monkeypatch.setattr(orders, "streamed", lambda i, now=None: trusted[0])
@@ -478,12 +503,18 @@ def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkey
         def watch(self, sym): self.watched.append(sym)
         def unwatch(self, sym): self.watched.remove(sym)
         def version(self, sym): return 1
-        def get(self, sym): return (Decimal("722.70"), Decimal("722.74"))
+        def get(self, sym): return (Decimal("722.70"), Decimal("722.74"), Decimal("300"), Decimal("100"))
         def wait(self, sym, seen, timeout): time.sleep(timeout); return 1
     s.quotes = Feed()
+    from kurumi_trade.quotes import Books
+    s.books = Books(s.quotes)
+    monkeypatch.setattr(quotes_mod, "REST_EVERY", 0.0)
 
     def quotes():
         return [(m.get("bid"), m.get("ask")) for m in c.sent if m.get("op") == "quote"]
+
+    def sizes():
+        return [(m.get("bid_size"), m.get("ask_size")) for m in c.sent if m.get("op") == "quote"]
 
     def until(cond):
         end = time.time() + 5
@@ -493,8 +524,21 @@ def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkey
     s.handle(c, {"op": "quote", "id": wid, "symbol": "SPY"})
     until(lambda: len(quotes()) >= 2)  # repeated while quiet: a quiet book isn't an old one
     assert set(quotes()) == {("722.70", "722.74")} and s.quotes.watched == ["SPY"]
+    assert set(sizes()) == {("300", "100")}
     trusted[0] = False  # overnight: REST
     n = len(quotes())
     until(lambda: ("1.00", "1.10") in quotes()[n:])
+    assert sizes()[-1] == (None, None)
     s.handle(c, {"op": "quote", "id": wid, "symbol": None})  # stop
     until(lambda: s.quotes.watched == [])  # the pusher ended
+
+
+def test_a_watchlist_edit_reaches_the_other_watchlist_and_mini_charts_windows(tmp_path, monkeypatch):
+    s, _ = make(tmp_path, monkeypatch)
+    w1, w2, mc, ch = (s.open("watchlist"), s.open("watchlist"), s.open("minicharts"), s.open("chart"))
+    c1, c2, cm, cc = (connect(s, i) for i in (w1, w2, mc, ch))
+    for c in (c1, c2, cm, cc):
+        c.sent.clear()
+    assert s.handle(c1, {"op": "watchlists", "id": w1}) is None
+    assert c2.sent == cm.sent == [{"op": "watchlists"}]
+    assert c1.sent == [] and cc.sent == []  # not back to the editor, nor to other kinds

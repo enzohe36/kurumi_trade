@@ -58,9 +58,10 @@ def test_orders_row_form():
     from kurumi_trade.widgets.orders import form_of
     limit = {"quantity": 2, "type": "Limit", "tif": "Day", "price": "727.50", "stop": None}
     assert form_of(limit) == {"quantity": 2, "type": "Limit", "tif": "Day", "price": "727.50", "stop": None,
-                              "condition": None}
+                              "condition": None, "after": None}
     auto = {"quantity": 3, "type": "Auto Mid", "tif": "GTC Ext Overnight", "price": "11.99", "stop": None}
-    assert form_of(auto) == {"quantity": 3, "type": "Auto Mid", "tif": "GTC Ext Overnight", "condition": None}  # no price: it follows the mid
+    assert form_of(auto) == {"quantity": 3, "type": "Auto Mid", "tif": "GTC Ext Overnight", "condition": None,
+                             "after": None}  # no price: it follows the mid
     assert "side" not in form_of(limit) and "action" not in form_of(limit)
 
 

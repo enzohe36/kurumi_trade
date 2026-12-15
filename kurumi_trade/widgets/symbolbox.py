@@ -10,10 +10,11 @@ A search request that fails says so under the box and on the controller board ("
 until a search works again: it is the search being down, not the input.
 """
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from .. import ui
+from .. import market, ui
 from ..ui import clip
 from ..api import ApiError, access_token, request
 from .base import Link
@@ -21,6 +22,7 @@ from .base import Link
 
 FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6
                         # 261211C6040"), in full (trade's value boxes)
+SEARCH_WAIT = 10.0      # s a symbol search may take before the box says it failed
 SYMBOL_CHARS = 17       # a box's width in chars before its pixels are set
 BOX_GAP = (2, 1)        # chars between a box and the outline of the button next to it: wanted, cramped (ui.ButtonRow.box_gap)
 _widths = {}
@@ -120,6 +122,55 @@ def exact_first(q, items):
              "instrument-type": "Index" if d.get("is-index") else "Equity", "etf": d.get("is-etf")}] + items
 
 
+def date_text(iso):
+    """A date with its year, as the project writes one: MM/DD/YYYY ("2026-12-18" -> "12/18/2026")."""
+    s = str(iso or "")
+    return f"{s[5:7]}/{s[8:10]}/{s[:4]}" if len(s) >= 10 else s
+
+
+def _root_of(sym):
+    """A futures symbol's root: /ESZ6 -> /ES, /ES -> /ES."""
+    s = str(sym).upper()
+    m = market.FUT_ROOT.match(s)
+    return f"/{m.group(1)}" if m else s if s.startswith("/") else None
+
+
+def futures_listed(q, items, access=None):
+    """Search results with a futures product the typed text names (/ES, /ESZ: it starts with
+    "/" and the product code) as its generic root first, then its listed contracts by
+    expiration (the nearest first; those matching the typed text), in place of tastytrade's
+    contracts, which come alphabetically, expired-looking years first (/ESH0 is 2030, closing
+    only), so the months traded now fell outside the list. A root picks the front contract
+    (trade, chart) or the root itself (watchlist); a contract that contract."""
+    Q = q.strip().upper()
+    if not Q.startswith("/") or Q.startswith("./"):
+        return items
+    roots = []
+    for it in items:
+        if it.get("instrument-type") == "Future":
+            r = _root_of(it["symbol"])
+            if r and Q.startswith(r) and r not in roots:
+                roots.append(r)
+    if not roots:
+        return items
+    root = max(roots, key=len)  # (/MES over /M...)
+    try:
+        listed = market.futures_contracts([root[1:]], access or access_token())[root[1:]]
+    except (ApiError, OSError, KeyError):
+        return items
+    if not listed:
+        return items
+    head = next((it for it in items if it["symbol"].upper() == root),
+                {"symbol": root, "description": None, "instrument-type": "Future"})
+    contracts = [{"symbol": f["symbol"], "description": date_text(f.get("expiration-date"))
+                  + (" closing only" if f.get("is-closing-only") else ""), "instrument-type": "Future"}
+                 for f in sorted(listed, key=lambda f: f.get("expiration-date", ""))
+                 if f["symbol"].upper().startswith(Q)]
+    rest = [it for it in items if not (it.get("instrument-type") == "Future"
+                                       and _root_of(it["symbol"]) == root)]
+    return [head] + contracts + rest
+
+
 class SymbolBox:
     """A symbol search box. Boxes narrower than default_px (the chart's, the watchlist's) widen
     with the window (grow), up to default_px: the longest symbol (BOX_SYMBOL) and a char."""
@@ -127,8 +178,9 @@ class SymbolBox:
     def __init__(self, parent, font, symbol, on_pick, blur, width=SYMBOL_CHARS, hint="symbol", px=None,
                  clearable=False):
         """blur(): moves keyboard focus out of the box (e.g. to the widget's canvas). hint: a dim
-        placeholder while the box is empty and not focused. clearable: Enter on an emptied box
-        picks "" (the orders filter: all symbols)."""
+        placeholder while the box is empty and not focused. clearable: an emptied box confirmed
+        (Enter, or a click outside it) picks "" (the orders filter: all symbols; trade's if box:
+        no condition)."""
         self.clearable = clearable
         self.root = parent.winfo_toplevel()
         self.font, self.symbol, self.on_pick, self.blur = font, symbol or "", on_pick, blur
@@ -223,21 +275,27 @@ class SymbolBox:
             try:
                 items = exact_first(q, request("GET", f"/symbols/search/{q.replace('/', '%2F')}",
                                                 access_token())["data"]["items"])
+                items = futures_listed(q, items)
             except ApiError as e:
                 items = e.reasons() if hasattr(e, "reasons") else str(e)
-            except (OSError, KeyError) as e:
+            except Exception as e:  # any failure says so (a dead thread left the box waiting, silent)
                 items = f"{type(e).__name__}: {e}"
-            self.new = (seq, items)  # items: a list, or why the search failed (text)
+            if seq == self.seq:  # (a search given up on, or replaced: dropped)
+                self.new = (seq, items)  # items: a list, or why the search failed (text)
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(50, self._check, seq)
+        self.root.after(50, self._check, seq, time.monotonic() + SEARCH_WAIT)
 
-    def _check(self, seq):
+    def _check(self, seq, until):
         if seq != self.seq:
             return
-        if self.new is None:
-            self.root.after(50, self._check, seq)
+        if self.new is None and time.monotonic() < until:
+            self.root.after(50, self._check, seq, until)
             return
-        (got, items), self.new = self.new, None
+        if self.new is None:  # no answer in SEARCH_WAIT: say so; a late one is dropped
+            self.seq += 1
+            got, items = self.seq, f"no answer in {SEARCH_WAIT:g} s"
+        else:
+            (got, items), self.new = self.new, None
         if Link.current:  # the search service being down is a problem until a search works
             Link.current.health("search", f"symbol search: {items}" if isinstance(items, str) else None)
         if got == self.seq and self.root.focus_get() is self.entry:
@@ -302,11 +360,17 @@ class SymbolBox:
         self.blur()  # leave the box
         return "break"
 
+    def emptied(self):
+        """A clearable box left empty with a symbol in it: confirmed, that clears it."""
+        return self.clearable and self.symbol and not self.picked and not self.var.get().strip()
+
     def dismiss(self):
         """A click outside the suggestions: close them, pick nothing, leave the box (it shows
-        the current symbol again, as Escape)."""
+        the current symbol again, as Escape; an emptied clearable box: cleared)."""
         self.close()
-        if not self.picked:
+        if self.emptied():
+            self.on_pick("")
+        elif not self.picked:
             self.put(self.symbol)
         self.blur()
 
@@ -320,4 +384,7 @@ class SymbolBox:
     def on_leave(self):
         if self.root.focus_get() is not self.entry:  # clicked away: close, drop half-typed text
             self.close()
+            if self.emptied():  # (emptied and left: cleared, as Enter)
+                self.on_pick("")
+                return
             self.put(self.symbol if not self.picked else self.var.get())  # cut to fit, no cursor

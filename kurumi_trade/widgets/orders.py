@@ -38,7 +38,7 @@ from decimal import Decimal
 
 from .. import ui
 from ..ui import clip
-from ..orders import AUTO_MID, DONE, Instrument, future_root, is_future_root, short_symbol, show_price
+from ..orders import BRACKET, DONE, TYPE_CODE, Instrument, future_root, is_future_root, short_symbol, show_price
 from .base import Link, parse_args, setup_window
 from .symbolbox import FULL_SYMBOL_CHARS, SymbolBox, default_px
 from .trade import DEFAULT_COLS, DEFAULT_ROWS
@@ -47,7 +47,6 @@ HEAD = ["symbol", "qty", "", "price", "stat"]  # header row (dim), as the portfo
 DEFAULT_CHARS = [7, 4, 3, 8, 4]   # at least; a new window (5 cells) is exactly this (room left: ui.columns)
 KINDS = ["symbol", "other", "other", "price", "other"]
 MAX_CHARS = [ui.column_max(k, m) for k, m in zip(KINDS, [None, 7, 3, None, 4])]  # qty: -25/100
-TYPE_CODE = {"Limit": "lmt", "Market": "mkt", "Stop": "stp", "Stop Limit": "stl", AUTO_MID: "mid"}
 MIN_CHARS = DEFAULT_CHARS         # narrower than a new window: never
 # status, abbreviated as the price column
 STATUS_LABEL = {"Received": "rcvd", "Routed": "sent", "In Flight": "sent", "Live": "live",
@@ -119,10 +118,19 @@ def matches(o, f):
     return is_future_root(f) and f in (future_root(sym), future_root(und))
 
 
-def form_of(o):
+def form_of(o, items=()):
     """The trade form for the same order as o: quantity, type, time in force, limit / stop price
-    (auto mid: no price, it follows the mid), its condition. The side stays the user's choice."""
-    f = {"quantity": o["quantity"], "type": o["type"], "tif": o["tif"], "condition": o.get("condition")}
+    (auto mid: no price, it follows the mid), its condition. The side stays the user's choice.
+    A bracket's side (items: the list, for the other side): the bracket, its limit and stop and
+    each side's condition."""
+    cid = o.get("complex_id")
+    sides = {x["type"]: x for x in items if cid and x.get("complex_id") == cid}
+    if "Limit" in sides and "Stop" in sides:
+        lim, stp = sides["Limit"], sides["Stop"]
+        return {"quantity": o["quantity"], "type": BRACKET, "tif": o["tif"], "price": lim.get("price"),
+                "stop": stp.get("stop"), "condition": lim.get("condition"), "stop_condition": stp.get("condition")}
+    f = {"quantity": o["quantity"], "type": o["type"], "tif": o["tif"], "condition": o.get("condition"),
+         "after": o.get("after")}
     if o["type"] != "Auto Mid":
         f.update(price=o.get("price"), stop=o.get("stop"))
     return f
@@ -238,7 +246,7 @@ class Orders:
                                anchor="e" if right else "w", font=self.font, fill=fg, tags=tag)
                 x += (cw + gap) * self.cw
             sym = short_symbol(o["symbol"])  # (options in their link form)
-            ui.clickable_row(cv, tag, rect, o["order_id"], self, lambda o=o, s=sym: self.trade(s, form_of(o)),
+            ui.clickable_row(cv, tag, rect, o["order_id"], self, lambda o=o, s=sym: self.trade(s, form_of(o, self.items)),
                              carry=(self.carry, sym))
             if o["cancellable"] and o["order_id"] not in self.cancelling:
                 xt = f"x{k}"

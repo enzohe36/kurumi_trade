@@ -38,13 +38,55 @@ def test_option_sessions_follow_tastytrade(monkeypatch):
     assert orders.sessions(orders.Instrument("Equity", "SOFI")) == ["regular", "extended"]
     assert orders.sessions(orders.Instrument("Equity", "AAPL")) == ["regular", "extended", "overnight"]
     assert orders.sessions(orders.Instrument("Future", "/MESZ6")) == ["regular"]
-    assert orders.auto_session(spxw, "Limit") == "overnight" and orders.auto_session(spxw, "Market") == "regular"
-    assert orders.auto_session(orders.Instrument("Equity", "SOFI"), orders.AUTO_MID) == "extended"
     body = orders.build(spxw, "buy", 1, "Limit", "Ext Overnight", "2.95")
     assert body["time-in-force"] == "Ext Overnight" and body["legs"][0]["action"] == "Buy to Open"
     orders.build(sofi_opt, "buy", 1, "Limit", "IOC", "2.95")  # regular: always
     with pytest.raises(ValueError, match="extended session"):
         orders.build(sofi_opt, "buy", 1, "Limit", "Ext", "2.95")
+
+
+def test_the_session_now_follows_tastytrades_times(monkeypatch):
+    """session_at: stocks by tastytrade's equity market times (extended from 07:00 (tastytrade's pre-market; the API says 08:15), regular 09:30-16:00,
+    extended to 20:00) and overnight 20:00-04:00 before a session where permitted; options by the
+    underlying's session times (regular first); futures always regular; none: None."""
+    from kurumi_trade.market import NY
+
+    def at(day, h, m):
+        return datetime(2026, 12, day, h, m, tzinfo=NY).timestamp()
+
+    def z(day, h, m):
+        return datetime.fromtimestamp(at(day, h, m), timezone.utc).isoformat()
+
+    def ses(day):
+        return {"start-at": z(day, 8, 15), "open-at": z(day, 9, 30), "close-at": z(day, 16, 0), "close-at-ext": z(day, 20, 0)}
+    monkeypatch.setattr(orders, "_hours", [(0.0, {**ses(11), "previous-session": ses(10), "next-session": ses(14)})])
+    aapl, sofi = orders.Instrument("Equity", "AAPL"), orders.Instrument("Equity", "SOFI")
+    ovn = ["regular", "extended", "overnight"]
+    assert orders.session_at(aapl, ovn, at(11, 2, 0)) == "overnight"      # Thu 20:00 -> Fri 04:00
+    assert orders.session_at(sofi, None, at(11, 2, 0)) is None            # (not permitted overnight)
+    assert orders.session_at(aapl, ovn, at(11, 6, 59)) is None            # 04:00 -> 07:00: none
+    assert orders.session_at(aapl, ovn, at(11, 7, 0)) == "extended"       # pre-market from 07:00
+    assert orders.session_at(sofi, None, at(11, 7, 49)) == "extended"
+    assert orders.session_at(aapl, ovn, at(11, 9, 30)) == "regular"
+    assert orders.session_at(aapl, ovn, at(11, 16, 0)) == "extended"
+    assert orders.session_at(aapl, ovn, at(11, 21, 0)) is None            # Friday night: no overnight
+    assert orders.session_at(aapl, ovn, at(13, 21, 0)) == "overnight"     # Sunday night, before Monday
+    rules = [{"instrument-types": ["Equity Option"]}]
+    monkeypatch.setattr(orders, "_sessions", {
+        "XSP": (0.0, {"aggregated-trading-sessions": [
+            {"identifier": "Overnight", "opens-at": z(10, 16, 15), "closes-at": z(11, 16, 15), "eligibility-rules": rules},
+            {"identifier": "Regular", "opens-at": z(11, 9, 30), "closes-at": z(11, 16, 15), "eligibility-rules": rules}]}),
+        "SOFI": (0.0, {"aggregated-trading-sessions": None})})
+    xsp = orders.Instrument("Equity Option", "XSP   261214C00700000")
+    xsp.underlying = "XSP"
+    sofi_opt = orders.Instrument("Equity Option", "SOFI  261218C00030000")
+    sofi_opt.underlying = "SOFI"
+    assert orders.session_at(xsp, ["regular", "overnight"], at(11, 3, 0)) == "overnight"
+    assert orders.session_at(xsp, ["regular", "overnight"], at(11, 10, 0)) == "regular"  # (regular first)
+    assert orders.session_at(xsp, ["regular", "overnight"], at(11, 16, 20)) is None
+    assert orders.session_at(sofi_opt, ["regular"], at(11, 10, 0)) == "regular"  # none listed: the stock regular session
+    assert orders.session_at(sofi_opt, ["regular"], at(11, 8, 30)) is None
+    assert orders.session_at(orders.Instrument("Future", "/MESZ6"), None, at(12, 3, 0)) == "regular"
 
 
 def test_streamer_symbol_to_occ(monkeypatch):
