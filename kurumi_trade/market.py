@@ -1,24 +1,17 @@
 """Instruments and trading calendar: symbol resolution, asset kind, tick size, sessions."""
-import json
 import re
 import urllib.parse
 import threading
-import time
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from .api import ApiError, request
-from .paths import DATA_DIR
+from .api import ApiError, reads, request
+from .timing import KEEP, age
 
 NY = ZoneInfo("America/New_York")
-CAL_FILE = DATA_DIR / "market_calendar.json"  # holidays / half days (equity + CME)
-CAL_MAX_AGE_DAYS = 30  # re-download after this; exchanges add special closures occasionally
-
-
-FUTURES_TTL = 300.0  # seconds a product's listed contracts are reused
-_futures = {}        # product code -> (monotonic time, [contract item])
+_futures = {}        # product code -> (when it was asked for, [contract item])
 _futures_lock = threading.Lock()
 
 
@@ -31,23 +24,23 @@ def clear_futures():
 def futures_contracts(codes, access):
     """Every listed contract of these futures product codes (NNQ, MES, ...): code -> [contract
     item]. The codes not already known are fetched together in one request, and each is kept for
-    FUTURES_TTL s. So a watchlist's futures roots cost one round trip instead of one each, and
-    the streamer symbol and the tick size of the same product no longer cost one apiece (the two
-    used to ask for the identical URL). Shorter than orders.FRONT_TTL, so a roll still shows."""
+    KEEP s, so a watchlist's futures roots cost one round trip instead of one each, and a roll
+    shows within that time."""
     codes = [str(c).upper() for c in codes]
-    now = time.monotonic()
     with _futures_lock:
-        out = {c: got[1] for c in codes if (got := _futures.get(c)) and now - got[0] < FUTURES_TTL}
+        out = {c: got[1] for c in codes if (got := _futures.get(c)) and age(got[0]) < KEEP}
     todo = [c for c in codes if c not in out]
     if todo:
-        q = "&".join(f"product-code[]={c}" for c in todo)
-        items = request("GET", f"/instruments/futures?{q}", access)["data"]["items"]
+        q = "&".join(f"product-code[]={c}" for c in sorted(todo))
+        path = f"/instruments/futures?{q}"
+        items = request("GET", path, access)["data"]["items"]
+        at = reads.at(path)
         fresh = {c: [] for c in todo}
         for it in items:
             fresh.setdefault(it.get("product-code"), []).append(it)
         with _futures_lock:
             for c in todo:  # (a code the reply didn't mention has none listed: remember that too)
-                _futures[c] = (time.monotonic(), fresh.get(c, []))
+                _futures[c] = (at, fresh.get(c, []))
         out.update({c: fresh.get(c, []) for c in todo})
     return {c: out.get(c, []) for c in codes}
 
@@ -96,22 +89,17 @@ def resolve_symbol(sym, access):
     return futures_contract(sym, access)["streamer-symbol"]
 
 
-_crypto = {}  # symbol with a slash -> listed as a cryptocurrency (per process)
-
-
 def is_crypto(sym, access):
     """Whether tastytrade lists sym (BTC/USD, SHIB/USD:CXTALP) as a cryptocurrency. A slash alone
-    doesn't say: share classes have one too (BRK/A, BRK/B). Network / server errors raise (not cached)."""
+    doesn't say: share classes have one too (BRK/A, BRK/B). Network / server errors raise."""
     pair = sym.split(":")[0].upper()
-    if pair not in _crypto:
-        try:
-            request("GET", f"/instruments/cryptocurrencies/{urllib.parse.quote(pair, safe='')}", access)
-            _crypto[pair] = True
-        except ApiError as e:
-            if not e.definite:  # no answer: neither, ask again next time
-                raise
-            _crypto[pair] = False
-    return _crypto[pair]
+    try:
+        request("GET", f"/instruments/cryptocurrencies/{urllib.parse.quote(pair, safe='')}", access)
+        return True
+    except ApiError as e:
+        if not e.definite:  # no answer: neither, ask again next time
+            raise
+        return False
 
 
 def symbol_kind(sym, access):
@@ -134,13 +122,6 @@ def symbol_kind(sym, access):
 FUT_ROOT = re.compile(r"^/([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}(:|$)")  # /6JZ26:XCME -> 6J
 
 
-def tick_decimals(sym, kind, access):
-    """Decimal places of the instrument's tick size: futures (/6J 0.0000005 -> 7, /ES 0.25 -> 2)
-    and crypto (SHIB/USD 0.00000001 -> 8). None for everything else and when not listed."""
-    tick = tick_size(sym, kind, access)
-    return None if tick is None else max(0, -tick.normalize().as_tuple().exponent)
-
-
 def tick_size(sym, kind, access):
     """The listed tick size (Decimal) of futures and crypto; None for everything else (stocks:
     0.01, below $1 0.0001) and when not listed."""
@@ -154,7 +135,11 @@ def tick_size(sym, kind, access):
         else:
             return None
         return Decimal(tick)
-    except (ApiError, OSError, LookupError, KeyError, ArithmeticError):
+    except ApiError as e:
+        if not e.definite:  # no answer: not "unknown"
+            raise
+        return None
+    except (LookupError, ArithmeticError):
         return None
 
 
@@ -170,31 +155,9 @@ def price_decimals(price, tick_dec, kind):
 
 
 def load_holidays(access):
-    """Equity + CME holiday / half-day lists, cached in CAL_FILE and re-downloaded when older
-    than CAL_MAX_AGE_DAYS (the old copy is used when offline)."""
-    cached = None
-    if CAL_FILE.exists():
-        try:
-            cached = json.loads(CAL_FILE.read_text())
-            age = (datetime.now().date() - datetime.fromisoformat(cached["fetched"]).date()).days
-            if age <= CAL_MAX_AGE_DAYS:
-                return cached
-        except (ValueError, KeyError):
-            cached = None
-    try:
-        d = {"fetched": datetime.now().date().isoformat(),
-             "equity": request("GET", "/market-time/equities/holidays", access)["data"],
-             "cme": request("GET", "/market-time/futures/holidays/CME", access)["data"]}
-        CAL_FILE.parent.mkdir(exist_ok=True)
-        CAL_FILE.write_text(json.dumps(d, indent=1))
-        return d
-    except (ApiError, OSError) as e:
-        if cached:
-            print(f"holiday calendar refresh failed ({e}); using copy from {cached['fetched']}")
-            return cached
-        print(f"holiday calendar unavailable ({e}); assuming no holidays")
-        empty = {"market-holidays": [], "market-half-days": []}
-        return {"equity": empty, "cme": empty}
+    """Equity + CME holiday / half-day lists."""
+    return {"equity": request("GET", "/market-time/equities/holidays", access)["data"],
+            "cme": request("GET", "/market-time/futures/holidays/CME", access)["data"]}
 
 
 # Futures trading hours by product, from the exchanges' published schedules (CME Globex, Cboe),
@@ -275,9 +238,18 @@ class Calendar:
             hours = (tuple(hours),)
         self.kind, self.hours = kind, hours
         self.known = kind != "future" or bool(hours)  # futures: hours unknown -> no sessions
-        h = holidays
+        self.set_holidays(holidays)
+
+    def set_holidays(self, h):
+        """The holiday lists (load_holidays); returns whether they changed."""
+        if h == getattr(self, "holidays", None):
+            return False
+        self.holidays = h
         self.eq_hol, self.eq_half = set(h["equity"]["market-holidays"]), set(h["equity"]["market-half-days"])
         self.fu_hol, self.fu_half = set(h["cme"]["market-holidays"]), set(h["cme"]["market-half-days"])
+        Calendar.regular.cache_clear()
+        Calendar.sessions.cache_clear()
+        return True
 
     @staticmethod
     def _ms(d, hh, mm, days=0):

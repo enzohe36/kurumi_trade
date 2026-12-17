@@ -7,22 +7,42 @@ from kurumi_trade import orders
 from kurumi_trade.api import ApiError
 
 
+class FakeBooks:
+    """quotes.Books over the broker's books: the next one comes with each wait, each book read
+    and each cancel (time passes); the last repeats."""
+
+    def __init__(self, broker):
+        self.b, self.n = broker, 0
+
+    def watch(self, inst, first=False): pass
+    def unwatch(self, inst): pass
+    def latest(self, inst): return (*self.b.book, None, None)
+    def token(self, inst): return self.n
+
+    def book(self, inst):
+        self.b.next()
+        return self.latest(inst)
+
+    def wait_new(self, inst, token, timeout):
+        self.b.next()
+        self.n += 1
+        time.sleep(0.001)
+        return self.n
+
+
 class FakeBroker:
-    """A broker for auto mid. books: (bid, ask) per quote call (the last repeats). script[i]: the
+    """A broker for auto mid. books: (bid, ask), one after the other (FakeBooks). script[i]: the
     i-th order placed: (status reads until it fills in full (None: never), quantity filled while
     it still works (a partial fill), 0 by default)."""
 
     def __init__(self, script, books):
         self.script = list(script)
-        self.books = [("old", *map(Decimal, b[1:])) if b[0] == "old" else tuple(map(Decimal, b)) for b in books]
+        self.books = [tuple(map(Decimal, b)) for b in books]
+        self.book = None
         self.placed, self.cancels, self.orders = [], [], {}
 
-    def quote(self, inst):
-        """A REST snapshot: taken now, or (a book given as "old", ...) before any cancel."""
-        b = self.books.pop(0) if len(self.books) > 1 else self.books[0]
-        q = orders.Quote(b[1:] if b[0] == "old" else b)
-        q.at = 0.0 if b[0] == "old" else time.time()
-        return q
+    def next(self):
+        self.book = self.books.pop(0) if len(self.books) > 1 else self.books[0]
 
     def place(self, body):
         self.placed.append(body)
@@ -47,22 +67,18 @@ class FakeBroker:
 
     def cancel(self, oid):
         self.cancels.append(oid)
+        self.next()
         if self.state(oid)["status"] != "Filled":
             self.orders[oid]["cancelled"] = True
         return self.state(oid)
 
 
 def patch(monkeypatch, broker):
-    for name in ("quote", "place", "get", "cancel"):
+    for name in ("place", "get", "cancel"):
         monkeypatch.setattr(orders, name, getattr(broker, name))
     monkeypatch.setattr(orders, "sessions", lambda inst: None)  # (session rules: not looked up)
-    monkeypatch.setattr(orders, "streamed", lambda inst, now=None: True)  # (not the clock's overnight)
-    for name, v in (("STATUS_EVERY", 0.001),):
-        monkeypatch.setattr(orders, name, v)
     from kurumi_trade import quotes
-    monkeypatch.setattr(quotes, "REST_EVERY", 0.0)  # (every book read a new REST quote)
-    monkeypatch.setattr(quotes, "REST_RETRY", 0.0)
-    monkeypatch.setattr(quotes.RestQuotes, "margin", 0.0)
+    monkeypatch.setattr(quotes, "Books", lambda: FakeBooks(broker))
 
 
 def run(side, qty, b, held=0, **kw):
@@ -144,26 +160,6 @@ def test_partial_fill_then_a_move_places_the_rest(monkeypatch):
     assert a.status == "Filled" and a.summary()["filled"] == "3"
 
 
-def test_streamed_hours():
-    from datetime import datetime
-    from kurumi_trade.market import NY
-    stock, opt = orders.Instrument("Equity", "SPY"), orders.Instrument("Equity Option", "SPY   261218C00700000")
-    fut = orders.Instrument("Future", "/ESZ6")
-    at = lambda h, m=0: datetime(2026, 12, 9, h, m, tzinfo=NY)  # noqa: E731
-    assert orders.streamed(fut, at(23)) and orders.streamed(fut, at(12))  # futures: always (one exchange)
-    assert not orders.streamed(stock, at(12)) and not orders.streamed(opt, at(12))  # STREAM_STOCKS off: REST
-    orders.STREAM_STOCKS = True
-    try:
-        sa = []
-        orig = orders.session_at
-        orders.session_at = lambda i, allowed=None, t=None: sa.append(t) or ("regular" if 9.5 <= datetime.fromtimestamp(t, NY).hour + datetime.fromtimestamp(t, NY).minute / 60 < 16 else None)
-        assert orders.streamed(stock, at(9, 30)) and orders.streamed(opt, at(15, 59))
-        assert not orders.streamed(stock, at(9, 29)) and not orders.streamed(stock, at(16)) and not orders.streamed(opt, at(23))
-    finally:
-        orders.STREAM_STOCKS = False
-        orders.session_at = orig
-
-
 def test_cancel_stops_the_loop(monkeypatch):
     b = FakeBroker([(None,)], [("11.94", "11.96")])
     patch(monkeypatch, b)
@@ -217,35 +213,31 @@ def test_refused_order_joins_the_run(tmp_path, monkeypatch):
     recorded = [api_order(601, "98.48", 0), api_order(564, "98.48", 60), api_order(565, "97.00", 0)]
 
     def refuse(body):
+        recorded[0]["external-identifier"] = body["external-identifier"]
         raise ApiError(422, "Your account does not have sufficient buying power")
-    monkeypatch.setattr(orders, "quote", lambda sym: (Decimal("98.45"), Decimal("98.50")))
     monkeypatch.setattr(orders, "place", refuse)
     monkeypatch.setattr(orders, "live", lambda: recorded)
     monkeypatch.setattr(orders, "sessions", lambda inst: None)  # (session rules: not looked up)
-    a = orders.AutoMid("auto-1", "SNDK", "buy", 1, "GTC Ext Overnight", 0, lambda: None)
+    a = orders.AutoMid("auto-1", "SNDK", "buy", 1, "GTC Ext Overnight", 0, lambda: None,
+                       books=FakeBooks(FakeBroker([], [("98.45", "98.50")])))
     s.auto["auto-1"] = a
     a.run()
-    assert a.status == "Rejected" and a.children == [601]  # not the older try, not another price
-    rows = s.merge_auto([{"order_id": o["id"], "time": "t", "status": "Rejected"} for o in recorded])
+    assert a.status == "Rejected"
+    rows = s.merge_auto([{"order_id": o["id"], "time": "t", "status": "Rejected", "tag": o.get("external-identifier")}
+                         for o in recorded])
     assert [r["order_id"] for r in rows] == [564, 565, "auto-1"]
 
 
-def test_merge_waits_for_an_order_being_placed(tmp_path, monkeypatch):
-    """The feed can see an order before place() has returned its id: the merge must wait."""
+def test_an_order_seen_before_its_answer_is_already_in_the_runs_row(tmp_path, monkeypatch):
+    """The feed can see an order before place() has returned its id: its tag says whose it is."""
     from test_session import make
     s, _ = make(tmp_path, monkeypatch)
     a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
     s.auto["auto-1"] = a
-    a.placing.acquire()  # place() in flight
-    out = []
-    t = threading.Thread(target=lambda: out.append(s.merge_auto([{"order_id": 200, "time": "t", "status": "Rejected"}])))
-    t.start()
-    time.sleep(0.1)
-    assert not out  # waiting
-    a.children.append(200)  # the reply came back
-    a.placing.release()
-    t.join(1)
-    assert [r["order_id"] for r in out[0]] == ["auto-1"]
+    a.tags.add("k1")  # place() in flight
+    rows = s.merge_auto([{"order_id": 200, "time": "t", "status": "Live", "tag": "k1"},
+                         {"order_id": 201, "time": "t", "status": "Live", "tag": None}])
+    assert [r["order_id"] for r in rows] == [201, "auto-1"]
 
 
 def test_feed_refreshes_one_at_a_time():
@@ -288,15 +280,93 @@ def test_mid_rounds_half_up_shown_and_toward_the_side_for_orders():
     assert mes.mid(D("7294.50"), D("7294.75"), "buy") == D("7294.75")
 
 
-def test_unconfirmed_cancel_stops_instead_of_placing_again(monkeypatch):
-    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])  # outbid: cancel
+def stuck(monkeypatch, b, status="Live", cancellable=False):
+    """An outbid order whose cancel tastytrade won't take: it goes on working (`status`, and
+    cancellable as tastytrade says), so the run stops with it left at the broker."""
     patch(monkeypatch, b)
     monkeypatch.setattr(orders, "cancel", lambda oid: b.cancels.append(oid))  # never takes effect
+    monkeypatch.setattr(orders, "PACE", 0.001)
     real = orders.AutoMid._settle
-    monkeypatch.setattr(orders.AutoMid, "_settle", lambda self, oid, deadline: real(self, oid, min(deadline, time.monotonic() + 0.1)))
-    a = run("buy", 1, b)
+    monkeypatch.setattr(orders.AutoMid, "_settle", lambda self, oid, deadline: real(self, oid, min(deadline, time.time() + 0.1)))
+    def get(oid):  # a working order reads as `status`; a finished one as it is
+        o = b.get(oid)
+        return {**o, "status": status, "cancellable": cancellable} if o["status"] == "Live" else o
+    monkeypatch.setattr(orders, "get", get)
+
+
+def test_unconfirmed_cancel_stops_instead_of_placing_again(monkeypatch):
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])  # outbid: cancel
+    stuck(monkeypatch, b)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    a.gone.set()  # (don't watch the stray order here: test_a_stopped_run_shows_its_order_as_ongoing does)
+    a.run()
     assert len(b.placed) == 1 and b.cancels == [100]  # no second order beside the live one
     assert a.status == "Rejected" and "still Live after cancel" in a.error
+
+
+def test_a_stopped_run_shows_its_order_as_ongoing_and_uncancellable(monkeypatch):
+    """A cancel tastytrade won't confirm stops the run, but its order is still working there: the
+    row must show that order (ongoing, no x: tastytrade refuses the cancel), not "rejected"."""
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])
+    stuck(monkeypatch, b, status="In Flight")
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    threading.Thread(target=a.run, daemon=True).start()
+    for _ in range(200):
+        if a.stray:
+            break
+        time.sleep(0.01)
+    s = a.summary()
+    assert (s["status"], s["cancellable"]) == ("In Flight", False)  # the order's own state, x grayed out
+    assert (s["price"], s["filled"], s["type"]) == ("11.95", "0", orders.AUTO_MID)
+    assert a.status == "Rejected" and a.stray["id"] == 100  # (the run did stop, with its reason)
+    a.gone.set()
+
+
+def test_a_stray_order_that_fills_shows_the_fill(monkeypatch):
+    """The run stopped, but the order it left can still fill: the row ends as filled, at its price."""
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])
+    stuck(monkeypatch, b, status="In Flight")
+    stray, fills = orders.get, {"on": False}
+
+    def get(oid):  # it fills once the test says so
+        o = stray(oid)
+        if not fills["on"]:
+            return o
+        return {**o, "status": "Filled", "cancellable": False,
+                "legs": [{**o["legs"][0], "fills": [{"fill-price": "11.95", "quantity": 1}]}]}
+    monkeypatch.setattr(orders, "get", get)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    t = threading.Thread(target=a.run, daemon=True)
+    t.start()
+    for _ in range(200):
+        if a.stray:
+            break
+        time.sleep(0.01)
+    assert a.summary()["status"] == "In Flight"
+    fills["on"] = True
+    t.join(2)
+    s = a.summary()
+    assert (s["status"], s["filled"], s["fill_price"], s["cancellable"]) == ("Filled", "1", "11.95", False)
+    assert a.stray is None and len(b.placed) == 1  # (the run never placed beside it)
+
+
+def test_a_stray_order_can_still_be_cancelled(monkeypatch):
+    """tastytrade takes the cancel later (the x comes back, or the session quits): the run's
+    cancel() goes to the order it left, and the row ends cancelled."""
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])
+    stuck(monkeypatch, b, status="In Flight", cancellable=True)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
+    t = threading.Thread(target=a.run, daemon=True)
+    t.start()
+    for _ in range(200):
+        if a.stray:
+            break
+        time.sleep(0.01)
+    assert a.summary()["cancellable"] is True  # tastytrade takes a cancel now: the x is live
+    monkeypatch.setattr(orders, "cancel", b.cancel)  # it works this time
+    a.cancel()
+    t.join(2)
+    assert b.cancels == [100, 100] and a.summary()["status"] == "Cancelled" and a.stray is None
 
 
 def test_child_orders_rest_in_every_session_never_ioc():
@@ -356,7 +426,7 @@ def test_a_fill_ends_the_run(monkeypatch):
     a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
     t0 = time.monotonic()
     a.run()
-    assert a.status == "Filled" and time.monotonic() - t0 < 1  # (status read every STATUS_EVERY)
+    assert a.status == "Filled" and time.monotonic() - t0 < 1
 
 
 def test_session_refuses_a_rest(tmp_path, monkeypatch):
@@ -386,37 +456,113 @@ def test_a_bad_quote_neither_prices_nor_moves_an_order(monkeypatch):
     assert a.keep(D("11.95"), D("11.97"), D("11.96"))  # crossed: no move on it
 
 
-def test_a_live_update_moves_the_order_at_once(monkeypatch):
-    from kurumi_trade import quotes
+class Pushed(FakeBooks):
+    """Books whose only changes are push()ed."""
+
+    def __init__(self, bid, ask):
+        self.q, self.n, self.c = (D(bid), D(ask), None, None), 0, threading.Condition()
+
+    def latest(self, inst): return self.q
+    def book(self, inst): return self.q
+
+    def push(self, bid, ask):
+        with self.c:
+            self.q, self.n = (D(bid), D(ask), None, None), self.n + 1
+            self.c.notify_all()
+
+    def wait_new(self, inst, token, timeout):
+        with self.c:
+            self.c.wait_for(lambda: self.n != token, timeout)
+            return self.n
+
+
+def test_the_status_comes_from_the_session_without_requests(monkeypatch):
+    """While it works, an order's status is looked up in what the stream pushed (state()); the
+    fill it tells is then read once, directly, for its price."""
+    b = FakeBroker([(0,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    reads, held = [], {}
+    monkeypatch.setattr(orders, "get", lambda oid: reads.append(oid) or b.get(oid))
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=Pushed("11.94", "11.96"), state=held.get)
+    monkeypatch.setattr(orders, "place", lambda body: {"order": {**b.place(body)["order"], "status": "Routed"}})
+    t = threading.Thread(target=a.run)
+    t.start()
+    time.sleep(0.4)
+    assert b.placed and reads == [] and a.status == "Live"
+    held[100] = {"id": 100, "status": "Filled", "legs": []}  # pushed
+    t.join(2)
+    assert (a.status, a.summary()["fill_price"], reads) == ("Filled", "11.95", [100])
+
+
+def test_a_quote_that_comes_while_the_order_is_placed_is_checked(monkeypatch):
+    b = FakeBroker([(None,), (0,)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    books = Pushed("11.94", "11.96")
+
+    def place(body):
+        if not b.placed:
+            books.push("11.97", "11.99")  # outbid before place() answers; nothing new after it
+        return b.place(body)
+    monkeypatch.setattr(orders, "place", place)
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=books)
+    t = threading.Thread(target=a.run, daemon=True)
+    t.start()
+    t.join(3)
+    assert prices(b) == ["11.95", "11.98"] and a.status == "Filled"
+
+
+def test_its_order_cancelled_elsewhere_stops_the_run(monkeypatch):
+    b = FakeBroker([(None, 1)], [("11.94", "11.96")])
+    patch(monkeypatch, b)
+    a = orders.AutoMid("auto-1", "F", "buy", 3, "Day", 0, lambda: None, books=Pushed("11.94", "11.96"))
+    t = threading.Thread(target=a.run, daemon=True)
+    t.start()
+    while not b.placed:
+        time.sleep(0.005)
+    b.orders[100]["cancelled"] = True  # in tastytrade's own app, one share already bought
+    t.join(3)
+    assert not t.is_alive() and prices(b) == ["11.95"] and b.cancels == []
+    assert (a.status, a.filled(), a.error) == ("Cancelled", 1, "order cancelled outside the app; stopped")
+    assert not a.working()
+
+
+def test_cancelled_elsewhere_just_as_it_is_outbid_stops_too(monkeypatch):
+    b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])
+    patch(monkeypatch, b)
+
+    def refused(oid):
+        b.orders[oid]["cancelled"] = True  # (someone else's cancel got there first)
+        raise ApiError(422, "already cancelled")
+    monkeypatch.setattr(orders, "cancel", refused)
+    a = run("buy", 1, b)
+    assert prices(b) == ["11.95"] and a.status == "Cancelled" and "outside the app" in a.error
+
+
+def test_a_cancel_whose_answer_was_lost_is_still_its_own(monkeypatch):
+    b = FakeBroker([(None,), (1,)], [("11.94", "11.96"), ("11.97", "11.99")])
+    patch(monkeypatch, b)
+
+    def lost(oid):
+        b.cancel(oid)
+        raise OSError("timed out")
+    monkeypatch.setattr(orders, "cancel", lost)
+    a = run("buy", 1, b)
+    assert prices(b) == ["11.95", "11.98"] and a.status == "Filled"
+
+
+def test_a_new_quote_moves_the_order_at_once(monkeypatch):
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96")])
     patch(monkeypatch, b)
-    monkeypatch.setattr(orders, "quote", lambda i: (_ for _ in ()).throw(AssertionError("no REST: live")))
-
-    class Feed:
-        def __init__(self):
-            self.q, self.v, self.c = (D("11.94"), D("11.96"), None, None), 1, threading.Condition()
-        def watch(self, s): pass
-        def unwatch(self, s): pass
-        def get(self, s): return self.q
-        def version(self, s): return self.v
-        def wait(self, s, seen, timeout):
-            with self.c:
-                self.c.wait_for(lambda: self.v != seen, timeout)
-            return self.v
-        def push(self, q):
-            with self.c:
-                self.q, self.v = q, self.v + 1
-                self.c.notify_all()
-    feed = Feed()
-    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=quotes.Books(feed))
+    books = Pushed("11.94", "11.96")
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=books)
     t = threading.Thread(target=a.run)
     t.start()
     while not b.placed:
         time.sleep(0.005)
-    feed.push((D("11.95"), D("11.98"), None, None))  # the ask moved: no move
+    books.push("11.95", "11.98")  # the ask moved: no move
     time.sleep(0.15)
     assert b.cancels == []
-    feed.push((D("11.97"), D("11.99"), None, None))  # outbid: a move
+    books.push("11.97", "11.99")  # outbid: a move
     t0 = time.monotonic()
     while not b.cancels and time.monotonic() - t0 < 2:
         time.sleep(0.005)
@@ -426,43 +572,19 @@ def test_a_live_update_moves_the_order_at_once(monkeypatch):
     assert prices(b) == ["11.95", "11.98"]
 
 
-def test_a_slow_status_read_doesnt_hold_up_an_outbid(monkeypatch):
-    from kurumi_trade import quotes
-    b = FakeBroker([(None,), (2,)], [("11.94", "11.96")])
+def test_no_quote_is_waited_for(monkeypatch):
+    """Quotes failing (no network): nothing is placed until one is there again."""
+    b = FakeBroker([(0,)], [("11.94", "11.96")])
     patch(monkeypatch, b)
-    monkeypatch.setattr(orders, "STATUS_EVERY", 0.05)
-    slow = threading.Event()
-    real_get = b.get
-    monkeypatch.setattr(orders, "get", lambda oid: (slow.is_set() and time.sleep(1.0)) or real_get(oid))
+    monkeypatch.setattr(orders, "BAD_WAIT", 0.001)
+    books, n = Pushed("11.94", "11.96"), []
 
-    class Feed:
-        def __init__(self):
-            self.q, self.v, self.c = (D("11.94"), D("11.96"), None, None), 1, threading.Condition()
-        def watch(self, s): pass
-        def unwatch(self, s): pass
-        def get(self, s): return self.q
-        def version(self, s): return self.v
-        def wait(self, s, seen, timeout):
-            with self.c:
-                self.c.wait_for(lambda: self.v != seen, timeout)
-            return self.v
-        def push(self, q):
-            with self.c:
-                self.q, self.v = q, self.v + 1
-                self.c.notify_all()
-    feed = Feed()
-    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=quotes.Books(feed))
-    t = threading.Thread(target=a.run)
-    t.start()
-    while not b.placed:
-        time.sleep(0.005)
-    slow.set()  # status reads now take 1 s
-    time.sleep(0.1)  # (one is under way)
-    t0 = time.monotonic()
-    feed.push((D("11.97"), D("11.99"), None, None))  # outbid
-    while not b.cancels and time.monotonic() - t0 < 3:
-        time.sleep(0.005)
-    took = time.monotonic() - t0
-    slow.clear()
-    t.join(5)
-    assert b.cancels == [100] and took < 0.2  # (not after the slow read)
+    def book(inst):
+        n.append(1)
+        if len(n) < 3:
+            raise OSError("no network")
+        return books.q
+    books.book = book
+    a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None, books=books)
+    a.run()
+    assert a.status == "Filled" and len(n) == 3 and prices(b) == ["11.95"]

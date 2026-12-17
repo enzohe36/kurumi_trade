@@ -59,7 +59,7 @@ def test_the_session_now_follows_tastytrades_times(monkeypatch):
 
     def ses(day):
         return {"start-at": z(day, 8, 15), "open-at": z(day, 9, 30), "close-at": z(day, 16, 0), "close-at-ext": z(day, 20, 0)}
-    monkeypatch.setattr(orders, "_hours", [(0.0, {**ses(11), "previous-session": ses(10), "next-session": ses(14)})])
+    monkeypatch.setattr(orders, "_hours", [{**ses(11), "previous-session": ses(10), "next-session": ses(14)}])
     aapl, sofi = orders.Instrument("Equity", "AAPL"), orders.Instrument("Equity", "SOFI")
     ovn = ["regular", "extended", "overnight"]
     assert orders.session_at(aapl, ovn, at(11, 2, 0)) == "overnight"      # Thu 20:00 -> Fri 04:00
@@ -73,10 +73,10 @@ def test_the_session_now_follows_tastytrades_times(monkeypatch):
     assert orders.session_at(aapl, ovn, at(13, 21, 0)) == "overnight"     # Sunday night, before Monday
     rules = [{"instrument-types": ["Equity Option"]}]
     monkeypatch.setattr(orders, "_sessions", {
-        "XSP": (0.0, {"aggregated-trading-sessions": [
+        "XSP": {"aggregated-trading-sessions": [
             {"identifier": "Overnight", "opens-at": z(10, 16, 15), "closes-at": z(11, 16, 15), "eligibility-rules": rules},
-            {"identifier": "Regular", "opens-at": z(11, 9, 30), "closes-at": z(11, 16, 15), "eligibility-rules": rules}]}),
-        "SOFI": (0.0, {"aggregated-trading-sessions": None})})
+            {"identifier": "Regular", "opens-at": z(11, 9, 30), "closes-at": z(11, 16, 15), "eligibility-rules": rules}]},
+        "SOFI": {"aggregated-trading-sessions": None}})
     xsp = orders.Instrument("Equity Option", "XSP   261214C00700000")
     xsp.underlying = "XSP"
     sofi_opt = orders.Instrument("Equity Option", "SOFI  261218C00030000")

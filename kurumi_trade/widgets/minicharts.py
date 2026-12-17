@@ -4,15 +4,16 @@
   watchlist widget's, without its edits).
 - Block per symbol, in the list's own order, laid out left to right, top to bottom (as many
   per row as fit, BLOCK_MIN_PX of chart at least, widened to fill the row; the canvas
-  scrolls vertically, a row of blocks at a time): a line chart of the symbol's 1m bars over
+  scrolls vertically, a row of blocks at a time): a line chart of the symbol's 5m bars over
   the last WINDOW_S of clock time (no grid, no labels), and on its left the symbol, last and
   % change as in the watchlist (same quotes, same rules: futures roots follow their front
   contract, shown /NNQ with the month dim; "-" when unknown; "halted" in red).
-- The line: each bar from its open at its start to its close at its end (consecutive minutes
-  join close to close). Minutes without a bar inside a session are flat (the last close);
+- The line: each bar from its open at its start to its close at its end, the current bar to now
+  (consecutive bars join close to close). Intervals without a bar inside a session are flat (the
+  last close);
   across closed hours, or a session that can't be told (unknown futures hours), the line
   breaks (a gap). While the feed is live and the session open, the last close extends to
-  the feed's last message (as the chart's fill bars). Scaled to the window's own high / low
+  the feed's last message (as the chart's fill bars); it never goes past that message. Scaled to the window's own high / low
   of the line. Green when the last is above the previous close, red below, gray equal or
   unknown; dim while the candle feed isn't live.
 - Band: two dim lines at P0 x e^(+-sigma_6h), P0 the line's first price (the chart's left edge):
@@ -22,16 +23,12 @@
   without a trade inside a session a zero return, the close carried); n the window's 5m
   intervals inside a session (72 while open all 6 h). Fewer than HV_MIN returns: no band. The
   chart's scale takes the band in.
-- Bars: one DXLink connection for the whole list (one subscription message for every
-  symbol: 1m from WINDOW_S ago, 5m from HV_FETCH_DAYS ago; a symbol already held only from its
-  last bar), kept in memory.
+- Bars: the main session streams each symbol's 5m bars once (candles.py: for the line and the
+  band, from candles.MINI_DAYS ago) and sends them here.
 - A block acts as a watchlist row: hover highlight, a click gives its symbol (a futures root:
-  its contract) to the group and every ungrouped trade window (none: one opens beside this
-  window); dragged onto a chart, options or trade window, that window takes it.
-
-Standalone (development): python3 -m kurumi_trade.widgets.minicharts
+  its contract) to the group and every ungrouped trade window (none: nothing
+  opens); dragged onto a chart, options or trade window, that window takes it.
 """
-import asyncio
 import math
 import statistics
 import threading
@@ -40,28 +37,25 @@ import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
 
-from .. import dxlink, orders, shared, ui
-from ..api import access_token, request
+from .. import candles, orders, ui
+from ..api import access_token, why
+from ..timing import LATE, PACE, Trouble, age
 from ..market import NY, Calendar, future_hours, index_hours, load_holidays
 from ..ui import clip
-from .base import Link, parse_args, setup_window
+from .base import Link, need_session, parse_args, setup_window
 from .symbolbox import list_px
-from .watchlist import QUOTE_EVERY, LIST_EVERY, STALE_S, entries, list_quotes, row
+from .watchlist import entries, list_fronts, quoted, row, with_roots
 
 WINDOW_S = 6 * 3600     # the span each chart shows: the last 6 h
-BAR_MS = 60_000         # 1m bars
+BAR_MS = 300_000        # 5m bars: the line and the band
 TEXT_CHARS = 8          # symbol, last and % on the left of the chart (as the watchlist's last column)
 LINES = 3               # text lines per block: its height
 BLOCK_MIN_PX = 100      # least chart width
 CHART_GAP = 2           # chars between the text and its chart
 BLOCK_GAP = 3           # chars between blocks side by side
 PAD, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 10.0
-STALL_S = 45            # no message from the feed for this long: not live
 EMPTY_S = 10            # subscribed this long, feed live, no bar: "no trades"
-FIELDS = ["eventType", "eventSymbol", "time", "open", "close"]
-HV_BAR_MS = 300_000     # the band: 5m bars
-HV_DAYS = 20            # over the last 20 trading days
-HV_FETCH_DAYS = 32      # calendar days of 5m bars requested (20 trading days, holidays included)
+HV_DAYS = 20            # the band: 5m returns over the last 20 trading days
 HV_MIN = 100            # fewer 5m returns than this: no band
 DEFAULT_CELLS = (14, 15)
 link = None
@@ -108,7 +102,8 @@ def calendar(e, feed_sym, insts, holidays):
 
 def line_points(bars, cal, start, now, live_ms=None):
     """bars: sorted [(t, open, close)] -> segments [[(t_ms, price), ...]] of the line from start
-    to now. A bar: (t, open) -> (end, close); a gap inside one session: flat at the last close;
+    to now (the feed's last message at most). A bar: (t, open) -> (end, close), the one across
+    start cut there (its price then on the way from open to close); a gap inside one session: flat at the last close;
     across a closed span (or hours unknown): a new segment. live_ms: the feed's last message
     while live: the last close extends there if its session is still open."""
     segs, prev = [], None
@@ -118,12 +113,14 @@ def line_points(bars, cal, start, now, live_ms=None):
         if cal.kind == "index" and not cal.in_session(t, 1):  # the close the feed re-sends after hours
             continue
         end = min(t + BAR_MS, now)
-        if prev is not None and prev[0] == t:  # the next minute: close to close
+        if prev is not None and prev[0] == t:  # the next bar: close to close
             segs[-1].append((end, c))
         elif prev is not None and (s := cal.session_at(t)) is not None and s == cal.session_at(prev[0] - 1):
             segs[-1] += [(t, prev[1]), (end, c)]  # no trades in between, same session: flat
         else:
-            segs.append([(max(t, start), o), (end, c)])
+            if t < start:
+                t, o = start, o + (c - o) * (start - t) / (end - t)
+            segs.append([(t, o), (end, c)])
         prev = (end, c)
     if segs and live_ms and prev and live_ms > prev[0]:
         s = cal.session_at(min(live_ms, now) - 1)
@@ -144,7 +141,7 @@ def five_min_vol(bars, cal, days=HV_DAYS):
             continue
         if prev and prev[0] == ses:
             rets.append((ses, math.log(c / prev[2])))
-            rets += [(ses, 0.0)] * max(0, round((t - prev[1]) / HV_BAR_MS) - 1)
+            rets += [(ses, 0.0)] * max(0, round((t - prev[1]) / BAR_MS) - 1)
         prev = (ses, t, c)
     dates = sorted({datetime.fromtimestamp((ses[1] - 1) / 1000, NY).date() for ses, _ in rets})[-days:]
     keep = set(dates)
@@ -154,7 +151,7 @@ def five_min_vol(bars, cal, days=HV_DAYS):
 
 def session_intervals(cal, start, now):
     """5m intervals of [start, now) inside a session (72 for a 6 h window open throughout)."""
-    return sum(1 for t in range(int(start), int(now), HV_BAR_MS) if cal.session_at(t + HV_BAR_MS // 2) is not None)
+    return sum(1 for t in range(int(start), int(now), BAR_MS) if cal.session_at(t + BAR_MS // 2) is not None)
 
 
 def band(segs, sigma, cal, start, now):
@@ -169,119 +166,84 @@ def band(segs, sigma, cal, start, now):
 
 
 class Feed:
-    """1m candles (the line) and 5m candles (the band) of the list's symbols from one DXLink
-    connection, in a thread."""
+    """The 5m candles (the line and the band) of the list's symbols, as the session sends them;
+    on_data(): something changed."""
 
-    def __init__(self, on_data):
+    def __init__(self, on_data=lambda: None):
         self.on_data = on_data
         self.lock = threading.Lock()
-        self.bars = {}      # streamer symbol -> {t: (open, close)}, 1m
-        self.bars5 = {}     # streamer symbol -> {t: close}, 5m
-        self.want = set()   # symbols to subscribe
-        self.since = {}     # symbol -> monotonic time it was subscribed
-        self.changed = True
-        self.seen = None    # monotonic time of the last message (None: not connected)
-        self.seen_ms = 0    # its wall time (ms)
-        self.err = None
-        threading.Thread(target=lambda: asyncio.run(self.run()), daemon=True).start()
+        self.bars = {}      # streamer symbol -> {t: (open, close)}
+        self.want = set()
+        self.since = {}     # symbol -> time.time() it was asked for
+        self.seen = {}      # symbol -> up to when its bars are complete (ms)
+        self.errors = {}    # symbol -> why there is no more, or None
 
     def set_symbols(self, syms):
         syms = set(syms)
         with self.lock:
-            if syms != self.want:
-                self.want, self.changed = syms, True
-                for b in (self.bars, self.bars5):
-                    for s in list(b):
-                        if s not in syms:
-                            del b[s]
+            if syms == self.want:
+                return
+            self.want, now = syms, time.time()
+            self.since = {s: self.since.get(s, now) for s in syms}
+            for d in (self.bars, self.seen, self.errors):
+                for s in d.keys() - syms:
+                    del d[s]
+        link.want_candles([(s, candles.MINI) for s in syms])
 
-    def live(self):
-        return self.seen is not None and time.monotonic() - self.seen < STALL_S
+    def take(self, m):
+        """A message of the session's (Link.want_candles)."""
+        with self.lock:
+            if m["op"] == "bars":
+                s = m["key"].partition("{")[0]
+                if s not in self.want:
+                    return
+                b = {} if m["reset"] else self.bars.setdefault(s, {})
+                b.update({t: (o, c) for t, o, _, _, c, _ in m["bars"]})
+                self.bars[s] = b
+            else:
+                was = {s: self._live(s) for s in self.want}
+                for k, f in m["series"].items():
+                    s = k.partition("{")[0]
+                    if s in self.want:
+                        self.seen[s], self.errors[s] = f["seen"], f["error"]
+                if was == {s: self._live(s) for s in self.want}:
+                    return
+        self.on_data()
 
-    def series(self, sym, start):
-        """[(t, open, close)] of sym from start - 1 bar, sorted."""
+    def _live(self, sym):
+        return age(self.seen.get(sym, 0) / 1000) <= LATE
+
+    def live(self, sym):
+        """Whether sym's bars are current: the feed was heard from within LATE s."""
+        with self.lock:
+            return self._live(sym)
+
+    def problem(self):
+        """Why some symbol's bars are old, or None."""
+        with self.lock:
+            for s in sorted(self.want):
+                if not self._live(s) and age(self.since[s]) > LATE:
+                    return self.errors.get(s) or f"no answer for {LATE:g} s"
+
+    def series(self, sym, start=0):
+        """[(t, open, close)] of sym from start - 1 bar, sorted (bars older than candles.MINI_DAYS
+        dropped)."""
         with self.lock:
             b = self.bars.get(sym) or {}
-            for t in [t for t in b if t < start - BAR_MS]:  # older than the window: dropped
-                del b[t]
-            return sorted((t, o, c) for t, (o, c) in b.items())
-
-    def series5(self, sym):
-        """[(t, close)] of sym's 5m bars, sorted (older than HV_FETCH_DAYS dropped)."""
-        with self.lock:
-            b = self.bars5.get(sym) or {}
-            old = time.time() * 1000 - HV_FETCH_DAYS * 86_400_000
+            old = (time.time() - candles.MINI_DAYS * 86400) * 1000
             for t in [t for t in b if t < old]:
                 del b[t]
-            return sorted(b.items())
+            return sorted((t, o, c) for t, (o, c) in b.items() if t >= start - BAR_MS)
 
-    def key5(self, sym):
-        """Changes when sym's 5m bars do (a new or updated bar)."""
+    def key(self, sym):
+        """Changes when sym gets a new bar."""
         with self.lock:
-            b = self.bars5.get(sym) or {}
-            return (len(b), max(b) if b else None, b[max(b)] if b else None)
-
-    async def subscribe(self, ws):
-        with self.lock:
-            self.changed = False
-            want = sorted(self.want)
-            now = int(time.time() * 1000)
-            frm, frm5 = now - WINDOW_S * 1000 - BAR_MS, now - HV_FETCH_DAYS * 86_400_000
-            add = [{"type": "Candle", "symbol": f"{s}{{=1m}}",
-                    "fromTime": max(self.bars[s]) if self.bars.get(s) else frm} for s in want]
-            add += [{"type": "Candle", "symbol": f"{s}{{=5m}}",
-                     "fromTime": max(self.bars5[s]) if self.bars5.get(s) else frm5} for s in want]
-            now = time.monotonic()
-            self.since = {s: self.since.get(s, now) for s in want}
-        await dxlink.subscribe(ws, add, reset=True)
-
-    async def run(self):
-        fields = {"Candle": FIELDS}
-        while True:
-            try:
-                async with dxlink.connect(access_token(), fields) as ws:
-                    self.since = {}
-                    await self.subscribe(ws)
-                    last_ka = time.monotonic()
-                    while True:
-                        try:
-                            m = await dxlink.recv(ws, 1)
-                        except asyncio.TimeoutError:
-                            m = None
-                        else:
-                            self.seen, self.seen_ms, self.err = time.monotonic(), int(time.time() * 1000), None
-                        if self.changed:
-                            await self.subscribe(ws)
-                        if time.monotonic() - last_ka > 20:
-                            await dxlink.keepalive(ws)
-                            last_ka = time.monotonic()
-                        if not m or m.get("type") != "FEED_DATA":
-                            continue
-                        got = False
-                        with self.lock:
-                            for ev in dxlink.decode(m["data"], fields):
-                                s, _, per = ev["eventSymbol"].partition("{")
-                                t, o, c = ev["time"], ev["open"], ev["close"]
-                                if s not in self.want or not all(isinstance(x, (int, float)) and not math.isnan(x)
-                                                                 for x in (t, o, c)):
-                                    continue
-                                if t > time.time() * 1000 + 120_000:  # a stray bar stamped ahead (as the chart)
-                                    continue
-                                if per.startswith("=5m"):
-                                    self.bars5.setdefault(s, {})[int(t)] = c
-                                else:
-                                    self.bars.setdefault(s, {})[int(t)] = (o, c)
-                                    got = True
-                        if got:
-                            self.on_data()
-            except Exception as e:  # reconnect on any failure
-                self.seen, self.err = None, f"{type(e).__name__}: {e}"
-                self.on_data()
-                await asyncio.sleep(3)
+            b = self.bars.get(sym)
+            return (len(b), max(b)) if b else None
 
 
 class MiniCharts:
-    def __init__(self, root, st):
+    def __init__(self, root, st, feed):
         self.root, self.font = root, ui.pick_font(12)
         root.configure(bg=ui.BG)
         fnt = tkfont.Font(font=self.font)
@@ -312,13 +274,14 @@ class MiniCharts:
         self.ents, self.shown = [], None  # the entries of list `shown` (the fetch thread's last pass)
         self.quotes, self.insts, self.fronts = {}, {}, {}
         self.feeds = {}             # symbol -> (streamer symbol, Calendar)
-        self.hv = {}                # streamer symbol -> (Feed.key5, sigma_5m or None): the band
-        self.ok_at, self.failed, self.err = None, False, None
+        self.hv = {}                # streamer symbol -> (Feed.key, sigma_5m or None): the band
+        self.ok_at, self.err = None, Trouble()
         self.holidays = None
         self.wake = threading.Event()
-        self.reload = None          # a watchlist window changed the lists then (op watchlists): re-read now
+        self.items = {}             # the session's last quotes (symbol -> market-data fields)
         self.dirty = True
-        self.feed = Feed(lambda: setattr(self, "dirty", True))
+        self.feed, self.was_live = feed, set()
+        feed.on_data = lambda: setattr(self, "dirty", True)
         threading.Thread(target=self.fetch_loop, daemon=True).start()
         root.after(100, self.tick)
         root.after(5000, self.redraw_every)
@@ -329,18 +292,14 @@ class MiniCharts:
 
     # ---- data (thread) ----
     def fetch_loop(self):
-        last_lists = 0.0
         while True:
             try:
-                if self.lists is None or self.reload or time.monotonic() - last_lists >= LIST_EVERY:
-                    since, self.reload = self.reload, None
-                    self.lists = shared.get("/watchlists", LIST_EVERY, since,  # (shared with watchlists)
-                                            fetch=lambda: request("GET", "/watchlists", access_token()))[0]["data"]["items"]
-                    last_lists = time.monotonic()
                 name, ents = self.list, self.current()
-                fronts, quotes = list_quotes(ents, self.insts)
-                if self.holidays is None:
-                    self.holidays = load_holidays(access_token())
+                fronts = list_fronts(ents, self.insts)
+                link.want_quotes(quoted(ents, fronts))
+                days = load_holidays(access_token())
+                if days != self.holidays:
+                    self.holidays, self.feeds = days, {}
                 feeds = {}
                 for e in ents:
                     s = streamer(e, fronts, self.insts)
@@ -349,17 +308,16 @@ class MiniCharts:
                         feeds[e["symbol"]] = old if old and old[0] == s else (
                             s, calendar(e, s, self.insts, self.holidays))
                 self.feed.set_symbols(s for s, _ in feeds.values())
-                self.ents, self.shown, self.fronts, self.quotes, self.feeds = ents, name, fronts, quotes, feeds
-                for s, cal in feeds.values():  # the band's sigma, again once the symbol's 5m bars change
-                    key = self.feed.key5(s)
+                self.ents, self.shown, self.fronts, self.feeds = ents, name, fronts, feeds
+                for s, cal in feeds.values():  # the band's sigma, again with every new 5m bar
+                    key = self.feed.key(s)
                     if self.hv.get(s, (None,))[0] != key:
-                        self.hv[s] = (key, five_min_vol(self.feed.series5(s), cal))
-                self.ok_at, self.failed = time.time(), False
+                        self.hv[s] = (key, five_min_vol([(t, c) for t, _, c in self.feed.series(s)], cal))
+                self.err.set(None)
             except Exception as e:  # network / API: keep the last values, show the failure
-                self.failed = True
-                self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
+                self.err.set(why(e))
             self.dirty = True
-            self.wake.wait(QUOTE_EVERY)
+            self.wake.wait(PACE)
             self.wake.clear()
 
     # ---- drawing ----
@@ -392,7 +350,7 @@ class MiniCharts:
             return
         ents = self.ents if self.ents and self.list == self.shown else []
         if not ents:
-            text = "no symbols" if self.ok_at and self.list == self.shown else "loading"
+            text = "no symbols" if not self.err.error and self.list == self.shown else "loading"
             cv.create_text(PAD, self.rh / 2, text=text, anchor="w", font=self.font, fill=ui.DIM)
             return
         n, chart_w = self.layout(w)
@@ -400,8 +358,7 @@ class MiniCharts:
         self.pos, self.top = ui.scroll_rows(self.pos, self.row_h, rows * self.row_h, h, self.top)
         now = time.time() * 1000
         start = now - WINDOW_S * 1000
-        live = self.feed.live()
-        stale = self.failed or (self.ok_at is not None and time.time() - self.ok_at > STALE_S)
+        stale = bool(self.err.text()) or bool(self.ok_at and link.quoted) and age(self.ok_at) > LATE
         block_w = chart_w + (CHART_GAP + TEXT_CHARS) * self.cw
         for k, e in enumerate(ents):
             r, c = divmod(k, n)
@@ -415,7 +372,7 @@ class MiniCharts:
                                        tags=tag)
             cells, chg, halted = row(e, self.quotes.get(sym), self.insts.get(sym))
             color = ui.FG if not chg else ui.UP if chg > 0 else ui.DN
-            self.draw_line(cv, sym, x + self.text_w + CHART_GAP * self.cw, y, chart_w, start, now, live, color, tag)
+            self.draw_line(cv, sym, x + self.text_w + CHART_GAP * self.cw, y, chart_w, start, now, color, tag)
             tx = x  # the text left of the chart
             f = self.fronts.get(sym)
             name = cells[0]
@@ -433,16 +390,18 @@ class MiniCharts:
             f_sym = f.symbol if f else sym
             ui.clickable_row(cv, tag, rect, sym, self, lambda s=sym: self.select(s), carry=(self.carry, f_sym))
 
-    def draw_line(self, cv, sym, x, y, cw, start, now, live, color, tag):
+    def draw_line(self, cv, sym, x, y, cw, start, now, color, tag):
         fd = self.feeds.get(sym)
         mid = y + self.block_h / 2
         if not fd:
             return
         s, cal = fd
-        segs = line_points(self.feed.series(s, start), cal, start, now, self.feed.seen_ms if live else None)
+        live = self.feed.live(s)
+        seen = self.feed.seen.get(s) or now  # (a feed that stopped: no line past its last sign of life)
+        segs = line_points(self.feed.series(s, start), cal, start, min(now, seen), seen if live else None)
         if not segs:
             since = self.feed.since.get(s)
-            empty = live and since is not None and time.monotonic() - since > EMPTY_S
+            empty = live and since is not None and age(since) > EMPTY_S
             cv.create_text(x + cw / 2, mid, text="no trades" if empty else "loading", font=self.font,
                            fill=ui.DIM, tags=tag)
             return
@@ -469,7 +428,7 @@ class MiniCharts:
 
     def select(self, sym):
         """A block click, as a watchlist row's: the group takes the symbol, and every ungrouped
-        trade window (none: one opens beside this window)."""
+        trade window (none: nothing opens)."""
         f = self.fronts.get(sym)
         link.request({"op": "link_symbol", "symbol": f.symbol if f else sym, "trade": True, "free": True},
                      lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
@@ -501,17 +460,21 @@ class MiniCharts:
                 return
             if op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])
-            if op == "watchlists":  # a watchlist window changed the lists: re-read now
-                self.reload = time.time()
+            if op == "lists" and m["items"] != self.lists:
+                self.lists = m["items"]
                 self.wake.set()
-        if not self.ok_at:
-            link.health("quotes", f"mini charts: {self.err}" if self.failed else None)
-        else:
-            stale = self.failed or time.time() - self.ok_at > STALE_S
-            link.health("quotes", f"mini charts: {self.err if self.failed else 'no update'}" if stale else None)
-        live = self.feed.live()
-        link.health("feed", None if live or not self.feeds else
-                    f"mini charts candle feed: {self.feed.err or 'no data'}")
+                self.dirty = True
+            if op == "quotes":
+                self.items, self.ok_at = m["items"], time.time()
+        link.health("quotes", f"mini charts: {self.err.text()}" if self.err.text() else None)
+        quotes = with_roots(self.items, self.fronts)
+        if quotes != self.quotes:
+            self.quotes, self.dirty = quotes, True
+        err = self.feed.problem()
+        link.health("feed", f"mini charts candle feed: {err}" if err else None)
+        live = {s for s, _ in list(self.feeds.values()) if self.feed.live(s)}
+        if live != self.was_live:  # (its line dims, or is current again)
+            self.was_live, self.dirty = live, True
         if self.list is None and self.lists:  # first run: the first list
             self.show_list(self.lists[0]["name"])
         if self.dirty:
@@ -523,12 +486,14 @@ class MiniCharts:
 def main():
     global link
     wid, a = parse_args(lambda p: None)
-    st = a.state if wid is not None else {}
-    link = Link(wid)
+    need_session(wid)
+    st = a.state
+    feed = Feed()
+    link = Link(wid, want=["watchlists"], on_bars=feed.take)
     root = tk.Tk()
     root.title("mini charts")
     setup_window(root, link, st.get("geometry"), cells=DEFAULT_CELLS)
-    w = MiniCharts(root, st)
+    w = MiniCharts(root, st, feed)
     link.report(group=w.gbtn.group)
     root.protocol("WM_DELETE_WINDOW", root.destroy)
     root.mainloop()

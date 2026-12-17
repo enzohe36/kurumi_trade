@@ -84,6 +84,53 @@ def test_an_empty_list_says_no_orders():
         root.destroy()
 
 
+def test_the_x_is_grayed_out_while_a_working_order_cant_be_cancelled():
+    """x: red and clickable while tastytrade takes a cancel, dim and dead while it doesn't (an
+    order stuck In Flight, or a cancel already sent), gone once the order is finished."""
+    import tkinter as tk
+
+    from kurumi_trade import ui
+    from kurumi_trade.widgets import orders as W
+    from kurumi_trade.widgets.base import Link
+
+    W.link = Link(None)
+    root = tk.Tk()
+    root.withdraw()                       # never shown: no window over the user's screen
+    try:
+        w = W.Orders(root, {})
+        w.cv.unbind("<MouseWheel>")       # keep the trackpad out of it
+        root.update_idletasks()
+        o = {"order_id": "auto-1", "symbol": "F", "side": "buy", "filled": "0", "quantity": "1",
+             "price": "11.90", "stop": None, "type": "Auto Mid", "tif": "Day",
+             "status": "Live", "fill_price": None, "cancellable": True}
+
+        def x_items():
+            return [i for i in w.cv.find_all()
+                    if w.cv.type(i) == "text" and w.cv.itemcget(i, "text") == "x"]
+        for row, want in (({}, (ui.DN, True)),                       # cancellable: red, it cancels
+                          ({"cancellable": False, "status": "In Flight"}, (ui.DIM, False)),  # stuck
+                          ({"cancellable": False, "status": "Cancel Requested"}, (ui.DIM, False)),
+                          ({"cancellable": False, "status": "Filled"}, None),   # finished: no x
+                          ({"cancellable": False, "status": "Rejected"}, None)):
+            w.items = [{**o, **row}]
+            w.draw()
+            xs = x_items()
+            if want is None:
+                assert not xs, row
+                continue
+            fill, clicks = want
+            assert len(xs) == 1 and w.cv.itemcget(xs[0], "fill") == fill, row
+            tags = w.cv.gettags(xs[0])  # a dim x has no tag at all: nothing to click
+            assert bool(tags) is clicks and all(w.cv.tag_bind(t, "<Button-1>") for t in tags), row
+        w.items = [{**o, "cancellable": True}]   # a cancel sent: dim until the status catches up
+        w.cancelling.add("auto-1")
+        w.draw()
+        xs = x_items()
+        assert len(xs) == 1 and w.cv.itemcget(xs[0], "fill") == ui.DIM
+    finally:
+        root.destroy()
+
+
 def test_prices_round_to_the_instruments_tick():
     from kurumi_trade.widgets.orders import price_text
     o = {"symbol": "F", "itype": "Equity", "side": "buy", "filled": "1", "quantity": "1", "tif": "Day",

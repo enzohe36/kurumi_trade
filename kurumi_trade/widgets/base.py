@@ -5,19 +5,21 @@ A widget is launched by the main session as `python -m kurumi_trade.widgets.<kin
 applies "set" / "close" messages from the session. Windows snap to the screen grid (GridSnap);
 while the layout is locked ({"op": "lock"}, handled here) they can't be closed or resized and
 their link group can't be changed. Run without --id it is standalone
-(development only): its own temp dir, no link, its own dock icon.
+(development only: the chart; the others get their data from the session, need_session()): its
+own temp dir, no link, its own dock icon.
 """
 import argparse
-import atexit
+import itertools
 import json
 import os
 import queue
-import shutil
+import sys
 import threading
+import time
 from pathlib import Path
 
-from .. import ipc
-from ..paths import RUN_DIR, session_dir
+from .. import api, ipc
+from ..timing import LATE, PACE, Offline, age
 from ..ui import (GridSnap, GroupButton, cells_size, come_forward, hide_dock_icon, key_window_number, lock_windows,
                   order_front, raise_windows, window_number)
 
@@ -39,38 +41,61 @@ def parse_args(standalone_args):
     return a.id, a
 
 
-def data_dir():
-    """The main session's shared temp dir; standalone: a private one, removed at exit."""
-    d = session_dir()
-    if d is None:
-        d = RUN_DIR / f"session-{os.getpid()}"
-        RUN_DIR.mkdir(mode=0o700, exist_ok=True)
-        d.mkdir(exist_ok=True)
-        atexit.register(shutil.rmtree, d, ignore_errors=True)
-    return d
+def need_session(wid):
+    """For a widget whose data comes from the session: without one it could only show nothing."""
+    if wid is None:
+        sys.exit("this window gets its data from the app: start it with python3 -m kurumi_trade")
 
 
 class Link:
     """Connection to the main session. Messages are queued for the Tk thread (poll()).
-    want: updates the session should push, e.g. ["orders"] -> {"op": "orders", "orders": [...]}."""
+    want: updates the session should push: "orders" -> {"op": "orders", "orders": [...]}, "account"
+    -> {"op": "account", "positions", "balances", "ok"}, "watchlists" -> {"op": "lists", "items",
+    "sent"}; quotes: want_quotes(). on_bars: gets the messages want_candles() asks for, on the
+    thread that reads them (a long history would hold the window up)."""
 
     current = None  # this process's link (shared parts, e.g. the symbol box, report health on it)
 
-    def __init__(self, wid, want=()):
+    def __init__(self, wid, want=(), on_bars=None):
         Link.current = self
         self.wid, self.conn, self.inbox = wid, None, queue.Queue()
         self.raises = queue.Queue()  # {"op": "raise"}: handled at once (setup_window), apart from the rest
-        self.ref, self.waiting = 0, {}  # request ref -> callback(reply)
+        self.refs, self.waiting = itertools.count(1), {}  # request ref -> callback(reply)
+        self.asking = {}     # request ref -> queue the reply goes to (ask(): threads)
         self.locked = False  # layout lock (session): no close button, no resizing
         self.problems = {}   # active problems reported to the session (health())
+        self.quoted = {}     # the symbols last asked for (want_quotes())
+        self.on_bars, self.series, self.own = on_bars, None, None  # (want_candles())
         if wid is None:
             return
         self.conn = ipc.connect(Path(os.environ["TT_CONTROL_SOCK"]))
         self.conn.send({"op": "hello", "id": wid, "want": list(want)})
         threading.Thread(target=self._read, daemon=True).start()
+        api.ask = self.ask  # this window's requests to tastytrade: through the session
+
+    def ask(self, method, path, body=None):
+        """A request to tastytrade through the session (api.request in a window): (data, when it was
+        read). Waits for it: call it off the Tk thread."""
+        ref, box = next(self.refs), queue.Queue()
+        self.asking[ref] = box
+        self.send({"op": "fetch", "method": method, "path": path, "body": body, "ref": ref})
+        r = box.get()
+        if r.get("ok"):
+            return r["data"], r["at"]
+        if r.get("offline"):
+            raise Offline(r["error"])
+        if "status" in r:
+            raise (api.LoginRefused if r.get("login") else api.ApiError)(r["status"], r["message"], r["body"])
+        raise OSError(r["error"].removeprefix("network: "))
 
     def _read(self):
         for m in self.conn:
+            if m.get("ref") in self.asking:
+                self.asking.pop(m["ref"]).put(m)
+                continue
+            if m.get("op") in ("bars", "feed"):
+                self.on_bars(m)
+                continue
             (self.raises if m.get("op") == "raise" else self.inbox).put(m)
         self.inbox.put({"op": "close"})  # main session ended: close with it
 
@@ -92,15 +117,38 @@ class Link:
     def report(self, **state):
         self.send({"op": "state", "state": state})
 
+    def want_quotes(self, by_kind):
+        """The symbols this window shows now, {orders.QUOTE_KIND value: [symbols]} (a window quotes
+        through the session, never itself): {"op": "quotes", "items": {symbol: quote or None}}
+        comes every second with all of them, and nothing while they can't be read."""
+        if by_kind != self.quoted:
+            self.quoted = by_kind
+            self.send({"op": "quotes", "want": by_kind})
+
+    def want_candles(self, series):
+        """The bars this window shows now, [(symbol, bar size)]: on_bars gets them, and then every
+        change (candles.py: "bars" and "feed" messages)."""
+        series = sorted(series)
+        if series == self.series:
+            return
+        self.series = series
+        if self.conn:
+            self.send({"op": "candles", "series": series})
+            return
+        if self.own is None:  # standalone: streamed here
+            from ..candles import Candles
+            self.own = Candles()
+        self.own.want(self, series, self.on_bars)
+
     def request(self, msg, callback):
         """Send a request (e.g. {"op": "order", ...}); callback(reply) runs on the Tk thread
         from poll() when the session answers."""
         if not self.conn:
             callback({"ok": False, "error": "no session (standalone)"})
             return
-        self.ref += 1
-        self.waiting[self.ref] = callback
-        self.send({**msg, "ref": self.ref})
+        ref = next(self.refs)
+        self.waiting[ref] = callback
+        self.send({**msg, "ref": ref})
 
     def poll(self):
         """Messages from the session; replies go to their request's callback instead."""
@@ -117,6 +165,26 @@ class Link:
                 cb and cb(m)
             else:
                 yield m
+
+
+def until_answered(work, wanted=lambda: True, key=None, what=""):
+    """work()'s result. While tastytrade doesn't answer, it is tried again every PACE s (only what
+    may be asked again by now is sent: api.Reads) for as long as wanted(); None once it isn't.
+    Other errors (a "no") are raised. key, what: the board's line meanwhile, once it is LATE s late."""
+    link, t0 = Link.current, time.time()
+    try:
+        while wanted():
+            try:
+                return work()
+            except (OSError, api.ApiError) as e:
+                if not api.unanswered(e):
+                    raise
+                if key and link and age(t0) > LATE:
+                    link.health(key, f"{what}: {api.why(e)}")
+            time.sleep(PACE)
+    finally:
+        if key and link:
+            link.health(key, None)
 
 
 def setup_window(root, link, geometry=None, cells=None):

@@ -9,8 +9,10 @@
   others.
 - Saves the layout (open widgets, their state and window geometry) to data/layout.json and
   reopens it on the next start.
-- Places and cancels orders (op "order" / "cancel"). While a widget wants them, polls the
-  account's orders of today (orders.OrderFeed) and pushes them on every change.
+- Places and cancels orders (op "order" / "cancel").
+- Gets all the data windows share, once, and sends it to those that want it: the account's
+  orders, positions, balances and watchlists (account.Account: pushed by tastytrade's account
+  streamer, checked over REST) and every quote (quotes.Snapshots: one request a second).
 - Listens on paths.CONTROL_SOCK for control requests (client.py), one JSON object per line.
 
 Run: python3 -m kurumi_trade
@@ -27,10 +29,13 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from .quotes import Books, QuoteFeed
-from . import ipc, orders, ui
-from .api import ApiError
+from .account import Account
+from .candles import Candles
+from .quotes import Books
+from . import api, ipc, orders, ui
+from .api import ApiError, access_token, request, why
 from .paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, ROOT, RUN_DIR
+from .timing import CHECK, LATE, PACE, age
 from .widgets import WIDGETS
 from .widgets.symbolbox import BOX_GAP, SYMBOL_CHARS, list_px
 from .widgets.trade import DEFAULT_COLS, DEFAULT_ROWS
@@ -39,18 +44,15 @@ LAYOUT_FILE = DATA_DIR / "layout.json"
 SERVICES = {}  # name -> module run for the whole session (e.g. an order monitor); none yet
 
 
-WATCHLIST_KINDS = ("watchlist", "minicharts")  # widgets showing the account's watchlists (op watchlists)
-
-
 class Widget:
     def __init__(self, kind, state):
         self.kind, self.state = kind, state
         self.proc = None    # Popen
         self.conn = None    # ipc.Connection once the process has said hello
         self.joined = True  # next report with a group counts as joining it
-        self.want = set()   # pushed updates it asked for in hello, e.g. {"orders"}
-        self.started = time.monotonic()
-        self.alive = None   # monotonic time of its last heartbeat (its window loop runs)
+        self.want = set()   # pushed updates it asked for in hello: "orders", "account", "watchlists"
+        self.started = time.time()
+        self.alive = None   # time.time() of its last heartbeat (its window loop runs)
         self.problems = {}  # what it reports as not working: key -> message
         self.quote_gen = 0  # its quote requests so far: a newer one stops the older pusher (push_quotes)
 
@@ -60,11 +62,11 @@ RAISE_WAIT = 0.3  # s raise_chain waits for a window to be in place before the n
 RAISE_POLL_MS = 15  # the adder handles raise requests this soon
 RAISE_SETTLE = 0.15  # s after a raise chain before the stack is checked again
 RAISE_ROUNDS = 3  # raise chain rounds at most (a check after each)
-QUOTE_EVERY = 1.0  # a watched quote (op quote) is sent at least this often; REST is read this often
-GRACE_S = 10     # a problem shows once it has lasted this long (reconnects, loads are brief)
-SILENT_S = 15    # no heartbeat for this long: "not responding"
-UNSURE_S = 5     # an order / cancel request without an answer stays a problem until the orders
-                 # have loaded this long after it (then the orders list shows what happened)
+WAKE_GAP = 30.0   # s the wall clock ran ahead of the monotonic one (mach_absolute_time, which stops
+                  # while the Mac sleeps): the Mac just woke
+NET_WAIT = CHECK  # s a wake waits for tastytrade to answer (Wi-Fi back) before refreshing anyway
+SILENT_S = 15    # no heartbeat from a window for this long: "not responding" (windows opening together
+                 # take a while; nothing to do with tastytrade's answers)
 
 
 class Session:
@@ -86,14 +88,18 @@ class Session:
         self.ui_raise = queue.Queue()  # (below, Event or None): the adder below a window, handled at once
         self.raised = {}    # widget id -> Event set by its "raised" (raise_chain)
         self.raise_gen = 0  # raise_all calls so far: a newer one stops an older chain
-        self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto, ticks=orders.with_ticks)  # polled from main()
-        self.quotes = QuoteFeed()  # live bid / ask (connects on first use)
-        self.books = Books(self.quotes)  # trade windows' and auto mid's bid / ask: live feed or REST (1/s per symbol, shared)
+        self.feed = orders.OrderFeed(self.push_orders, merge=self.merge_auto, ticks=orders.with_ticks)
+        self.books = Books()  # every quote (the trade windows' and auto mid's, and what the others show)
+        self.candles = Candles()  # every chart's and mini chart's bars
+        self.account = Account(self.feed, self.wants, self.push_account, self.push_lists,
+                               lambda: self.push_orders(self.feed.list()))  # started from main()
         self.auto = {}      # "auto-N" -> orders.AutoMid (this session's auto-mid orders)
-        self.unsure = {}    # key -> (problem, time.time()): order requests with an unknown outcome
+        self.unsure = {}    # key -> problem: orders and cancels whose outcome isn't known (tracked())
+        self.dismissed = set()  # keys of those the user gave up on
         self.unsure_n = 0
-        self.seen = {}      # problem key -> (message, monotonic first seen, wall clock first seen)
+        self.seen = {}      # problem key -> (message, time.time() first seen)
         self.next_auto = 1
+        self.unsure_lines = {}  # board line -> key of its unknown outcome (dismiss())
 
     # ---- widgets ----
     def open(self, kind, front=False, **state):
@@ -108,7 +114,6 @@ class Session:
             w = self.widgets[wid] = Widget(kind, st)
             w.proc = self.spawn(f"kurumi_trade.widgets.{kind}",
                                 ["--id", str(wid), "--state", json.dumps(st)] + (["--front"] if front else []))
-            w.state.pop("beside", None)  # (where a new window goes first; not part of the layout)
         self.save()
         return wid
 
@@ -148,14 +153,47 @@ class Session:
                     if self.widgets.get(i) is w:
                         st = {k: v for k, v in w.state.items() if k != "form"}
                         w.conn, w.alive, w.problems, w.joined = None, None, {}, True
-                        w.started = time.monotonic()
+                        w.started = time.time()
                         w.proc = self.spawn(f"kurumi_trade.widgets.{w.kind}",
                                             ["--id", str(i), "--state", json.dumps(st)])
-            self.feed.refresh()
+            self.account.soon()
         finally:
             with self.lock:
                 self.refreshing = False
         return sorted(old)
+
+    def watch_sleep(self):
+        """Refresh once the Mac wakes from sleep (wake()). Sleep shows as the wall clock running
+        ahead of the monotonic one, which stops while the Mac sleeps; checked every PACE s, so a
+        wake is seen within a second. (Ages go by the wall clock, so nothing read before the
+        sleep passes for current meanwhile.)"""
+        last = (time.time(), time.monotonic())
+        while True:
+            time.sleep(PACE)
+            now = (time.time(), time.monotonic())
+            asleep = (now[0] - last[0]) - (now[1] - last[1])
+            if asleep > WAKE_GAP:
+                self.wake(asleep)
+                now = (time.time(), time.monotonic())
+            last = now
+
+    def wake(self, asleep):
+        """After a sleep: wait until tastytrade answers (the network may not be back yet; up to
+        NET_WAIT s), then refresh (every widget restarts on fresh data, the caches cleared; auto
+        mid runs and the order feed go on)."""
+        print(f"woke after ~{asleep:.0f} s asleep: refreshing once tastytrade answers", flush=True)
+        woke = time.time()
+        while age(woke) < NET_WAIT:
+            try:
+                request("GET", f"/accounts/{orders.account()}/balances", access_token())
+                break
+            except Exception:
+                time.sleep(PACE)
+        self.account.restart()
+        try:
+            self.refresh()
+        except ValueError:  # (a refresh is already running)
+            pass
 
     def set_locked(self, locked):
         """Lock / unlock the layout: widgets lose their close button and resize handle, link
@@ -195,8 +233,7 @@ class Session:
         form: an orders row's order); ungrouped, or none in the group (a chart's trade button):
         every ungrouped trade window. free (a portfolio, watchlist, option chain or orders row):
         every ungrouped trade window, whatever wid's group (its own group's synced above). With
-        no ungrouped one to take it, a new ungrouped one opens beside wid (not while the layout
-        is locked). Returns the ids that show it."""
+        none to take it, nothing opens. Returns the ids that show it."""
         if group is not None and group not in ui.GROUP_COLORS:
             raise ValueError(f"no link group {group!r}")
         sent = []
@@ -221,19 +258,13 @@ class Session:
                       if g and not free and o.kind == "trade" and o.state.get("group") == g]
             if not trades:  # ungrouped, or none in the group: the ungrouped ones
                 trades = [i for i, o in self.widgets.items() if o.kind == "trade" and o.state.get("group") is None]
-            for i in trades:  # (one still starting counts: don't open a second)
+            for i in trades:
                 if self.widgets[i].conn and not (i in sent and not form):  # (synced already: reset)
                     self.widgets[i].conn.send({"op": "set", "symbol": symbol, "reset": True,
                                                **({"form": form} if form else {})})
                     sent.append(i)
-            if trades:
-                self.save()
-                return sent
-            if self.locked:
-                raise ValueError("no trade window to take it, and the layout is locked")
-            beside = w.state.get("geometry")
-        return sent + [self.open("trade", front=True, symbol=symbol, group=None, beside=beside,
-                                 **({"form": form} if form else {}))]
+            self.save()
+            return sent
 
     def drop(self, symbol, pid):
         """A watchlist / portfolio row or an option chain call / put dropped on the window of
@@ -331,15 +362,30 @@ class Session:
         w.conn.send(msg)
         return {"ok": True}
 
-    def wants_orders(self):
+    def wants(self, what):
+        """Whether a connected widget wants what ("orders", "account", "watchlists"); the orders
+        also while an auto mid order works (its fills come with them) or an order's outcome is unknown."""
         with self.lock:
-            return any("orders" in w.want and w.conn for w in self.widgets.values())
+            if any(what in w.want and w.conn for w in self.widgets.values()):
+                return True
+            return what == "orders" and (bool(self.unsure) or any(a.working() for a in self.auto.values()))
+
+    def push(self, what, msg):
+        """Send msg to every widget that wants what (outside the lock: a widget that doesn't read
+        must not hold the session up)."""
+        with self.lock:
+            conns = [w.conn for w in self.widgets.values() if what in w.want and w.conn]
+        for c in conns:
+            c.send(msg)
 
     def push_orders(self, items):
-        with self.lock:
-            for w in self.widgets.values():
-                if "orders" in w.want and w.conn:
-                    w.conn.send({"op": "orders", "orders": items})
+        self.push("orders", {"op": "orders", "orders": items, "ok": self.account.orders_ok()})
+
+    def push_account(self):
+        self.push("account", self.account.message())
+
+    def push_lists(self):
+        self.push("watchlists", {"op": "lists", **self.account.lists})
 
     # ---- quotes ----
     def watch_quote(self, wid, symbol):
@@ -355,10 +401,9 @@ class Session:
             threading.Thread(target=self.push_quotes, args=(wid, gen, symbol), daemon=True).start()
 
     def push_quotes(self, wid, gen, symbol):
-        """Send {"op": "quote", "symbol", "bid", "ask", "bid_size", "ask_size"} on every live
-        quote update and at least every QUOTE_EVERY s (a quiet book is not an old one): the live
-        feed while it is live and orders.streamed() trusts it, else the REST snapshot (self.books:
-        read at most once a second per symbol, shared with auto mid; {"error": ...} when that fails)."""
+        """Send {"op": "quote", "symbol", "bid", "ask", "bid_size", "ask_size"} after every read of
+        it (self.books: once a second, with every other window's quotes; a quiet book is sent
+        again too: it isn't an old one); {"error": ...} when there is none."""
         def conn():
             with self.lock:
                 w = self.widgets.get(wid)
@@ -369,33 +414,50 @@ class Session:
             c and c.send({"op": "quote", "symbol": symbol, **m})
             return c is not None
 
-        def why(e):
-            return e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
-
-        try:
-            inst = orders.instrument(symbol)
-        except Exception as e:
-            send(error=why(e))
-            return
-        sym = inst.streamer
+        while True:
+            try:
+                inst = orders.instrument(symbol)
+                break
+            except Exception as e:
+                if not send(error=why(e)) or not api.unanswered(e):
+                    return
+                time.sleep(PACE)
         self.books.watch(inst)
         try:
             while True:
-                seen = self.quotes.version(sym)
-                src = None
+                read = self.books.rest.reads.get(inst.symbol, 0)
                 try:
-                    (b, a, bs, as_), src = self.books.book(inst)
+                    b, a, bs, as_ = self.books.book(inst)
                     ok = send(bid=str(b), ask=str(a), bid_size=bs and str(bs), ask_size=as_ and str(as_))
                 except Exception as e:  # network hiccup / no quote: the widget keeps the last
                     ok = send(error=why(e))
                 if not ok:
                     return
-                if src == "live":
-                    self.quotes.wait(sym, seen, QUOTE_EVERY)
-                else:  # (the next snapshot, read just after it is taken)
-                    time.sleep(min(QUOTE_EVERY, max(0.02, self.books.rest.due_in(inst))))
+                self.books.rest.wait_read(inst, read, LATE)
         finally:
             self.books.unwatch(inst)
+
+    def want_quotes(self, conn, by_kind):
+        """Op quotes: the symbols a window shows now ({QUOTE_KIND value: [symbols]}, in place of
+        its last ones). It gets {"op": "quotes", "items": {symbol: quote}} after every read
+        (quotes.Snapshots.shown) until it disconnects, on a thread of its own, so a window that
+        doesn't read holds up no other."""
+        snap = self.books.rest
+        first = conn not in snap.lists
+        snap.want(conn, by_kind)
+        if first:
+            threading.Thread(target=self.push_shown, args=(conn,), daemon=True).start()
+
+    def push_shown(self, conn):
+        snap, seen = self.books.rest, -1
+        while conn in snap.lists:
+            n = snap.wait_cycle(seen, PACE)
+            if n == seen:
+                continue
+            seen = n
+            items = snap.shown(conn)
+            if items is not None:
+                conn.send({"op": "quotes", "items": items})
 
     # ---- orders ----
     def order(self, msg):
@@ -415,6 +477,7 @@ class Session:
         not ignored, so no order is thought to cancel itself."""
         if msg.get("until"):
             raise ValueError("until: no longer supported (cancel the order yourself)")
+        asked = time.time()
         after = orders.order_time(msg.get("after"))
         if after and msg.get("type") == orders.AUTO_MID:
             raise ValueError("auto mid: no send time (it places its own orders)")
@@ -447,24 +510,41 @@ class Session:
                                   msg.get("if_action", "route"))
         if msg.get("type") == orders.AUTO_MID:
             return self.start_auto(inst, msg, held)
-        what = f"{msg.get('side')} {msg.get('quantity')} {inst.symbol}"
+        what = f"{msg.get('side')} {msg.get('quantity')} {orders.short_symbol(inst.symbol)}"
+
+        def in_time():  # what was checked, and the price the user saw, must still hold
+            if age(asked) > LATE:
+                raise ValueError(f"not sent: the checks before it took over {LATE:g} s; try again")
         if bracket:
             body = orders.build_bracket(inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
                                         msg.get("price"), msg.get("stop"), held, cond, stop_cond, after)
             if msg.get("dry_run"):
                 return {"ok": True, "dry_run": True, **orders.preview_complex(body)}
-            data = self.unanswered(lambda: orders.place_complex(body), f"bracket {what}: no answer from the "
-                                   "broker; it may have been placed: check orders")
-            self.feed.refresh()
+            in_time()
+            body, tags = orders.tagged(body)
+            data = self.tracked(lambda: orders.place_complex(body),
+                                lambda: (got := self.feed.tagged(tags)) and {"complex-order": {"orders": got}},
+                                f"bracket {what}")
+            for o in data["complex-order"]["orders"]:
+                self.feed.placed(o)
             return {"ok": True, **data}
         body = orders.build(inst, msg.get("side"), msg.get("quantity"), msg.get("type", "Limit"),
                             msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held, cond, after)
         if msg.get("dry_run"):
             return {"ok": True, "dry_run": True, **orders.preview(body)}
-        data = self.unanswered(lambda: orders.place(body), f"order {what}: no answer from the broker; "
-                                                           "it may have been placed: check orders")
-        self.feed.refresh()
-        return {"ok": True, **data}
+        in_time()
+        return {"ok": True, **self.place(body, what)}
+
+    def place(self, body, what):
+        """Send a single order and follow it until its outcome is known (tracked())."""
+        if orders.tag_of(body):
+            tags = [orders.tag_of(body)]
+        else:
+            body, tags = orders.tagged(body)
+        data = self.tracked(lambda: orders.place(body),
+                            lambda: (got := self.feed.tagged(tags)) and {"order": got[0]}, what)
+        self.feed.placed(data["order"])
+        return data
 
     @staticmethod
     def condition(symbol, cmp, price, action):
@@ -482,35 +562,33 @@ class Session:
                              f"{orders.CMP[cond['comparator']]} {cond['threshold']} (it would act at once)")
         return cond
 
-    def unanswered(self, call, problem):
-        """call() an order request. If it fails without a definitive answer (network error,
-        timeout, HTTP 5xx: the broker may have acted on it), problem goes on the controller
-        board at once and stays until the orders have loaded UNSURE_S after it (the orders list
-        then shows the truth); the error still goes back to the caller. A rejection (HTTP 4xx)
-        is an answer: not a problem."""
-        try:
-            return call()
-        except (OSError, ApiError) as e:
-            if isinstance(e, ApiError) and e.status < 500:
-                raise
-            t0 = time.time()
-            with self.lock:
-                self.unsure_n += 1
-                key = f"unsure{self.unsure_n}"
-                self.unsure[key] = (problem, t0)
+    def tracked(self, send, find, what):
+        """Send an order or a cancel, once, and return its outcome (orders.follow), however long that
+        takes. Once it is late, an error on the board until it is known or the user dismisses it;
+        the orders are read every second meanwhile."""
+        with self.lock:
+            self.unsure_n += 1
+            key = f"unsure{self.unsure_n}"
+        sent = time.time()
 
-            def settle():  # poll the orders (also with no orders widget open) until they load
-                while not self.quitting:
-                    time.sleep(1.0)
-                    if time.time() < t0 + UNSURE_S:
-                        continue
-                    self.feed.refresh()
-                    if self.feed.ok_at >= t0 + UNSURE_S:
-                        with self.lock:
-                            self.unsure.pop(key, None)
-                        return
-            threading.Thread(target=settle, daemon=True).start()
-            raise
+        def late(e):
+            looked = self.feed.ok_at > sent + LATE  # (an orders list read since doesn't show it)
+            with self.lock:
+                self.unsure[key] = (f"sent, outcome unknown: {what}" + (f" ({why(e)})" if e else "")
+                                    + ("; not in the orders list so far" if looked else "") + ": check orders")
+            self.account.soon("orders")
+        try:
+            return orders.follow(send, find, late, lambda: key in self.dismissed)
+        finally:
+            with self.lock:
+                self.unsure.pop(key, None)
+                self.dismissed.discard(key)
+
+    def dismiss(self, key):
+        """The user gave up on an order whose outcome is unknown (the x on its board line)."""
+        with self.lock:
+            if key in self.unsure:
+                self.dismissed.add(key)
 
     def start_auto(self, inst, msg, held):
         """Auto mid: a background loop of mid-price limit orders until filled or cancelled."""
@@ -521,7 +599,9 @@ class Session:
         with self.lock:
             aid, self.next_auto = f"auto-{self.next_auto}", self.next_auto + 1
         a = orders.AutoMid(aid, inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
-                           held, self.feed.refresh, books=self.books)
+                           held, self.feed.publish, books=self.books, state=self.feed.state,
+                           send=lambda body: self.place(body, f"auto mid {msg.get('side')} "
+                                                        f"{body['legs'][0]['quantity']} {orders.short_symbol(inst.symbol)}")["order"])
         with self.lock:
             self.auto[aid] = a
         threading.Thread(target=a.run, daemon=True).start()
@@ -529,15 +609,15 @@ class Session:
 
     def merge_auto(self, items):
         """Show each auto-mid run as one row in place of the API orders it placed (rejected or
-        not). An order being placed right now is waited for (AutoMid.placing), so it can't slip
-        through as a row of its own."""
+        not, answered or not: by the tags it sent them with). A run that stopped with an order still working at the broker
+        keeps showing that order in its row (AutoMid._watch_stray), so nothing it placed is ever
+        hidden while it can still fill."""
         with self.lock:
             autos = list(self.auto.values())
-        children = set()
-        for a in autos:
-            with a.placing:
-                children.update(a.children)
-        return [o for o in items if o["order_id"] not in children] + [a.summary() for a in autos]
+        tags = {t for a in autos for t in list(a.tags)}
+        children = {c for a in autos for c in list(a.children)}
+        return [o for o in items if o.get("tag") not in tags and o["order_id"] not in children] + [
+            a.summary() for a in autos]
 
     def cancel(self, oid):
         if isinstance(oid, str) and oid.startswith("auto-"):
@@ -547,22 +627,22 @@ class Session:
             a.cancel()
             return {"ok": True}
         with self.lock:
-            run = next((a for a in self.auto.values() if a.status == "Live" and int(oid) in a.children), None)
+            run = next((a for a in self.auto.values() if a.working() and int(oid) in a.children), None)
         if run:  # an auto-mid order: stop the run, or it would just place the next one
             run.cancel()
-            self.feed.refresh()
             return {"ok": True, "auto": run.id}
         cid = next((o.get("complex_id") for o in self.feed.list() if o["order_id"] == int(oid)), None)
         if cid is None and not any(o["order_id"] == int(oid) for o in self.feed.list()):
             cid = orders.get(int(oid)).get("complex-order-id")  # (not in the list: ask)
+        def ended():  # (what the account shows of the cancel)
+            o = self.feed.state(int(oid))
+            return o if o and (o["status"] in orders.DONE or "Cancel" in o["status"]) else None
         if cid:  # a bracket's side: the bracket, both sides (as tastytrade cancels them)
-            data = self.unanswered(lambda: orders.cancel_complex(cid), f"cancel bracket #{oid}: no answer from "
-                                   "the broker; the orders may still be working: check orders")
-            self.feed.refresh()
+            data = self.tracked(lambda: orders.cancel_complex(cid), ended, f"cancel of bracket #{oid}")
             return {"ok": True, "complex": data}
-        data = self.unanswered(lambda: orders.cancel(int(oid)), f"cancel #{oid}: no answer from the broker; "
-                                                                "the order may still be working: check orders")
-        self.feed.refresh()
+        data = self.tracked(lambda: orders.cancel(int(oid)), ended, f"cancel of #{oid}")
+        if data.get("id"):
+            self.feed.placed(data)
         return {"ok": True, "order": data}
 
     def on_state(self, wid, new):
@@ -605,14 +685,44 @@ class Session:
             self.save()
 
     # ---- control requests (ipc threads) ----
+    SLOW = ("order", "cancel", "fetch")  # ops that wait for tastytrade: a window's run on a thread of their own
+
     def handle(self, conn, msg):
-        reply = self._handle(conn, msg)
-        if reply is not None and msg and msg.get("ref") is not None:  # a widget's request
+        if not msg or msg.get("ref") is None:
+            return self._handle(conn, msg)
+
+        def answer():  # a window's request
+            reply = self._handle(conn, msg)
+            if reply is None:
+                return None
+            raw = reply.pop("raw", None)
             reply = {**reply, "op": "reply", "ref": msg["ref"]}
-        return reply
+            if raw is None:
+                conn.send(reply)
+            else:
+                conn.send_data(reply, raw)
+        if msg.get("op") in self.SLOW:  # (its other messages go on, as a cancel while an order is unanswered)
+            threading.Thread(target=answer, daemon=True).start()
+        else:
+            answer()
+        return None
+
+    def fetch(self, method, path, body=None):
+        """A window's request to tastytrade (api.request there): a GET from the answers kept here
+        (api.reads) or, for what isn't kept, sent now; else only a dry run or a watchlist edit
+        (orders go through op order)."""
+        if method == "GET" and api.keep_for(path):
+            raw, at = api.reads.raw(path)
+            return {"ok": True, "at": at, "raw": raw}
+        if method != "GET" and not (path.startswith("/watchlists") or path.endswith("/dry-run")):
+            raise ValueError(f"not for a window: {method} {path}")
+        at = time.time()
+        return {"ok": True, "at": at, "data": request(method, path, access_token(), body=body)}
 
     def _handle(self, conn, msg):
         if msg is None:  # disconnected
+            self.books.rest.drop(conn)
+            self.candles.drop(conn)
             with self.lock:
                 for w in self.widgets.values():
                     if w.conn is conn:
@@ -626,7 +736,11 @@ class Session:
                     if w:
                         w.conn, w.want = conn, set(msg.get("want", []))
                 if w and "orders" in w.want:
-                    conn.send({"op": "orders", "orders": self.feed.list()})
+                    conn.send({"op": "orders", "orders": self.feed.list(), "ok": self.account.orders_ok()})
+                if w and "account" in w.want:
+                    conn.send(self.account.message())
+                if w and "watchlists" in w.want and self.account.lists:
+                    conn.send({"op": "lists", **self.account.lists})
                 if w and self.locked:
                     conn.send({"op": "lock", "locked": True})
                 return None
@@ -636,7 +750,7 @@ class Session:
             if op == "alive":  # a widget's heartbeat
                 with self.lock:
                     if (w := self.widgets.get(msg["id"])):
-                        w.alive = time.monotonic()
+                        w.alive = time.time()
                 return None
             if op == "health":  # a widget's active problems (all of them, replacing the last)
                 with self.lock:
@@ -689,14 +803,18 @@ class Session:
                 return self.send(msg["id"], {"op": "close"})
             if op == "order":
                 return self.order(msg)
+            if op == "fetch":  # a window's request to tastytrade
+                return self.fetch(msg["method"], msg["path"], msg.get("body"))
             if op == "cancel":
                 return self.cancel(msg["order_id"])
-            if op == "watchlists":  # a widget changed the account's watchlists: the others re-read them
-                with self.lock:
-                    conns = [w.conn for i, w in self.widgets.items()
-                             if i != msg.get("id") and w.conn and w.kind in WATCHLIST_KINDS]
-                for c in conns:
-                    c.send({"op": "watchlists"})
+            if op == "watchlists":  # a widget changed the account's watchlists: read and sent to all
+                self.account.soon("watchlists")
+                return None
+            if op == "candles":  # the series a window shows: their bars, and then every change
+                self.candles.want(conn, msg["series"], conn.send)
+                return None
+            if op == "quotes":  # a widget's symbols on screen: their quotes, every second
+                self.want_quotes(conn, msg.get("want") or {})
                 return None
             if op == "quote":  # a widget wants a symbol's bid / ask pushed (push_quotes)
                 self.watch_quote(msg["id"], msg.get("symbol"))
@@ -709,19 +827,24 @@ class Session:
                 return {"ok": True}
             return {"ok": False, "error": f"unknown op {op!r}"}
         except ApiError as e:
-            return {"ok": False, "error": e.reasons()}
+            return {"ok": False, "error": e.reasons(), "status": e.status, "body": e.body, "message": e.message,
+                    "login": isinstance(e, api.LoginRefused)}
         except OSError as e:
-            return {"ok": False, "error": f"network: {e}"}
+            return {"ok": False, "error": why(e) if isinstance(e, api.Offline) else f"network: {why(e)}",
+                    "lost": True, "offline": isinstance(e, api.Offline)}
+        except orders.Unknown as e:
+            return {"ok": False, "error": str(e), "unknown": True}
         except (KeyError, TypeError, ValueError) as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e)}
 
     # ---- health ----
     def problems(self, now=None):
         """Active problems as copy-ready lines, oldest first: what widgets report (stale data,
-        feed errors), widgets not starting or not responding, the order feed failing. Each
-        shows once it has lasted GRACE_S and goes away when it clears."""
-        now = time.monotonic() if now is None else now
-        found = {}
+        feed errors), widgets not starting or not responding, the account's data or the quotes
+        not coming, orders whose outcome isn't known. Each is only a problem once something is
+        LATE s late, so it shows at once, and goes away when it clears."""
+        now = time.time() if now is None else now
+        found, quotes = {}, self.books.rest.late()
         with self.lock:
             for i, w in self.widgets.items():
                 sym = w.state.get("symbol") or ""
@@ -731,17 +854,21 @@ class Session:
                 elif w.conn is not None and now - (w.alive or w.started) > SILENT_S:
                     found[f"{i}:alive"] = f"{who}: not responding"
                 for k, m in w.problems.items():
+                    if k == "quote" and quotes:  # (the quotes' own line says it)
+                        continue
                     found[f"{i}:{k}"] = f"{who}: {m}"
-            if self.feed.error and self.wants_orders():
-                found["feed"] = f"orders feed: {self.feed.error}"
-            now_too = {k for k in self.unsure}  # an order's unknown outcome: shown at once
-            found.update({k: m for k, (m, _) in self.unsure.items()})
+            if api.login_refused():
+                found["login"] = f"tastytrade: {why(api.login_refused())}"
+            found.update(self.account.problems())
+            if quotes:
+                found["quotes"] = f"quotes: {quotes}"
+            found.update(self.unsure)
         # remember when each began (a changed message keeps its start)
-        self.seen = {k: (m, *self.seen[k][1:]) if k in self.seen else (m, now, time.time())
-                     for k, m in found.items()}
-        lines = [(t0, f"{time.strftime('%H:%M:%S', time.localtime(wall))} {m}")
-                 for k, (m, t0, wall) in self.seen.items() if now - t0 >= GRACE_S or k in now_too]
-        return [line for _, line in sorted(lines)]
+        self.seen = {k: (m, self.seen[k][1] if k in self.seen else now) for k, m in found.items()}
+        lines = sorted((t0, k, f"{time.strftime('%H:%M:%S', time.localtime(t0))} {m}")
+                       for k, (m, t0) in self.seen.items())
+        self.unsure_lines = {line: k for _, k, line in lines if k in self.unsure}  # (those that can be dismissed)
+        return [line for *_, line in lines]
 
     # ---- layout ----
     def save(self):
@@ -773,6 +900,7 @@ class Session:
         self.save()
         for a in list(self.auto.values()):
             a.cancel()
+            a.close()  # (stop watching a stray order; it stays at the broker)
         with self.lock:
             self.quitting = True
             procs = [w.proc for w in self.widgets.values() if w.proc] + list(self.services.values())
@@ -888,6 +1016,7 @@ class AdderWindow:
         self.text.pack(fill="both", expand=True)
         # a wrapped line continues under the text after its time stamp ("HH:MM:SS ")
         self.text.tag_configure("line", lmargin2=9 * tkfont.Font(font=font).measure("0"))
+        self.text.tag_configure("x", foreground=ui.FG)
         self.text.tag_configure("empty", foreground=ui.DIM)  # "no errors", as "no positions"
         self.lines = None
         self.show_problems(session.problems())
@@ -1064,9 +1193,13 @@ class AdderWindow:
         top = t.yview()[0]
         t.configure(state="normal")
         t.delete("1.0", "end")
-        if lines:
-            t.insert("1.0", "\n".join(lines), "line")
-        else:
+        for i, line in enumerate(lines):
+            t.insert("end", ("\n" if i else "") + line, "line")
+            key = self.s.unsure_lines.get(line)
+            if key:  # an order's unknown outcome: x dismisses it (the app stops looking for it)
+                t.insert("end", "  x", ("line", "x", key))
+                t.tag_bind(key, "<ButtonRelease-1>", lambda e, k=key: self.s.dismiss(k))
+        if not lines:
             t.insert("1.0", "no errors", "empty")
         t.configure(state="disabled")
         t.yview_moveto(top)
@@ -1108,7 +1241,8 @@ def main():
                                                             cwd=ROOT, env=env))
     session.dir = sdir
     server = ipc.serve(CONTROL_SOCK, session.handle)
-    threading.Thread(target=session.feed.run, args=(session.wants_orders,), daemon=True).start()
+    session.account.start()
+    threading.Thread(target=session.watch_sleep, daemon=True).start()
     try:
         root = tk.Tk()
         for sig in (signal.SIGINT, signal.SIGTERM):

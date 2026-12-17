@@ -65,18 +65,12 @@ def test_orders_row_form():
     assert "side" not in form_of(limit) and "action" not in form_of(limit)
 
 
-def test_marks_request_encodes_option_symbols(monkeypatch):
+def test_marks_come_from_the_sessions_quotes():
     from kurumi_trade.widgets import portfolio as P
-    asked = []
-
-    def fake(method, path, tok=None, **k):
-        asked.append(path)
-        return {"data": {"items": [{"symbol": "XSP   261208C00733000", "mark": "0.215"}]}}
-    monkeypatch.setattr(P, "request", fake)
-    monkeypatch.setattr(P, "access_token", lambda: "t")
-    marks = P.fetch_marks([{"instrument-type": "Equity Option", "symbol": "XSP   261208C00733000"}])
-    assert " " not in asked[0] and "XSP%20%20%20261208C00733000" in asked[0]
-    assert str(marks["XSP   261208C00733000"]) == "0.215"
+    sym = "XSP   261208C00733000"
+    pos = [{"instrument-type": "Equity Option", "symbol": sym}, {"instrument-type": "Equity", "symbol": "F"}]
+    assert P.quoted(pos) == {"equity-option": [sym], "equity": ["F"]}
+    assert P.marks_of({sym: {"mark": "0.215"}, "F": None}) == {sym: D("0.215")}  # (F: no quote)
 
 
 def test_option_mark_to_its_tick_tiers():

@@ -9,7 +9,7 @@ one expiration at a time: calls left, strikes in the middle, puts right.
   act on release).
 - Link group: a call or put side is one button (as a watchlist row): clicking it selects it, the
   group takes that option (charts chart it, trade windows open it, auto mid by default), and so
-  does every ungrouped trade window (none: one opens beside this window). An option
+  does every ungrouped trade window (none: nothing opens). An option
   from the group opens its underlying at its expiration, the option selected. Calls / puts
   light up only while hovered (as orders / portfolio rows); nothing stays highlighted; a plain symbol
   from the group (or typed) opens its chain with nothing selected, and the group takes it.
@@ -30,7 +30,7 @@ one expiration at a time: calls left, strikes in the middle, puts right.
   lognormal, 2·N(-|ln(K/S)|/(σ√t)); S the underlying's price as on the spot button, t calendar
   time to the settlement (expires_at). A model value, not a market price: "-" without an IV
   or a price; dim with the rest when the quotes are old.
-- Strikes ascending; a line at the underlying's price (its mark) between the strikes, with the
+- Strikes descending, the largest at the top; a line at the underlying's price (its mark) between the strikes, with the
   price boxed on it as a button; in-the-money cells shaded. The chain opens centered on that line (every load: a
   new symbol or option, a restart, a refresh, a new expiration);
   the trackpad scrolls. Scrolled away, the price button stays at the top / bottom edge; clicking
@@ -40,27 +40,24 @@ one expiration at a time: calls left, strikes in the middle, puts right.
   note). Expirations that have stopped trading are left
   out (futures: their stop time; equity options: after 16:15 ET on the day, AM-settled ones
   from the day itself).
-- Quotes: the REST market-data snapshot (as the trade widget and auto mid) every QUOTE_EVERY s
-  for the rows on screen (and a few around them) and the underlying. If a fetch fails or nothing
-  new came for STALE_S s, the last values stay, dim (the problem itself is on the controller
-  board).
-
-Standalone (development): python3 -m kurumi_trade.widgets.options [SYMBOL]
+- Quotes: from the session every second (tastytrade's REST snapshot, as the trade widget and auto
+  mid) for the rows on screen (and a few around them) and the underlying. None for LATE s: the
+  last values stay, dim (the problem itself is on the controller board).
 """
 import math
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-import urllib.parse
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from .. import market, orders, ui
-from ..api import ApiError, access_token, request
+from ..api import ApiError, access_token, why
+from ..timing import LATE, PACE, Trouble, age
 from ..ui import clip
-from .base import Link, parse_args, setup_window
+from .base import Link, need_session, parse_args, setup_window, until_answered
 from .symbolbox import SYMBOL_CHARS, SymbolBox, default_px
 
 CALLS = ["vol", "oi", "P(T)", "bid", "ask"]
@@ -73,7 +70,6 @@ STRIKE_CHARS, STRIKE_MIN = 8, 5  # the strike (a price column): 8 chars in a new
 SPOT_CHARS = 10  # the spot button's price: a longer one is cut with "…" (never rounded)
 YEAR_S = 365.25 * 86400  # calendar time
 PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0
-QUOTE_EVERY, STALE_S = 2.0, 15
 AROUND = 4             # rows quoted beyond the visible ones
 CHUNK = 100            # symbols per market-data request
 ITM_BG = "#151515"     # in-the-money cells
@@ -215,19 +211,6 @@ def side_cells(q, inst, spot=None, strike=None, years=0):
             "vol": "-" if vol is None else f"{int(vol)}"}
 
 
-def fetch(by_kind):
-    """symbol -> market-data item. by_kind: QUOTE_KIND key -> [symbols]."""
-    out, pairs = {}, [(k, s) for k, syms in by_kind.items() for s in syms]
-    for i in range(0, len(pairs), CHUNK):
-        by = {}
-        for k, s in pairs[i:i + CHUNK]:
-            by.setdefault(k, []).append(urllib.parse.quote(s, safe="/"))
-        qs = "&".join(f"{k}={','.join(v)}" for k, v in by.items())
-        for x in request("GET", f"/market-data/by-type?{qs}", access_token())["data"]["items"]:
-            out[x["symbol"]] = x
-    return out
-
-
 class Options:
     def __init__(self, root, st):
         self.root, self.font = root, ui.pick_font(12)
@@ -268,21 +251,19 @@ class Options:
         self.top, self.pos, self.center = 0, 0.0, True  # pos: where the fingers scrolled to (ui.scroll_rows)
         self.selected = None       # the selected option's link symbol (orders.Instrument.link)
         self.hover = None
-        # shared with the fetch thread
         self.symbol = None         # the underlying shown (chain key: SPY, /ES)
         self.chain = None          # orders.chain() of it
         self.spot_inst = None      # the underlying's Instrument (its tick: the spot button's decimals)
         self.index_cal = None      # an index underlying's Calendar (when its value is calculated)
         self.loading = None        # (seq, result or exception) from a chain load
         self.seq = 0
-        self.want = {}             # QUOTE_KIND key -> [symbols] to quote (rows on screen, underlying)
         self.quotes = {}
-        self.ok_at, self.failed, self.err = None, False, None
+        self.ok_at = None          # time.time() of the last quotes
         self.stale = False  # the quotes are old: dim
-        self.wake = threading.Event()
         self.dirty = True
-        threading.Thread(target=self.fetch_loop, daemon=True).start()
+        self.newer, self.chain_err = None, Trouble()
         self.open_symbol(st.get("symbol") or "SPY")
+        threading.Thread(target=self.keep_chain, daemon=True).start()
         root.after(100, self.tick)
 
     def width_for(self, side, strike, gap=GAP):
@@ -298,25 +279,30 @@ class Options:
         seq = self.seq
         self.box.pending(raw)
 
+        def load():
+            opt = orders.instrument(raw) if (raw.startswith(".") or orders.OCC.match(raw)
+                                             or orders.fut_option(raw)) else None
+            ch = orders.chain(opt.underlying if opt else raw)
+            spot = None  # the underlying's tick (spot button): stocks / indexes need no lookup
+            cal = None  # an index underlying's hours: when its own value is calculated
+            if any(e["underlying_type"] == "Index" for e in ch["expirations"]):
+                try:
+                    cal = market.Calendar("index", market.load_holidays(access_token()),
+                                          market.index_hours(ch["underlying"]))
+                except (LookupError, ValueError, TypeError):  # unknown: the options' implied price where there is one
+                    cal = None
+            if ch["kind"] == "Future Option":
+                try:
+                    spot = orders.instrument(ch["underlying"])  # front contract: the product's tick
+                except LookupError:  # unknown: at least 2 decimals (show_price)
+                    spot = None
+            return seq, raw, ch, opt, spot, cal
+
         def work():
             try:
-                opt = orders.instrument(raw) if (raw.startswith(".") or orders.OCC.match(raw)
-                                                 or orders.fut_option(raw)) else None
-                ch = orders.chain(opt.underlying if opt else raw)
-                spot = None  # the underlying's tick (spot button): stocks / indexes need no lookup
-                cal = None  # an index underlying's hours: when its own value is calculated
-                if any(e["underlying_type"] == "Index" for e in ch["expirations"]):
-                    try:
-                        cal = market.Calendar("index", market.load_holidays(access_token()),
-                                              market.index_hours(ch["underlying"]))
-                    except Exception:  # unknown: the options' implied price where there is one
-                        cal = None
-                if ch["kind"] == "Future Option":
-                    try:
-                        spot = orders.instrument(ch["underlying"])  # front contract: the product's tick (cached)
-                    except Exception:  # unknown: at least 2 decimals (show_price)
-                        spot = None
-                self.loading = (seq, raw, ch, opt, spot, cal)
+                got = until_answered(load, lambda: seq == self.seq, "chain", f"options {raw}")
+                if got is not None:
+                    self.loading = got
             except Exception as e:
                 self.loading = (seq, raw, e, None, None, None)
         threading.Thread(target=work, daemon=True).start()
@@ -344,7 +330,7 @@ class Options:
 
     def trade(self, symbol):
         """A call / put click: every ungrouped trade window takes the contract, default form
-        (none: one opens beside this window)."""
+        (none: nothing opens)."""
         def done(r):
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))
@@ -362,8 +348,34 @@ class Options:
     def set_exp(self, key):
         self.exp, self.top, self.pos, self.center = key, 0, 0.0, True
         self.dd.set(key)
-        self.want = {}
-        self.wake.set()
+        self.dirty = True
+
+    def keep_chain(self):
+        """Have the chain shown read again once it is old (new strikes are listed during the day);
+        a newer one is shown by tick() (thread)."""
+        while True:
+            time.sleep(PACE)
+            old, sym = self.chain, self.symbol
+            if old is None:
+                continue
+            try:
+                ch = orders.chain(sym)
+                self.chain_err.set(None)
+            except Exception as e:  # (the one shown stays)
+                self.chain_err.set(why(e))
+                continue
+            if ch is not old and self.chain is old:
+                self.newer = (old, ch)
+
+    def renew_chain(self, ch):
+        """The same underlying's chain, read again: the rows on screen stay where they are."""
+        e = self.expiration()
+        row = e and e["strikes"][::-1][min(int(self.top // self.rh), len(e["strikes"]) - 1)]["strike"]
+        self.chain = ch
+        if e and (new := self.expiration()):
+            before = [sum(s["strike"] > row for s in x["strikes"]) for x in (e, new)]
+            self.pos += (before[1] - before[0]) * self.rh
+            self.top += (before[1] - before[0]) * self.rh
         self.dirty = True
 
     def refresh_choices(self):
@@ -379,21 +391,7 @@ class Options:
             link.report(expiration=self.exp)
         self.dd.set(self.exp)
 
-    # ---- data (thread) ----
-    def fetch_loop(self):
-        while True:
-            want = self.want
-            if want:
-                try:
-                    self.quotes = {**self.quotes, **fetch(want)}
-                    self.ok_at, self.failed = time.time(), False
-                except Exception as e:
-                    self.failed = True
-                    self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
-                self.dirty = True
-            self.wake.wait(QUOTE_EVERY)
-            self.wake.clear()
-
+    # ---- data ----
     def under_price(self, e):
         q = self.quotes.get(e["underlying"])
         if not q:
@@ -449,13 +447,13 @@ class Options:
         for n in widths:
             xs.append(x)
             x += (n + gap) * self.cw
-        strikes = e["strikes"]
-        # rows: strikes, and the price line between the strikes below / above it; the header
+        strikes = e["strikes"][::-1]  # the largest at the top
+        # rows: strikes, and the price line between the strikes above / below it; the header
         # row stays at the top, the rows scroll under it
         rows = []
         atm = None
         for st in strikes:
-            if s is not None and atm is None and st["strike"] > s:
+            if s is not None and atm is None and st["strike"] <= s:
                 atm = len(rows)
                 rows.append(("price", None))
             rows.append(("strike", st))
@@ -476,9 +474,7 @@ class Options:
             syms = [st[k] for st in strikes[max(0, mid - 10):mid + 10] for k in ("call", "put")]
         want = {orders.QUOTE_KIND[e["underlying_type"]]: [e["underlying"]]}
         want.setdefault(kind, []).extend(syms)
-        if want != self.want:
-            self.want = want
-            self.wake.set()
+        link.want_quotes(want)
         cols = CALLS + ["strike"] + PUTS
         for k, (t, st) in enumerate(rows):
             y = self.rh + k * self.rh - self.top
@@ -614,6 +610,10 @@ class Options:
                     self.set_group(m["group"])
                 if m.get("symbol"):
                     self.open_symbol(m["symbol"])
+            if op == "quotes":
+                new, self.ok_at = {**self.quotes, **m["items"]}, time.time()
+                if new != self.quotes:
+                    self.quotes, self.dirty = new, True
         if self.loading:
             (seq, raw, res, opt, spot, cal), self.loading = self.loading, None
             if seq == self.seq:
@@ -622,13 +622,16 @@ class Options:
                 else:
                     self.index_cal = cal
                     self.show_chain(raw, res, opt, spot)
+        if self.newer:
+            (old, ch), self.newer = self.newer, None
+            if old is self.chain:
+                self.renew_chain(ch)
+        err = self.chain_err.text()
+        link.health("renew", f"option chain {self.symbol}: {err}" if err else None)
         if self.ok_at:
-            stale = self.failed or time.time() - self.ok_at > STALE_S
-            link.health("quotes", f"option quotes: {self.err if self.failed else 'no update'}" if stale else None)
+            stale = bool(link.quoted) and age(self.ok_at) > LATE
             if stale != self.stale:  # old quotes: dim (the board says why)
                 self.stale, self.dirty = stale, True
-        elif self.failed:
-            link.health("quotes", f"option quotes: {self.err}")
         if self.dirty:
             self.dirty = False
             self.refresh_choices()
@@ -638,11 +641,9 @@ class Options:
 
 def main():
     global link
-
-    def standalone_args(p):
-        p.add_argument("symbol", nargs="?", default="SPY")
-    wid, a = parse_args(standalone_args)
-    st = a.state if wid is not None else {"symbol": a.symbol}
+    wid, a = parse_args(lambda p: None)
+    need_session(wid)
+    st = a.state
     link = Link(wid)
     root = tk.Tk()
     root.title(st.get("symbol") or "options")  # (the underlying, once its chain has loaded)

@@ -1,9 +1,7 @@
 """Chart widget: live candles from the tastytrade DXLink stream, drawn on a Tk canvas.
 
-- History: the first view of a series requests the server max (~8000 bars) and appends it to
-  a file in the session's shared temp dir (candles/<symbol>_<period>.csv); live bars are
-  appended too. Any chart opening the same series reads that file and requests only the gap
-  after its last stored bar.
+- Bars: the main session streams every series once, whichever windows show it, and sends this one
+  its history (the server's max, ~8000 bars) and then each change (candles.py).
 - Toolbar: link group, symbol box (search suggestions), bar size, trade (ungrouped trade
   windows take this symbol) and zoom at the right. A new chart is START_CELLS grid cells, where
   every button shows in full (1 char apart; the symbol box is symbolbox.symbol_px, sized for
@@ -16,10 +14,7 @@ Standalone (development): python3 -m kurumi_trade.widgets.chart [SYMBOL] [PERIOD
   PERIOD        1m (default), 15m, 1h, 1d, 1w
   VISIBLE_BARS  initial zoom; default: the narrowest zoom that still draws candle bodies
 """
-import asyncio
 import bisect
-import fcntl
-import math
 import sys
 import threading
 import time
@@ -30,11 +25,12 @@ from functools import lru_cache
 
 from decimal import Decimal
 
-from .. import dxlink, orders, ui
-from ..api import ApiError, access_token
+from .. import candles, orders, ui
+from ..api import ApiError, access_token, why
 from ..market import (NY, Calendar, future_hours, index_hours, load_holidays, price_decimals, resolve_symbol, symbol_kind,
                       tick_size)
-from .base import Link, data_dir, parse_args, setup_window
+from ..timing import LATE, PACE, Trouble, age
+from .base import Link, parse_args, setup_window, until_answered
 from .symbolbox import BOX_GAP, FULL_SYMBOL_CHARS, SymbolBox, symbol_px
 
 PERIODS = ["1m", "15m", "1h", "1d", "1w"]
@@ -50,7 +46,6 @@ PMIN = {"1m": 1, "15m": 15, "1h": 60, "1d": 1440, "1w": 10080}  # minutes per ba
 SYMBOL = CAL = DEC = TICK = None  # streamer symbol, its Calendar, tick decimals and size (None = by price)
 NAME = None  # the symbol shown and shared with the link group (instrument())
 PERIOD0, VIEW0 = "1m", None
-SESSION_DIR = None
 cur = None  # Series being shown
 link = None  # Link to the main session
 
@@ -73,15 +68,14 @@ def body_width(slot):
 # Tk 8.6 on macOS reports scroll in Cocoa "lines" (deltaX/deltaY), which already carry the
 # system scrolling speed + acceleration; Cocoa scrolls 10 pt per line, so this matches native apps.
 SCROLL_PT = 10.0  # chart points moved per unit of scroll delta
-FLUSH_EVERY = 2.0  # seconds between temp-file appends
-FIELDS = ["eventType", "eventSymbol", "time", "open", "high", "low", "close", "volume"]
-PROFILE = ["eventType", "eventSymbol", "tradingStatus"]  # HALTED: no trades isn't "no trades"
 
 lock = threading.Lock()
-state = {"dirty": True, "status": "connecting..."}
+state = {"dirty": True, "opening": 0, "busy": False}  # opening: symbols opened so far; busy: one is being looked up
 view = {"lvl": None,  # index into LEVELS; None = pick the level nearest VIEW0 bars
         "end": None}  # time of the right-most visible bar; None = follow the live edge
-net = {"loop": None, "ws": None, "seen": 0.0, "seen_ms": 0}  # the last message: monotonic s, epoch ms
+# the series shown: when it was asked for (s), up to when its bars are complete (ms: the feed's last
+# sign of life), why there is no more
+net = {"asked": 0.0, "seen": 0, "error": None}
 # halts of the symbol seen live (the feed's Profile tradingStatus HALTED): since: start (ms) of
 # the one going on; spans: [(start, end)] ms, never filled (a halt isn't "no trades")
 halt = {"since": None, "spans": []}
@@ -91,30 +85,22 @@ def halted(t, step):
     """The period [t, t + step) overlaps a halt seen live."""
     return any(a < t + step and t < b for a, b in halt["spans"]) or (
         halt["since"] is not None and t + step > halt["since"])
-STALL_S = 45  # no message from the feed for this long: don't extend bars to now
+
+
+def live():
+    """Whether the bars are current: the feed was heard from within LATE s."""
+    return age(net["seen"] / 1000) <= LATE
 
 
 class Series:
-    """One symbol + bar size: bars in memory + an append-only file in the session's shared temp
-    dir (later lines win). Charts showing the same series share the file; appends are locked."""
+    """One symbol + bar size: its bars, and flat ones where a session had no trades."""
 
     def __init__(self, period):
         self.period = period
-        self.sym = f"{SYMBOL}{{={period}}}"
-        # the feed echoes a period multiplier of 1 without the "1": SPY{=1m} -> SPY{=m}
-        self.syms = {self.sym, self.sym.replace("{=1", "{=")}
-        self.path = SESSION_DIR / "candles" / f"{SYMBOL.replace('/', '_').replace(':', '_')}_{period}.csv"
-        self.bars, self.times, self.pending = {}, [], set()
-        self.filled = set()  # times of flat fill bars (minutes with no trades); never saved
+        self.key = candles.name(SYMBOL, period)  # (as the session's messages name it)
+        self.bars, self.times = {}, []
+        self.filled = set()  # times of flat fill bars (minutes with no trades)
         self.step = PMIN[period] * 60_000 if PMIN[period] < 1440 else 0  # 0 = no filling
-        self.last_flush = time.monotonic()
-        if self.path.exists():  # retrieved earlier this session, by this or another chart
-            with open(self.path) as f:
-                fcntl.flock(f, fcntl.LOCK_SH)
-                lines = f.read().splitlines()
-            for line in lines:
-                t, *v = line.split(",")
-                self._put(int(t), tuple(map(float, v)))
 
     def _put(self, t, bar):
         """Insert/replace a real bar, then keep no-trade gaps filled around it."""
@@ -173,61 +159,37 @@ class Series:
         if CAL.kind == "index" and self.step and not CAL.in_session(t, PMIN[self.period]):
             return
         self._put(t, bar)
-        self.pending.add(t)
-
-    def flush(self, everything=False):
-        """Append changed bars; the in-progress last bar waits unless everything=True."""
-        last = self.times[-1] if self.times else None
-        ts = sorted(t for t in self.pending if everything or t != last)
-        if ts:
-            try:
-                self.path.parent.mkdir(exist_ok=True)
-                with open(self.path, "a") as f:
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                    f.writelines(f"{t},{','.join(repr(x) for x in self.bars[t])}\n" for t in ts)
-            except OSError:
-                pass  # session dir already removed (main session ended)
-            self.pending.difference_update(ts)
-        self.last_flush = time.monotonic()
 
 
-FUTURE_SLACK_MS = 120_000  # tolerated clock skew between this machine and the feed
+def show():
+    """Have the current series streamed (and no other)."""
+    net.update(asked=time.time(), seen=0, error=None)
+    link.want_candles([(SYMBOL, cur.period)])
 
 
-def valid(ev):
-    """Numeric OHLC, and not starting in the future: the feed sometimes sends a stray bar
-    stamped hours ahead (e.g. SNDK at the next evening session), which would sit at the
-    right edge forever."""
-    return isinstance(ev["time"], (int, float)) and all(
-        isinstance(ev[k], (int, float)) and not math.isnan(ev[k])
-        for k in ("open", "high", "low", "close")) and ev["time"] <= time.time() * 1000 + FUTURE_SLACK_MS
+def on_bars(m):
+    """The session's messages about the series shown (on the link's thread)."""
+    with lock:
+        if m["op"] == "bars":
+            if m["key"] == cur.key:
+                for t, *bar in m["bars"]:
+                    cur.update(t, tuple(bar))
+                state["dirty"] = True
+        elif (f := m["series"].get(cur.key)):
+            net["seen"], net["error"] = f["seen"], f["error"]
+            halt["since"], halt["spans"] = f["halt"][0], [tuple(x) for x in f["halt"][1]]
 
 
-async def subscribe(ws, s):
-    # fromTime=0 -> server returns its max (~8000 most recent bars);
-    # otherwise start at the last stored bar so it is refreshed and the gap filled.
-    from_ms = s.times[-1] if s.times else 0
-    state["status"] = f"loading {s.period}"
-    state["dirty"] = True
-    await dxlink.subscribe(ws, [{"type": "Candle", "symbol": s.sym, "fromTime": from_ms},
-                                {"type": "Profile", "symbol": SYMBOL}])
-
-
-async def switch(period):
+def switch(period):
     global cur
     if period == cur.period:
         return
     print(f"switch {cur.period} -> {period}", flush=True)
     with lock:
-        cur.flush(everything=True)
         cur = Series(period)
         view["lvl"], view["end"] = None, None
         state["dirty"] = True
-    if net["ws"] is not None:
-        try:
-            await subscribe(net["ws"], cur)
-        except Exception:
-            pass  # reconnect loop will subscribe the current series
+        show()
 
 
 def to_tick(p):
@@ -261,82 +223,35 @@ def instrument(raw, current=None):
     return sym, Calendar(kind, load_holidays(access), hours), dec, tick, name
 
 
-async def switch_symbol(raw):
-    """Resolve a typed/picked symbol off the event loop, then swap the series and resubscribe."""
-    global SYMBOL, CAL, DEC, TICK, NAME, cur
-    state["status"] = f"opening {raw}..."
-    state["dirty"] = True
-    try:
-        sym, cal, dec, tick, name = await asyncio.to_thread(instrument, raw, SYMBOL)
-    except (LookupError, ApiError, OSError) as e:
-        print(f"symbol {raw!r} not found ({e})", flush=True)
-        state["status"], state["error"] = "live", (e.reasons() if isinstance(e, ApiError) else str(e)) or "not found"
-        return
-    if sym is None:  # already showing it
-        state["status"], state["error"] = "live", "same"
-        return
-    print(f"symbol {SYMBOL} -> {sym} ({cal.kind})", flush=True)
-    with lock:
-        cur.flush(everything=True)
-        SYMBOL, CAL, DEC, TICK, NAME = sym, cal, dec, tick, name
-        halt["since"], halt["spans"] = None, []
-        cur = Series(cur.period)
-        view["lvl"], view["end"] = None, None
-        state["dirty"] = True
-    if net["ws"] is not None:
-        try:
-            await subscribe(net["ws"], cur)
-        except Exception:
-            pass  # reconnect loop will subscribe the current series
+def open_symbol(raw):
+    """Look up a typed / picked symbol (on a thread of its own), then show it; the last one asked
+    for counts."""
+    state["opening"] = gen = state["opening"] + 1
+    state["busy"] = state["dirty"] = True
 
-
-async def stream():
-    net["loop"] = asyncio.get_running_loop()
-    fields = {"Candle": FIELDS, "Profile": PROFILE}
-    while True:
+    def work():
+        global SYMBOL, CAL, DEC, TICK, NAME, cur
+        got = error = None
         try:
-            async with dxlink.connect(access_token(), fields) as ws:
-                net["ws"] = ws
-                await subscribe(ws, cur)  # on reconnect this only fills the gap
-                last_ka = time.monotonic()
-                while True:
-                    try:
-                        m = await dxlink.recv(ws, 20)
-                    except asyncio.TimeoutError:
-                        m = {}
-                    else:
-                        # any message, keepalives too: the feed is alive, its data complete up to now
-                        net["seen"], net["seen_ms"] = time.monotonic(), int(time.time() * 1000)
-                    if time.monotonic() - last_ka > 20:
-                        await dxlink.keepalive(ws)
-                        last_ka = time.monotonic()
-                    if m.get("type") != "FEED_DATA":
-                        continue
-                    with lock:
-                        s, got = cur, False
-                        for ev in dxlink.decode(m["data"], fields):
-                            if ev["eventType"] == "Profile":
-                                if ev["eventSymbol"] == SYMBOL:
-                                    on, since = ev.get("tradingStatus") == "HALTED", halt["since"]
-                                    if on and since is None:
-                                        halt["since"] = net["seen_ms"]
-                                    elif not on and since is not None:
-                                        halt["spans"].append((since, net["seen_ms"]))
-                                        halt["since"] = None
-                                continue
-                            if ev["eventSymbol"] in s.syms and valid(ev):
-                                v = ev["volume"] if isinstance(ev["volume"], (int, float)) \
-                                    and not math.isnan(ev["volume"]) else 0.0
-                                s.update(int(ev["time"]), (ev["open"], ev["high"], ev["low"], ev["close"], v))
-                                got = True
-                        if got:
-                            state["status"], state["dirty"] = "live", True
-                        if time.monotonic() - s.last_flush > FLUSH_EVERY:
-                            s.flush()
-        except Exception as e:  # reconnect on any failure
-            net["ws"] = None
-            state["status"], state["dirty"] = f"reconnecting ({type(e).__name__})", True
-            await asyncio.sleep(3)
+            got = until_answered(lambda: instrument(raw, SYMBOL), lambda: gen == state["opening"],
+                                 "symbol", f"opening {raw}")
+        except (LookupError, ApiError) as e:
+            print(f"symbol {raw!r} not found ({e})", flush=True)
+            error = (why(e) if isinstance(e, ApiError) else str(e)) or "not found"
+        with lock:
+            if gen != state["opening"]:  # (another one picked meanwhile)
+                return
+            state["busy"], state["dirty"] = False, True
+            if error or got[0] is None:
+                state["error"] = error or "same"  # (same: already showing it)
+                return
+            print(f"symbol {SYMBOL} -> {got[0]} ({got[1].kind})", flush=True)
+            SYMBOL, CAL, DEC, TICK, NAME = got
+            halt["since"], halt["spans"] = None, []
+            cur = Series(cur.period)
+            view["lvl"], view["end"] = None, None
+            show()
+    threading.Thread(target=work, daemon=True).start()
 
 
 # ---------- time-axis labels: calendar-aligned, minutes always multiples of 10 ----------
@@ -421,6 +336,8 @@ class Chart:
 
     def __init__(self, root, group=None):
         self.root = root
+        self.was_live, self.hol_err = False, Trouble()  # (tick(); keep_holidays())
+        threading.Thread(target=self.keep_holidays, daemon=True).start()
         self.font = ui.pick_font(12)
         root.configure(bg=self.BG)
         bar = tk.Frame(root, bg=self.BG)
@@ -437,7 +354,7 @@ class Chart:
         self.set_axis(AXIS_CHARS)
         self.bar = bar
         # at the right: bar sizes | trade (a trade window takes this chart's symbol: the group's,
-        # else an ungrouped one, else a new one beside the chart) | zoom
+        # else the ungrouped ones; none: nothing opens) | zoom
         self.row = ui.ButtonRow(bar, self.font, [
             [(p, lambda p=p: (self.pvar.set(p), self.on_period()), None) for p in PERIODS],
             [("trade", self.trade, BAR_MIN)],
@@ -506,13 +423,11 @@ class Chart:
         return "  ".join(ui.clip(f, n).ljust(n) for f, n in zip(fields, widths)).rstrip()
 
     def pick_symbol(self, sym):
-        if net["loop"]:
-            asyncio.run_coroutine_threadsafe(switch_symbol(sym), net["loop"])
+        open_symbol(sym)
 
     # ---- controls ----
     def on_period(self):
-        if net["loop"]:
-            asyncio.run_coroutine_threadsafe(switch(self.pvar.get()), net["loop"])  # (not saved)
+        switch(self.pvar.get())  # (not saved)
 
     # ---- main session ----
     def set_group(self, group):
@@ -531,14 +446,12 @@ class Chart:
         if m.get("period") in PERIODS and m["period"] != self.pvar.get():
             self.pvar.set(m["period"])
             self.on_period()
-        if m.get("symbol") and net["loop"]:
+        if m.get("symbol"):
             self.box.pending(m["symbol"])
-            asyncio.run_coroutine_threadsafe(switch_symbol(m["symbol"]), net["loop"])
+            open_symbol(m["symbol"])
         return True
 
     def close(self):
-        with lock:
-            cur.flush(everything=True)
         self.root.destroy()
 
     def plot_w(self):
@@ -597,6 +510,20 @@ class Chart:
             view["end"] = None if end >= nall else cur.times[end - 1]  # None = follow live
         self.draw()  # redraw now, not on the next tick, so scrolling feels smooth
 
+    def keep_holidays(self):
+        """Keep the holiday lists current (thread; api.Reads asks tastytrade only once they are old)."""
+        while True:
+            time.sleep(PACE)
+            try:
+                days = load_holidays(access_token())
+                self.hol_err.set(None)
+            except Exception as e:  # (the last ones stand)
+                self.hol_err.set(why(e))
+                continue
+            if CAL.set_holidays(days):
+                is_extended.cache_clear()
+                state["dirty"] = True
+
     def update_buttons(self):
         with lock:
             nall = len(cur.times)
@@ -618,10 +545,12 @@ class Chart:
             if not self.on_session(m):
                 return  # window closed
         self.root.after(100, self.tick)  # redraw at most 10x/sec; rescheduled first so an error can't stop it
-        st = state["status"]  # health: the feed connecting / reconnecting / loading, or silent
-        link.health("feed", None if st == "live" else f"feed: {st}")
-        silent = st == "live" and net["seen"] and time.monotonic() - net["seen"] > STALL_S
-        link.health("stall", f"feed: no messages for over {STALL_S} s" if silent else None)
+        on = live()
+        late = not on and age(net["asked"]) > LATE
+        link.health("feed", f"feed: {net['error'] or f'no answer for {LATE:g} s'}" if late else None)
+        link.health("holidays", f"holidays: {self.hol_err.text()}" if self.hol_err.text() else None)
+        if on != self.was_live:
+            self.was_live, state["dirty"] = on, True
         if self.title != NAME:  # window title + symbol box follow the current symbol
             self.title = NAME
             self.root.title(orders.option_label(NAME) or NAME)
@@ -637,9 +566,9 @@ class Chart:
         # dropped or stalled feed isn't "no trades")
         # (up to the feed's last message, not the clock: past it nothing says there were no trades;
         # a halted symbol isn't trading, so its minutes stay gaps)
-        if state["status"] == "live" and time.monotonic() - net["seen"] < STALL_S and cur:
+        if on:
             with lock:
-                if cur.fill_to(net["seen_ms"]):
+                if cur.fill_to(net["seen"]):
                     state["dirty"] = True
         link.health("hours", None if CAL.known else f"{NAME}: trading hours unknown, no fill bars")
         if state["dirty"]:
@@ -712,9 +641,11 @@ class Chart:
             sl = [(t, s.bars[t]) for t in s.times[idx0:idx1]]
             last = (s.times[-1], s.bars[s.times[-1]]) if nall else None
             period = s.period
-        # progress (connecting, loading, reconnecting) as a word; the details are on the board
-        status = "" if state["status"] == "live" else f"   [{state['status'].split(' (')[0]}]"
-        live = state["status"] == "live" and not (net["seen"] and time.monotonic() - net["seen"] > STALL_S)
+        # progress as a word; the details are on the board
+        on = live()
+        word = ("opening" if state["busy"] else "reconnecting" if sl and not on else "" if sl else
+                "connecting" if not on and age(net["asked"]) > LATE else "loading")
+        status = f"   [{word}]" if word else ""
         if not sl:
             self.geo = None
             self.text(self.PAD_L, 8, anchor="nw", fill=self.FG, text=status.strip())
@@ -780,7 +711,7 @@ class Chart:
         self.draw_time_labels(cands, step, w, h, period)
 
         _, (o, hh, ll, c, v) = last  # live last bar, even when paged back
-        col = self.bar_color(o, c) if live else self.DIM  # feed down / silent: the price isn't current
+        col = self.bar_color(o, c) if on else self.DIM  # feed down / silent: the price isn't current
         fields = [f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"]
         self.text(self.PAD_L, 8, anchor="nw", fill=col,
                   text=self.ohlcv(fields + ([status.strip()] if status else []), w))
@@ -867,7 +798,7 @@ class Chart:
 
 
 def main():
-    global SYMBOL, CAL, DEC, TICK, NAME, PERIOD0, VIEW0, SESSION_DIR, cur, link
+    global SYMBOL, CAL, DEC, TICK, NAME, PERIOD0, VIEW0, cur, link
 
     def standalone_args(p):
         p.add_argument("symbol", nargs="?", default="SPY")
@@ -877,15 +808,15 @@ def main():
     st = a.state if wid is not None else {"symbol": a.symbol, "period": a.period}
     PERIOD0 = DEFAULT_PERIOD if wid is not None else st["period"]  # (a saved bar size is ignored)
     VIEW0 = a.bars if wid is None else None
+    link = Link(wid, on_bars=on_bars)
+    raw = st.get("symbol") or "SPY"
     try:
-        SYMBOL, CAL, DEC, TICK, NAME = instrument(st.get("symbol") or "SPY")
-    except (LookupError, ApiError, OSError) as e:
+        SYMBOL, CAL, DEC, TICK, NAME = until_answered(lambda: instrument(raw), key="symbol", what=f"opening {raw}")
+    except (LookupError, ApiError) as e:
         sys.exit(f"chart: {e}")
     print(f"chart {SYMBOL}: {CAL.kind} sessions", flush=True)
-    SESSION_DIR = data_dir()
-    link = Link(wid)
     cur = Series(PERIOD0)
-    threading.Thread(target=lambda: asyncio.run(stream()), daemon=True).start()
+    show()
     root = tk.Tk()
     root.title(orders.option_label(NAME) or NAME)  # the window's title: just the symbol (options in words)
     setup_window(root, link, st.get("geometry") or default_size(root))

@@ -16,13 +16,13 @@ import tkinter.font as tkfont
 
 from .. import market, ui
 from ..ui import clip
-from ..api import ApiError, access_token, request
+from ..api import ApiError, access_token, request, why
+from ..timing import LATE, age
 from .base import Link
 
 
 FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6
                         # 261211C6040"), in full (trade's value boxes)
-SEARCH_WAIT = 10.0      # s a symbol search may take before the box says it failed
 SYMBOL_CHARS = 17       # a box's width in chars before its pixels are set
 BOX_GAP = (2, 1)        # chars between a box and the outline of the button next to it: wanted, cramped (ui.ButtonRow.box_gap)
 _widths = {}
@@ -277,23 +277,23 @@ class SymbolBox:
                                                 access_token())["data"]["items"])
                 items = futures_listed(q, items)
             except ApiError as e:
-                items = e.reasons() if hasattr(e, "reasons") else str(e)
+                items = why(e)
             except Exception as e:  # any failure says so (a dead thread left the box waiting, silent)
-                items = f"{type(e).__name__}: {e}"
+                items = why(e)
             if seq == self.seq:  # (a search given up on, or replaced: dropped)
                 self.new = (seq, items)  # items: a list, or why the search failed (text)
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(50, self._check, seq, time.monotonic() + SEARCH_WAIT)
+        self.root.after(50, self._check, seq, time.time())
 
-    def _check(self, seq, until):
+    def _check(self, seq, t0):
         if seq != self.seq:
             return
-        if self.new is None and time.monotonic() < until:
-            self.root.after(50, self._check, seq, until)
+        if self.new is None and age(t0) <= LATE:
+            self.root.after(50, self._check, seq, t0)
             return
-        if self.new is None:  # no answer in SEARCH_WAIT: say so; a late one is dropped
+        if self.new is None:  # no answer in LATE s: say so; a late one is dropped
             self.seq += 1
-            got, items = self.seq, f"no answer in {SEARCH_WAIT:g} s"
+            got, items = self.seq, f"no answer in {LATE:g} s"
         else:
             (got, items), self.new = self.new, None
         if Link.current:  # the search service being down is a problem until a search works

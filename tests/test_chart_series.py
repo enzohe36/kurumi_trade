@@ -5,7 +5,7 @@ from test_market import HOL, ms
 
 
 def series(tmp_path, kind="equity"):
-    chart.SYMBOL, chart.CAL, chart.SESSION_DIR = "SPY", Calendar(kind, HOL), tmp_path
+    chart.SYMBOL, chart.CAL = "SPY", Calendar(kind, HOL)
     return chart.Series("1m")
 
 
@@ -25,13 +25,21 @@ def test_no_fill_across_weekend(tmp_path):
     assert len(s.times) == 2
 
 
-def test_file_shared_between_charts(tmp_path):
-    a = series(tmp_path)
-    a.update(ms(2026, 12, 7, 9, 30), (1, 2, 0.5, 1.5, 10))
-    a.update(ms(2026, 12, 7, 9, 31), (1.5, 2, 1, 1.8, 5))
-    a.flush(everything=True)
-    b = chart.Series("1m")  # another chart on the same series reads the stored bars
-    assert b.bars == a.bars
+def test_the_sessions_messages_make_the_series(monkeypatch):
+    import time
+    monkeypatch.setattr(chart, "cur", series(None))
+    t = ms(2026, 12, 7, 9, 30)
+    chart.on_bars({"op": "bars", "key": "SPY{=1m}", "reset": True, "bars": [[t, 1, 2, 0.5, 1.5, 10], [t + 60_000, 1.5, 2, 1, 1.8, 5]]})
+    chart.on_bars({"op": "bars", "key": "QQQ{=1m}", "reset": True, "bars": [[t + 120_000, 9, 9, 9, 9, 9]]})  # (the one before)
+    assert chart.cur.bars == {t: (1, 2, 0.5, 1.5, 10), t + 60_000: (1.5, 2, 1, 1.8, 5)}
+    try:
+        now = int(time.time() * 1000)
+        chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now, "error": None, "halt": [t, [[1, 2]]]}}})
+        assert chart.live() and chart.halt == {"since": t, "spans": [(1, 2)]}
+        chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now - 2100, "error": "lost", "halt": [None, []]}}})
+        assert not chart.live() and chart.net["error"] == "lost"
+    finally:
+        chart.halt["since"], chart.halt["spans"] = None, []
 
 
 def test_body_width_keeps_gap():
@@ -55,8 +63,7 @@ def test_no_fill_to_now_when_closed_or_not_traded(tmp_path):
     s.update(ms(2026, 12, 4, 19, 58), (1, 1, 1, 1, 1))  # Friday 19:58
     assert not s.fill_to(ms(2026, 12, 5, 10, 0))         # Saturday: closed
     assert not s.fill_to(ms(2026, 12, 4, 20, 30))         # Friday after the close
-    t = series(tmp_path / "x")
-    (tmp_path / "x").mkdir()
+    t = series(tmp_path)
     t.update(ms(2026, 12, 7, 19, 50), (1, 1, 1, 1, 1))  # Monday 19:50, the session ending 20:00
     assert not t.fill_to(ms(2026, 12, 7, 20, 30))        # Tuesday's session: no trade in it yet
 

@@ -46,19 +46,10 @@ def test_list_name_is_escaped():
     assert W.wl_path("my list/1") == "/watchlists/my%20list%2F1"
 
 
-def test_future_roots_and_front_relookup(monkeypatch):
+def test_future_roots():
     assert orders.future_root("/NNQZ6") == "/NNQ" and orders.future_root("/6EZ26") == "/6E"
     assert orders.is_future_root("/ZN") and not orders.is_future_root("/ZNZ6")
     assert not orders.is_future_root("SPY") and not orders.is_future_root("./ESZ6 EW2Z6 261211C6040")
-    looked = []
-    monkeypatch.setattr(orders, "_fronts", {})
-    monkeypatch.setattr(orders, "instrument", lambda s: looked.append(s) or orders.Instrument("Future", "/NNQZ6"))
-    t = [1000.0]
-    monkeypatch.setattr(orders.time, "monotonic", lambda: t[0])
-    assert orders.front("/nnq").symbol == "/NNQZ6" and orders.front("/NNQ") and looked == ["/NNQ"]
-    t[0] += orders.FRONT_TTL  # a roll can show: looked up again
-    orders.front("/NNQ")
-    assert looked == ["/NNQ", "/NNQ"]
 
 
 def test_prices_keep_their_own_tick_decimals():

@@ -16,20 +16,23 @@ from earlier days). Working orders first, then finished ones; newest first withi
 - Header row, then a row per order: symbol, qty (signed: +5 buys, -5 sells; filled/quantity
   while partly filled, +2/5), type (lmt, mkt, stp, stl, mid; TYPE_CODE), price, no time in
   force, status (header "stat"; abbreviated: live, fill, cxl, rej, ...; STATUS_LABEL); x cancels a working
-  order. Numbers (qty, price) right-aligned, words left.
+  order, and is grayed out (dim, no click) while that order can't be cancelled: a cancel already
+  sent (status pend), or one the broker refuses (an order stuck In Flight at tastytrade). A
+  finished order has no x. Numbers (qty, price) right-aligned, words left.
   Price, numbers only: a finished order with fills, its average fill (the status says fill);
   else the order's price: limit (lmt, stl), stop trigger (stp), auto mid's working limit
   (blank until priced), blank for market. Every price is on the nearest tick of its
   instrument (stocks: cents, 0.0001 below $1; futures and options: their tick, which the
   session attaches, orders.with_ticks).
-- An auto-mid run is one row (its API orders merged by the session); x on it stops the run.
+- An auto-mid run is one row (its API orders merged by the session); x on it stops the run. A run
+  that stopped with its order still working at the broker keeps that order's own status (sent,
+  live) in the row until it is done, not the run's: it can still fill.
 - Nothing to show: dim "no orders" where the rows would be.
 - Columns: DEFAULT_CHARS in a new window; a wider one widens them by the table rules
   (ui.columns: gaps, price, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX).
   x after the last column, a gap apart; what's left over is at the right edge. Text longer than its column ends in "…". Trackpad scrolls.
 
-The list comes from the main session ({"op": "orders"} pushes); standalone shows nothing.
-Standalone (development): python3 -m kurumi_trade.widgets.orders
+The list comes from the main session ({"op": "orders"} pushes).
 """
 import re
 import tkinter as tk
@@ -39,7 +42,7 @@ from decimal import Decimal
 from .. import ui
 from ..ui import clip
 from ..orders import BRACKET, DONE, TYPE_CODE, Instrument, future_root, is_future_root, short_symbol, show_price
-from .base import Link, parse_args, setup_window
+from .base import Link, need_session, parse_args, setup_window
 from .symbolbox import FULL_SYMBOL_CHARS, SymbolBox, default_px
 from .trade import DEFAULT_COLS, DEFAULT_ROWS
 
@@ -141,6 +144,7 @@ class Orders:
         self.root, self.font = root, ui.pick_font(12)
         root.configure(bg=ui.BG)
         self.items, self.cancelling = [], set()
+        self.stale = False  # they are old: dim
         fnt = tkfont.Font(font=self.font)
         self.cw, self.rh = fnt.measure("0"), fnt.metrics("linespace") + 4  # char width, row height
         self.filter = ""  # the symbol box's pick: only its orders ("": every order)
@@ -239,7 +243,7 @@ class Orders:
             ym, tag = y + self.rh / 2, f"row{k}"
             # a button-like row (the x keeps its own click): clicking it trades its symbol
             rect = cv.create_rectangle(0, y, w, y + self.rh, fill=ui.BG, outline="", tags=tag)
-            x, fg = PAD, STATUS_FG.get(o["status"], ui.FG)
+            x, fg = PAD, ui.DIM if self.stale else STATUS_FG.get(o["status"], ui.FG)  # (old: the board says why)
             for i, (text, cw) in enumerate(zip(r, widths)):
                 right = i in RIGHT
                 cv.create_text(x + cw * self.cw if right else x, ym, text=clip(text, cw),
@@ -248,12 +252,15 @@ class Orders:
             sym = short_symbol(o["symbol"])  # (options in their link form)
             ui.clickable_row(cv, tag, rect, o["order_id"], self, lambda o=o, s=sym: self.trade(s, form_of(o, self.items)),
                              carry=(self.carry, sym))
+            live = o["status"] not in DONE  # x: after the last column, a gap apart (any rest: right of it)
             if o["cancellable"] and o["order_id"] not in self.cancelling:
                 xt = f"x{k}"
-                cv.create_text(x + self.cw, ym, text="x", anchor="e", font=self.font, fill=ui.DN, tags=xt)  # after the last column, a gap apart (any rest: right of it)
+                cv.create_text(x + self.cw, ym, text="x", anchor="e", font=self.font, fill=ui.DN, tags=xt)
                 cv.tag_bind(xt, "<Button-1>", lambda e, i=o["order_id"]: self.cancel(i))
                 cv.tag_bind(xt, "<Enter>", lambda e, t=xt: cv.itemconfigure(t, fill=ui.HI))
                 cv.tag_bind(xt, "<Leave>", lambda e, t=xt: cv.itemconfigure(t, fill=ui.DN))
+            elif live:  # working, but no cancel to be had: grayed out, no click (a finished order: none)
+                cv.create_text(x + self.cw, ym, text="x", anchor="e", font=self.font, fill=ui.DIM)
 
     def flash(self, text):
         """A failed action: the reason over the top of the list until the next click / key."""
@@ -275,7 +282,7 @@ class Orders:
             self.root.destroy()
             return False
         if op == "orders":
-            self.items = m["orders"]
+            self.items, self.stale = m["orders"], not m.get("ok", True)
             self.draw()
         elif op == "set" and "group" in m:  # (a symbol from the group: the filter stays the user's)
             self.set_group(m["group"])
@@ -291,7 +298,8 @@ class Orders:
 def main():
     global link
     wid, a = parse_args(lambda p: None)
-    st = a.state if wid is not None else {}
+    need_session(wid)
+    st = a.state
     link = Link(wid, want=["orders"])
     root = tk.Tk()
     root.title("orders")

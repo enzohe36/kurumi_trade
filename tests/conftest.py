@@ -15,6 +15,9 @@ def no_network(monkeypatch):
         tried.append(getattr(req, "full_url", req))
         raise OSError("tests are offline")
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    from kurumi_trade import api, orders
+    monkeypatch.setattr(api, "ask", None)  # (a window's Link sets it)
+    orders.clear_caches()
     yield
     assert not tried, f"a test reached the network: {tried}"
 

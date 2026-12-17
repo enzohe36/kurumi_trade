@@ -218,16 +218,14 @@ def test_problems_board_lines(tmp_path, monkeypatch):
     t0 = s.widgets[a].started
     s.handle(None, {"op": "alive", "id": a})
     s.handle(None, {"op": "health", "id": a, "problems": {"feed": "feed: reconnecting (OSError)"}})
-    assert s.problems(t0 + 1) == []                       # brief problems don't show
-    assert [line[9:] for line in s.problems(t0 + 12)] == ["chart #1 SPY: feed: reconnecting (OSError)"]
-    s.problems(t0 + 16)                                   # trade: no hello for 15 s -> noticed
-    lines = [line[9:] for line in s.problems(t0 + 30)]    # ... and shown 10 s later
+    assert [line[9:] for line in s.problems(t0 + 1)] == ["chart #1 SPY: feed: reconnecting (OSError)"]
+    lines = [line[9:] for line in s.problems(t0 + 16)]    # trade: no hello for 15 s
     assert "trade #2 F: not started" in lines
     assert "chart #1 SPY: not responding" in [line[9:] for line in s.problems(t0 + 60)]
     s.handle(None, {"op": "alive", "id": a})
     s.handle(None, {"op": "health", "id": a, "problems": {}})   # fixed: gone at once
     import time as _t
-    assert not any("chart #1" in line for line in s.problems(_t.monotonic()))
+    assert not any("chart #1" in line for line in s.problems(_t.time()))
 
 
 def test_order_feed_error_on_board(tmp_path, monkeypatch):
@@ -235,12 +233,13 @@ def test_order_feed_error_on_board(tmp_path, monkeypatch):
     wid = s.open("orders")
     s.handle(FakeConn(), {"op": "hello", "id": wid, "want": ["orders"]})
     s.feed.fetch = lambda: (_ for _ in ()).throw(OSError("network down"))
-    s.feed.refresh()
     import time as _t
-    now = _t.monotonic()
+    now = _t.time()
     s.handle(None, {"op": "alive", "id": wid})
-    s.problems(now)
-    assert any("orders feed: OSError: network down" in line for line in s.problems(now + 11))
+    s.account.jobs["orders"].step()
+    assert not any("orders:" in line for line in s.problems(now))  # (one failed read: not late yet)
+    s.account.jobs["orders"].first -= 3
+    assert any("orders: OSError: network down" in line for line in s.problems(now))
 
 
 def test_trade_symbol_carries_the_form(tmp_path, monkeypatch):
@@ -302,7 +301,7 @@ def test_a_grouped_orders_row_syncs_its_group_and_fills_the_ungrouped_trades(tmp
     assert conns[orders_].sent == []
 
 
-def test_chart_trade_button_group_then_ungrouped_then_opens_beside(tmp_path, monkeypatch):
+def test_chart_trade_button_group_then_ungrouped_then_nothing(tmp_path, monkeypatch):
     s, spawned = make(tmp_path, monkeypatch)
     ch1, ch2, trade1, free = s.open("chart", group=1), s.open("chart", group=2), s.open("trade", group=1), s.open("trade")
     conns = {i: connect(s, i) for i in (ch1, ch2, trade1, free)}
@@ -314,16 +313,12 @@ def test_chart_trade_button_group_then_ungrouped_then_opens_beside(tmp_path, mon
     # group 2 has none: every ungrouped trade window
     assert s.handle(None, {**trade, "id": ch2, "symbol": "F"})["ids"] == [free]
     assert conns[free].sent[-1] == {"op": "set", "symbol": "F", "reset": True}
-    # no ungrouped one either: a new ungrouped one beside the chart (not saved with the layout)
+    # no ungrouped one either: nothing opens, locked or not
     s.widgets.pop(free)
-    r = s.handle(None, {**trade, "id": ch2, "symbol": "SPY"})
-    new = s.widgets[r["ids"][0]]
-    assert new.kind == "trade" and new.state["group"] is None and new.state["symbol"] == "SPY"
-    assert '"beside": "490x400+100+50"' in spawned[-1][1][3] and "beside" not in new.state
-    assert s.handle(None, {**trade, "id": ch2, "symbol": "QQQ"})["ids"] == []  # still starting: no second
+    n = len(spawned)
+    assert s.handle(None, {**trade, "id": ch2, "symbol": "SPY"})["ids"] == [] and len(spawned) == n
     s.handle(None, {"op": "lock", "locked": True})
-    s.widgets.pop(r["ids"][0])
-    assert not s.handle(None, {**trade, "id": ch2, "symbol": "F"})["ok"]  # locked: nothing opens
+    assert s.handle(None, {**trade, "id": ch2, "symbol": "F"}) == {"ok": True, "ids": []}
 
 
 def test_ungrouped_widgets_dont_sync(tmp_path, monkeypatch):
@@ -417,24 +412,114 @@ def test_user_opened_widgets_come_to_the_front_restored_ones_dont(tmp_path, monk
     assert "--front" in spawned[0][1] and "--front" not in spawned[1][1]
 
 
-def test_unanswered_order_request_is_a_problem_until_orders_load(tmp_path, monkeypatch):
+def test_an_order_without_an_answer_is_an_error_until_its_outcome_is_known(tmp_path, monkeypatch):
+    import threading
+    import time
     import pytest
+    from kurumi_trade import orders
     from kurumi_trade.api import ApiError
     s, _ = make(tmp_path, monkeypatch)
-    monkeypatch.setattr(session, "UNSURE_S", 0)
-    monkeypatch.setattr(session.threading, "Thread", lambda target, daemon: type("T", (), {"start": lambda self: None})())
-    # a rejection (4xx) is an answer: raised, no problem
-    with pytest.raises(ApiError):
-        s.unanswered(lambda: (_ for _ in ()).throw(ApiError(422, "rejected")), "unsure")
+    monkeypatch.setattr(session, "LATE", 0.1)
+    monkeypatch.setattr(orders, "LATE", 0.1)
+    monkeypatch.setattr(orders, "PACE", 0.05)
+
+    def fail(e):
+        def send():
+            raise e
+        return send
+
+    def until(cond):
+        end = time.time() + 3
+        while not cond() and time.time() < end:
+            time.sleep(0.01)
+        assert cond()
+
+    def start(send, find):
+        out = []
+
+        def go():
+            try:
+                out.append(s.tracked(send, find, "buy 1 F"))
+            except Exception as e:
+                out.append(e)
+        threading.Thread(target=go, daemon=True).start()
+        return out
+    with pytest.raises(ApiError):  # a rejection is an answer
+        s.tracked(fail(ApiError(422, "rejected")), lambda: pytest.fail("looked for"), "buy 1 F")
     assert s.unsure == {}
-    # no answer (network / 5xx): shown at once (no grace), the error still raised
-    for err in (OSError("timed out"), ApiError(502, "Bad Gateway")):
-        with pytest.raises(type(err)):
-            s.unanswered(lambda e=err: (_ for _ in ()).throw(e), "order buy 1 F: no answer")
-    assert len(s.unsure) == 2
-    assert [line.split(" ", 1)[1] for line in s.problems()] == ["order buy 1 F: no answer"] * 2
-    s.unsure.clear()  # (settle() removes them once the orders have loaded)
-    assert s.problems() == []
+    held = []
+    out = start(fail(OSError("timed out")), lambda: held[0] if held else None)  # no answer
+    until(lambda: s.problems())
+    assert "sent, outcome unknown: buy 1 F" in s.problems()[0] and s.wants("orders") and not out
+    assert s.account.jobs["orders"].asked  # looked for in the orders list
+    held.append({"id": 5})  # it shows up there: known
+    until(lambda: out)
+    assert out == [{"id": 5}] and s.problems() == []
+    out = start(fail(ApiError(502, "Bad Gateway")), lambda: None)
+    until(lambda: s.problems())
+    s.feed.ok_at = time.time() + 10  # the orders list has been read since
+    until(lambda: "not in the orders list so far" in s.problems()[0])
+    line = s.problems()[0]
+    assert not out  # goes on looking, however long it takes
+    s.dismiss(s.unsure_lines[line])
+    until(lambda: out)
+    assert isinstance(out[0], orders.Unknown) and s.problems() == [] and s.dismissed == set()
+
+
+def test_an_order_whose_checks_took_too_long_isnt_sent(tmp_path, monkeypatch, lookups):
+    import time
+    from kurumi_trade import orders
+    s, _ = make(tmp_path, monkeypatch)
+    placed = []
+    monkeypatch.setattr(orders, "place", lambda body: placed.append(body) or {"order": {"id": 1, "status": "Routed", "legs": []}})
+    monkeypatch.setattr(orders, "position", lambda inst: (__import__("decimal").Decimal(0), None))
+    msg = {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Limit", "price": "1.00", "tif": "Day"}
+    r = s.handle(None, dict(msg))
+    assert r["ok"] and len(placed) == 1 and orders.tag_of(placed[0])
+    s.handle(None, dict(msg))
+    assert orders.tag_of(placed[1]) != orders.tag_of(placed[0])  # each order its own
+    monkeypatch.setattr(session, "LATE", 0.05)
+    real = orders.instrument
+    monkeypatch.setattr(orders, "instrument", lambda sym: time.sleep(0.1) or real(sym))
+    r = s.handle(None, dict(msg))
+    assert not r["ok"] and "not sent" in r["error"] and len(placed) == 2
+
+
+def test_a_windows_request_goes_through_the_session(tmp_path, monkeypatch):
+    import json
+    import time
+    from kurumi_trade import api
+    s, _ = make(tmp_path, monkeypatch)
+    calls = []
+
+    def http(method, path, token=None, form=None, body=None, timeout=None):
+        calls.append((method, path))
+        if path.endswith("/XX"):
+            raise api.ApiError(404, "no such", '{"error": {"message": "no such symbol"}}')
+        return b'{"data": {"a": 1}}'
+    monkeypatch.setattr(api, "_http", http)
+    monkeypatch.setattr(api, "access_token", lambda: "t")
+    monkeypatch.setattr(session, "access_token", lambda: "t")
+
+    class Conn(FakeConn):
+        def send_data(self, m, raw): self.sent.append({**m, "data": json.loads(raw)})
+
+    def ask(**k):
+        c = Conn()
+        assert s.handle(c, {"op": "fetch", "ref": 3, **k}) is None
+        end = time.time() + 2
+        while not c.sent and time.time() < end:
+            time.sleep(0.005)
+        return c.sent[0]
+    for _ in range(2):  # two windows: one request
+        r = ask(method="GET", path="/instruments/equities/F")
+        assert (r["op"], r["ref"], r["ok"], r["data"]) == ("reply", 3, True, {"data": {"a": 1}})
+    assert calls == [("GET", "/instruments/equities/F")]
+    r = ask(method="GET", path="/instruments/equities/XX")
+    assert not r["ok"] and r["status"] == 404 and r["error"] == "no such symbol"
+    assert ask(method="POST", path="/accounts/x/orders/dry-run", body={})["ok"]
+    n = len(calls)
+    assert not ask(method="POST", path="/accounts/x/orders", body={})["ok"] and len(calls) == n  # no orders this way
 
 
 def test_rows_also_update_every_ungrouped_trade_window(tmp_path, monkeypatch):
@@ -455,12 +540,12 @@ def test_rows_also_update_every_ungrouped_trade_window(tmp_path, monkeypatch):
         c.sent.clear()
     r = s.handle(None, {**row, "id": wl, "symbol": "SPY"})
     assert sorted(r["ids"]) == sorted([free1, free2]) and conns[trade1].sent == conns[chart1].sent == []
-    # none ungrouped: one opens beside the clicked widget, even though group 1 has one
+    # none ungrouped: nothing opens (only the group's), even though group 1 has one
     s.widgets.pop(free1), s.widgets.pop(free2)
-    s.on_state(pf1, {"geometry": "300x400+0+0"})
+    for c in conns.values():
+        c.sent.clear()
     r = s.handle(None, {**row, "id": pf1, "symbol": "QQQ"})
-    new = s.widgets[r["ids"][-1]]
-    assert new.kind == "trade" and new.state["group"] is None and len(spawned) == 7
+    assert sorted(r["ids"]) == sorted([chart1, trade1]) and len(spawned) == 6
 
 
 def test_drop_gives_the_target_and_its_group_the_symbol(tmp_path, monkeypatch):
@@ -482,39 +567,24 @@ def test_drop_gives_the_target_and_its_group_the_symbol(tmp_path, monkeypatch):
     assert s.handle(None, {"op": "drop", "symbol": "F", "pid": 1})["ids"] == []           # not a session window
 
 
-def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkeypatch):
+def test_a_watched_quote_is_pushed_after_every_read(tmp_path, monkeypatch):
     import time
-    from kurumi_trade import quotes as quotes_mod
-    from decimal import Decimal
     from kurumi_trade import orders
+    from kurumi_trade import quotes as quotes_mod
     s, _ = make(tmp_path, monkeypatch)
     wid = s.open("trade", symbol="SPY")
     c = connect(s, wid)
     inst = orders.Instrument("Equity", "SPY")
     monkeypatch.setattr(orders, "instrument", lambda sym: inst)
-    monkeypatch.setattr(orders, "quote", lambda i: (Decimal("1.00"), Decimal("1.10"), None, None))  # (no sizes)
-    monkeypatch.setattr(session, "QUOTE_EVERY", 0.01)
-    trusted = [True]
-    monkeypatch.setattr(orders, "streamed", lambda i, now=None: trusted[0])
+    down = [False]
 
-    class Feed:  # live, one quote
-        watched = []
-
-        def watch(self, sym): self.watched.append(sym)
-        def unwatch(self, sym): self.watched.remove(sym)
-        def version(self, sym): return 1
-        def get(self, sym): return (Decimal("722.70"), Decimal("722.74"), Decimal("300"), Decimal("100"))
-        def wait(self, sym, seen, timeout): time.sleep(timeout); return 1
-    s.quotes = Feed()
-    from kurumi_trade.quotes import Books
-    s.books = Books(s.quotes)
-    monkeypatch.setattr(quotes_mod, "REST_EVERY", 0.0)
-
-    def quotes():
-        return [(m.get("bid"), m.get("ask")) for m in c.sent if m.get("op") == "quote"]
-
-    def sizes():
-        return [(m.get("bid_size"), m.get("ask_size")) for m in c.sent if m.get("op") == "quote"]
+    def data(pairs):
+        if down[0]:
+            raise OSError("timed out")
+        return [{"symbol": "SPY", "bid": "1.00", "ask": "1.10"}]  # (no sizes)
+    monkeypatch.setattr(orders, "market_data", data)
+    monkeypatch.setattr(quotes_mod, "REST_EVERY", 0.05)
+    monkeypatch.setattr(quotes_mod, "LATE", 0.3)
 
     def until(cond):
         end = time.time() + 5
@@ -522,23 +592,83 @@ def test_a_watched_quote_is_pushed_from_the_live_feed_else_rest(tmp_path, monkey
             time.sleep(0.005)
         assert cond()
     s.handle(c, {"op": "quote", "id": wid, "symbol": "SPY"})
-    until(lambda: len(quotes()) >= 2)  # repeated while quiet: a quiet book isn't an old one
-    assert set(quotes()) == {("722.70", "722.74")} and s.quotes.watched == ["SPY"]
-    assert set(sizes()) == {("300", "100")}
-    trusted[0] = False  # overnight: REST
-    n = len(quotes())
-    until(lambda: ("1.00", "1.10") in quotes()[n:])
-    assert sizes()[-1] == (None, None)
+    until(lambda: sum(m.get("bid") == "1.00" for m in c.sent) >= 2)  # repeated while quiet: a quiet book isn't an old one
+    assert next(m for m in c.sent if m.get("bid"))["bid_size"] is None
+    down[0] = True
+    until(lambda: any(m["op"] == "quote" and "timed out" in (m.get("error") or "") for m in c.sent))
     s.handle(c, {"op": "quote", "id": wid, "symbol": None})  # stop
-    until(lambda: s.quotes.watched == [])  # the pusher ended
+    until(lambda: not s.books.rest.wanted()[0])  # the pusher ended
 
 
-def test_a_watchlist_edit_reaches_the_other_watchlist_and_mini_charts_windows(tmp_path, monkeypatch):
+def test_a_watchlist_edit_is_read_once_and_sent_to_every_window_showing_lists(tmp_path, monkeypatch):
     s, _ = make(tmp_path, monkeypatch)
-    w1, w2, mc, ch = (s.open("watchlist"), s.open("watchlist"), s.open("minicharts"), s.open("chart"))
-    c1, c2, cm, cc = (connect(s, i) for i in (w1, w2, mc, ch))
-    for c in (c1, c2, cm, cc):
+    ids = [s.open("watchlist"), s.open("watchlist"), s.open("minicharts"), s.open("chart")]
+    conns = [connect(s, i) for i in ids]
+    for c, i in zip(conns[:3], ids):
+        s.handle(c, {"op": "hello", "id": i, "want": ["watchlists"]})
+    for c in conns:
         c.sent.clear()
-    assert s.handle(c1, {"op": "watchlists", "id": w1}) is None
-    assert c2.sent == cm.sent == [{"op": "watchlists"}]
-    assert c1.sent == [] and cc.sent == []  # not back to the editor, nor to other kinds
+    from kurumi_trade import account
+    reads = []
+    monkeypatch.setattr(account, "access_token", lambda: "t")
+    monkeypatch.setattr(account, "request", lambda m, path, tok: reads.append(path) or {"data": {"items": [{"name": "a"}]}})
+    job = s.account.jobs["watchlists"]
+    job.last = __import__("time").time()  # (the minute's read isn't due)
+    assert job.step() > 0 and reads == []
+    assert s.handle(conns[0], {"op": "watchlists", "id": ids[0]}) is None
+    job.step()
+    assert reads == ["/watchlists"]
+    for c in conns[:3]:  # the editor too
+        assert [m["items"] for m in c.sent if m["op"] == "lists"] == [[{"name": "a"}]]
+    assert conns[3].sent == []
+
+
+def test_the_account_goes_to_the_windows_that_want_it(tmp_path, monkeypatch):
+    s, _ = make(tmp_path, monkeypatch)
+    p, w = s.open("portfolio"), s.open("watchlist")
+    cp, cw = connect(s, p), connect(s, w)
+    assert not s.wants("account")
+    s.handle(cp, {"op": "hello", "id": p, "want": ["account"]})
+    assert s.wants("account") and cp.sent[-1] == {"op": "account", "positions": None, "balances": None, "ok": True}
+    s.account.positions.answer([], 0.0)
+    s.account.event("CurrentPosition", {"instrument-type": "Equity", "symbol": "F", "quantity": 1})
+    assert cp.sent[-1]["positions"][0]["symbol"] == "F"
+    assert not any(m["op"] == "account" for m in cw.sent)
+
+
+def test_a_wake_from_sleep_refreshes_once_tastytrade_answers(tmp_path, monkeypatch):
+    import kurumi_trade.session as sess
+    s, _ = make(tmp_path, monkeypatch)
+    clock = {"wall": 1000.0, "mono": 50.0}
+    monkeypatch.setattr(sess.time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(sess.time, "monotonic", lambda: clock["mono"])
+    from kurumi_trade import orders
+    monkeypatch.setattr(orders, "account", lambda: "X")
+    events, BAL = [], "/accounts/X/balances"
+
+    def tick(_):  # one PACE: both clocks run; the third tick, the Mac slept an hour
+        events.append("tick")
+        clock["wall"] += 1
+        clock["mono"] += 1
+        if events.count("tick") == 3:
+            clock["wall"] += 3600
+        if events.count("tick") > 5:
+            raise StopIteration
+    monkeypatch.setattr(sess.time, "sleep", tick)
+    answers = iter([OSError("network down"), {"data": {}}])
+
+    def probe(method, path, token=None, **kw):
+        events.append(path)
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    monkeypatch.setattr(sess, "request", probe)
+    monkeypatch.setattr(sess, "access_token", lambda: "t")
+    monkeypatch.setattr(s, "refresh", lambda: events.append("refresh"))
+    try:
+        s.watch_sleep()
+    except StopIteration:
+        pass
+    # no refresh on plain ticks; after the jump: probe (down), retry wait, probe (up), refresh, once
+    assert events == ["tick", "tick", "tick", BAL, "tick", BAL, "refresh", "tick", "tick"]

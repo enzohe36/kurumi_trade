@@ -19,7 +19,7 @@ cd path/to/kurumi_trade
 python3 -m kurumi_trade
 ```
 
-- A small window with a search box opens, with the kurumi trade icon in the dock. Click the box (or type part of a name) to list the widgets: chart, trade, orders. Enter or a click opens one; each widget is its own window.
+- A small window with a search box opens, with the kurumi trade icon in the dock. Click the box (or type part of a name) to list the widgets. Enter or a click opens one; each widget is its own window.
 - Windows open last time are reopened in the same places, with the same symbols.
 - Launching again while it runs just brings the running session to the front.
 - Quit with Cmd-Q, by closing the small window, or with Ctrl-C in the terminal. This closes every chart and deletes the session's temporary data; the window layout is kept for next time.

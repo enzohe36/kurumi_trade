@@ -2,6 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
+from kurumi_trade.timing import Backoff, Trouble
 from kurumi_trade import orders
 from kurumi_trade.widgets import trade
 
@@ -46,7 +47,7 @@ def _form(inst, bp, mid, kind="Limit", price=None):
     """A Trade with just what available() and load_margin() read (no window)."""
     t = trade.Trade.__new__(trade.Trade)
     t.inst, t.bp, t.type, t.stop = inst, bp, kind, _Var()
-    t.margin, t.margin_busy, t.margin_after = None, False, 0.0
+    t.margin, t.margin_busy, t.margin_wait, t.bp_err = None, False, Backoff(), Trouble()
     t.instr = lambda: inst
     t.kind = lambda: kind
     t.price_now = lambda: price
@@ -84,10 +85,10 @@ def test_futures_margin_goes_out_once_the_quote_is_in_and_backs_off_on_failure(m
     t.load_margin()
     while t.margin_busy:
         time.sleep(0.001)
-    assert calls == [D("6800.00")] and t.margin is None and t.margin_after > time.monotonic()
+    assert calls == [D("6800.00")] and t.margin is None and t.margin_wait.left() > 0
     t.load_margin()  # (backing off: not again yet)
     assert len(calls) == 1
-    t.margin_after = 0.0
+    t.margin_wait.until = 0.0
     t.load_margin()
     while t.margin_busy:
         time.sleep(0.001)

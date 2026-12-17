@@ -5,7 +5,10 @@ from contextlib import asynccontextmanager
 
 import websockets
 
-from .api import request
+from .api import access_token, reads, request
+from .timing import CHECK, LATE
+
+TOKEN = "/api-quote-tokens"  # (the token is good for 24 h)
 
 
 class FeedError(RuntimeError):
@@ -16,33 +19,35 @@ async def send(ws, msg):
     await ws.send(json.dumps(msg))
 
 
-async def recv(ws, timeout):
-    m = json.loads(await asyncio.wait_for(ws.recv(), timeout))
+def parse(raw):
+    m = json.loads(raw)
     if m.get("type") == "ERROR":
         raise FeedError(f"{m.get('error')}: {m.get('message')}")
     return m
 
 
-async def wait_for(ws, pred, timeout=15):
-    while not pred(await recv(ws, timeout)):
+async def wait_for(ws, pred):
+    while not pred(parse(await asyncio.wait_for(ws.recv(), LATE))):
         pass
 
 
 @asynccontextmanager
-async def connect(access, fields, keepalive=60):
-    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}.
-    keepalive: the SETUP keepalive timeout (s), both ways: the server sends a KEEPALIVE every
-    keepalive / 2 s (measured: 5 -> every 2 s, 60 -> every 30 s) and closes the connection when
-    ours don't come within it, so the caller sends one more often than that.
-    Quotes come on a 0.5 s grid (measured on /ES: gaps 0.5 / 1.0 s within 3 ms), conflated at
-    tastytrade's end: contract STREAM with no aggregation gives the same."""
-    qt = request("GET", "/api-quote-tokens", access)["data"]
-    async with websockets.connect(qt["dxlink-url"], max_size=None) as ws:
-        await send(ws, {"type": "SETUP", "channel": 0, "version": "0.1-DXF-JS/0.3.0",
-                        "keepaliveTimeout": keepalive, "acceptKeepaliveTimeout": keepalive})
-        await wait_for(ws, lambda m: m.get("type") == "AUTH_STATE")
-        await send(ws, {"type": "AUTH", "channel": 0, "token": qt["token"]})
-        await wait_for(ws, lambda m: m.get("state") == "AUTHORIZED")
+async def connect(fields):
+    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}. The
+    server closes it when no KEEPALIVE of ours comes for CHECK s (keepalive()); whether it is alive
+    is told by websocket pings (timing.Pulse: the server's own KEEPALIVEs come every CHECK / 2 s)."""
+    qt = (await asyncio.to_thread(lambda: request("GET", TOKEN, access_token())))["data"]
+    async with websockets.connect(qt["dxlink-url"], max_size=None, ping_interval=None, open_timeout=LATE,
+                                  close_timeout=LATE) as ws:
+        try:
+            await send(ws, {"type": "SETUP", "channel": 0, "version": "0.1-DXF-JS/0.3.0",
+                            "keepaliveTimeout": CHECK, "acceptKeepaliveTimeout": CHECK})
+            await wait_for(ws, lambda m: m.get("type") == "AUTH_STATE")
+            await send(ws, {"type": "AUTH", "channel": 0, "token": qt["token"]})
+            await wait_for(ws, lambda m: m.get("state") == "AUTHORIZED")
+        except Exception:
+            reads.forget(TOKEN)  # (it may be the token)
+            raise
         await send(ws, {"type": "CHANNEL_REQUEST", "channel": 1, "service": "FEED",
                         "parameters": {"contract": "AUTO"}})
         await wait_for(ws, lambda m: m.get("type") == "CHANNEL_OPENED")
@@ -53,6 +58,10 @@ async def connect(access, fields, keepalive=60):
 
 async def subscribe(ws, add, reset=True):
     await send(ws, {"type": "FEED_SUBSCRIPTION", "channel": 1, "reset": reset, "add": add})
+
+
+async def unsubscribe(ws, remove):
+    await send(ws, {"type": "FEED_SUBSCRIPTION", "channel": 1, "remove": remove})
 
 
 async def keepalive(ws):

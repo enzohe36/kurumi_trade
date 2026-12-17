@@ -1,277 +1,331 @@
-"""Bid / ask for the main session: the trade windows' quotes and auto mid's book.
+"""Quotes for the main session: every window's prices, the trade windows' bid / ask and auto mid's
+book, all from one REST request a second for every symbol any window shows (100 per request,
+tastytrade's limit); none while nothing is shown.
 
-Books picks the source per symbol: the live feed (QuoteFeed, DXLink) where orders.streamed()
-trusts it and while it is live, else the REST quote (RestQuotes: tastytrade publishes it on a 1 s
-grid, so it is read once per slot per symbol, the answer shared by everyone asking meanwhile).
-Books.token() / wait_new(): which book is the latest, and waiting for the next (auto mid reacts
-to each).
+Every price has this one source: DXLink's stock quotes are Nasdaq's alone, also in regular hours
+(measured 12/17: SPY's spread 1.98 cents against 1.52, the bid too low a third of the time), and a
+second source for the rest would gain at most half a second.
 
-QuoteFeed: live bid / ask over one DXLink connection.
-
-QuoteFeed.watch(streamer_symbol) subscribes; get(symbol) gives the latest (bid, ask, bid size,
-ask size) while the feed is live, else None (the caller falls back to the REST snapshot); wait(symbol, seen, timeout)
-returns as soon as a quote newer than `seen` (version()) arrives. Quote events come only
-when the book changes, so a quiet book is not old: the feed counts as live while the connection
-answers (any message, keepalives too, within LIVE_S). After a reconnect, symbols are subscribed
-again and their quotes wait for the new snapshot (old ones are dropped, never served).
+Snapshots reads them; Books is the trade windows' and auto mid's view of it: token() / wait_new()
+tell which book is the latest, and wait for the next (auto mid reacts to each).
 """
-import asyncio
-import math
 import threading
 import time
-from decimal import Decimal
 
-from . import dxlink
-from .api import access_token
+from .api import why
+from .timing import LATE, PACE, Backoff, age
 
-REST_EVERY = 1.0  # tastytrade's REST snapshot is taken once a second (updated-at 996-1000 ms apart, measured)
+REST_EVERY = PACE  # tastytrade's REST snapshot is taken once a second (updated-at 996-1000 ms apart, measured)
 REST_RETRY = 0.15  # a read that got the old snapshot (too early) is retried once this much later
+CHUNK = 100        # symbols per market-data request (tastytrade's limit)
+POKE_GAP = 0.5     # s at least between reads when windows ask for other symbols (a chain scrolled)
+SHOWN = ("bid", "ask", "last", "mark", "prev-close", "is-trading-halted", "volume", "open-interest",
+         "volatility")  # what the windows use of a market-data item
 MARGIN_UP, MARGIN_DOWN = 0.05, 0.0025  # the read's offset from the due time: up on a miss, down on a hit
                                        # (settles near the earliest read that gets the new snapshot, ~5% misses)
 MARGIN_RANGE = (-0.3, 0.5)  # (this Mac's clock vs tastytrade's: measured ~0.1-0.2 s behind)
-FEED_KEEPALIVE = 5  # DXLink keepalive timeout (s): the server sends one every 2.5 s or so (measured every 2 s)
-SEND_KEEPALIVE = 2.0  # s between ours (the server closes the connection after FEED_KEEPALIVE without one)
-FIELDS = {"Quote": ["eventType", "eventSymbol", "bidPrice", "askPrice", "bidSize", "askSize"]}
-LIVE_S = 5.0  # no message for this long (the server's keepalives come every ~2 s): the feed isn't live
 
 
-def _price(v):
-    if not isinstance(v, (int, float)) or math.isnan(v) or v <= 0:
-        return None
-    return Decimal(repr(v))
+class Snapshots:
+    """Every quote, from one request a second for all the symbols wanted: the books' (watch(): a
+    trade window's or auto mid's symbol) and the windows' (want(owner, {QUOTE_KIND value:
+    [symbols]})). Each read is on a thread of its own: one that gets no answer doesn't hold up
+    the next, and the newest answer stands. After a failure: timing.Backoff.
 
+    tastytrade publishes a quote on a 1 s grid, each symbol with its own offset (stocks nearly
+    all at the same one, options each their own, measured), so the read is timed to one symbol, the
+    lead: auto mid's, else the trade window's symbol asked for last. The others are up to 1 s
+    older. updated-at is the slot of the last change, so slots fall at updated-at + k s; the read
+    is due at the next slot + margin (wall clock against tastytrade's). A read that finds the
+    lead unchanged is read again REST_RETRY later: new then, the first was early (margin up
+    MARGIN_UP); unchanged again, the quote is quiet and isn't read twice again until it changes.
+    New on schedule: margin down MARGIN_DOWN. So reads land just after the slot (measured: 0.2 s
+    old on arrival, against 0.57 s untimed).
 
-class QuoteFeed:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.cond = threading.Condition(self.lock)  # notified on every quote update
-        self.versions = {}  # symbol -> count of updates received
-        self.want = {}      # symbol -> watchers (count)
-        self.quotes = {}    # symbol -> (bid, ask, bid size, ask size), since the current connection's snapshot
-        self.seen = 0.0     # monotonic time of the last message
-        self.loop = self.ws = None
+    Over 100 symbols: the books' and the first windows' in the first request; the rest in
+    requests of their own, on another thread, so they don't hold up the next timed one."""
+
+    def __init__(self, fetch=None):
+        from . import orders
+        self.fetch = fetch or (lambda pairs: orders.market_data(pairs))
+        self.cond = threading.Condition()
+        self.leads = {}   # symbol -> [inst, watchers, first, order asked]
+        self.lists = {}   # owner -> [(kind, symbol)]
+        self.asked = 0
+        self.items = {}   # symbol -> its last market-data item (None: tastytrade has none)
+        self.sent = {}    # symbol -> time.time() its last read was asked for
+        self.reads = {}   # symbol -> reads so far
+        self.since = {}   # symbol -> when late() first saw it wanted
+        self.cycle = 0    # answers so far (wait_cycle())
+        self.poked = False   # a symbol without a quote is wanted: read now
+        self.slot = None     # the lead's timing: {"sym", "at", "slot", "retry", "quiet"}
+        self.due = 0.0       # time.time() the next read is due
+        self.last = 0.0      # time.time() the last one was sent
+        self.wait_for = Backoff()  # nothing is read until it is over (after a failure)
+        self.margin, self.error = 0.0, None
+        self.rest_busy = False
         self.started = False
 
-    def watch(self, sym):
-        with self.lock:
-            self.want[sym] = self.want.get(sym, 0) + 1
-            if not self.started:
-                self.started = True
-                threading.Thread(target=lambda: asyncio.run(self._run()), daemon=True).start()
-            ws, loop = self.ws, self.loop
-        if ws and loop:
-            asyncio.run_coroutine_threadsafe(dxlink.subscribe(ws, [{"type": "Quote", "symbol": sym}], reset=False), loop)
+    # ---- what is wanted ----
+    def _poke(self):  # (cond held)
+        self.poked = True
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self.run, daemon=True).start()
+        self.cond.notify_all()
 
-    def unwatch(self, sym):
-        with self.lock:
-            n = self.want.get(sym, 0) - 1
-            if n > 0:
-                self.want[sym] = n
-            else:
-                self.want.pop(sym, None)
-                self.quotes.pop(sym, None)
-
-    def get(self, sym):
-        """(bid, ask, bid size, ask size) Decimals from the live feed (a size None when missing:
-        options before the open send NaN), or None (not live, no quote yet, one side missing)."""
-        with self.lock:
-            if self.ws is None or time.monotonic() - self.seen > LIVE_S:
-                return None
-            q = self.quotes.get(sym)
-        return q if q and q[0] is not None and q[1] is not None else None
-
-    def live(self):
-        with self.lock:
-            return self.ws is not None and time.monotonic() - self.seen <= LIVE_S
-
-    def version(self, sym):
-        """How many quote updates sym has had (compare with wait())."""
-        with self.lock:
-            return self.versions.get(sym, 0)
-
-    def wait(self, sym, seen, timeout):
-        """Block until sym has an update newer than version `seen`, or timeout s; returns the
-        current version."""
-        end = time.monotonic() + timeout
+    def watch(self, inst, first=False):
+        """Keep inst's bid / ask (Books). first: time the reads to it (auto mid)."""
         with self.cond:
-            while self.versions.get(sym, 0) == seen:
-                left = end - time.monotonic()
-                if left <= 0:
-                    break
-                self.cond.wait(left)
-            return self.versions.get(sym, 0)
+            self.asked += 1
+            old = self.leads.get(inst.symbol)
+            self.leads[inst.symbol] = [inst, (old[1] if old else 0) + 1, first or bool(old and old[2]), self.asked]
+            self._poke()
 
-    async def _run(self):
-        self.loop = asyncio.get_running_loop()
-        while True:
-            try:
-                async with dxlink.connect(access_token(), FIELDS, FEED_KEEPALIVE) as ws:
-                    with self.lock:  # (ws first: a watch() from now on subscribes by itself)
-                        self.ws, self.seen = ws, time.monotonic()
-                        syms = list(self.want)
-                        self.quotes.clear()
-                    if syms:
-                        await dxlink.subscribe(ws, [{"type": "Quote", "symbol": s} for s in syms])
-                    last_ka = time.monotonic()
-                    while True:
-                        try:
-                            m = await dxlink.recv(ws, 1)
-                        except asyncio.TimeoutError:
-                            m = {}
-                        else:
-                            with self.lock:
-                                self.seen = time.monotonic()
-                        if time.monotonic() - last_ka > SEND_KEEPALIVE:
-                            await dxlink.keepalive(ws)
-                            last_ka = time.monotonic()
-                        if m.get("type") != "FEED_DATA":
-                            continue
-                        with self.lock:
-                            for ev in dxlink.decode(m["data"], FIELDS):
-                                sym = ev.get("eventSymbol")
-                                if sym in self.want:
-                                    self.quotes[sym] = (_price(ev.get("bidPrice")), _price(ev.get("askPrice")),
-                                                        _price(ev.get("bidSize")), _price(ev.get("askSize")))
-                                    self.versions[sym] = self.versions.get(sym, 0) + 1
-                            self.cond.notify_all()
-            except Exception:  # reconnect on any failure; meanwhile get() is None (REST fallback)
-                with self.lock:
-                    self.ws = None
-                    self.quotes.clear()
-                await asyncio.sleep(3)
+    def unwatch(self, inst):
+        with self.cond:
+            e = self.leads.get(inst.symbol)
+            if e:
+                e[1] -= 1
+                if e[1] <= 0:
+                    del self.leads[inst.symbol]
 
+    def want(self, owner, by_kind):
+        """The symbols owner shows now ({QUOTE_KIND value: [symbols]}), in place of the last."""
+        pairs = [(k, s) for k, syms in by_kind.items() for s in syms]
+        with self.cond:
+            self.lists[owner] = pairs
+            if any(age(self.sent.get(s, float("-inf"))) > LATE for _, s in pairs):
+                self._poke()
 
-class RestQuotes:
-    """The REST snapshot (orders.quote), read once per snapshot slot. tastytrade publishes the
-    quote on a 1 s grid, and its updated-at is the slot of the last change (a quote that doesn't
-    change keeps its updated-at: F after hours, measured), so slots fall at updated-at + k s. The
-    next read is due at the next slot + margin (wall clock against tastytrade's times). A read that
-    finds the quote unchanged is read again REST_RETRY later: new then, the first read was early
-    (margin up MARGIN_UP); unchanged again, the quote didn't change in that slot (seen: the slot is
-    known to hold no change). A new quote on schedule: margin down MARGIN_DOWN. So reads land just
-    after the slot (measured: reads sent 0.15 s before the due time to 0.05 after mostly got it;
-    this Mac's clock is ~0.1-0.2 s behind tastytrade's, so no fixed offset fits every machine). A
-    caller asking before the next read is due gets the last answer (shared). No updated-at:
-    REST_EVERY spacing.
-    get() -> ((bid, ask, bid size, ask size), at): at the quote's updated-at (epoch s, tastytrade's
-    clock). seen(inst): the latest slot known to be read (a change in it would show)."""
+    def drop(self, owner):
+        with self.cond:
+            self.lists.pop(owner, None)
 
-    margin = 0.0
+    def wanted(self):
+        """([(kind, symbol)] wanted now, the books' first, the lead's first of all; the lead's
+        symbol or None)."""
+        from . import orders
+        with self.cond:
+            leads = sorted(self.leads.values(), key=lambda e: (not e[2], -e[3]))
+            lists = [list(p) for p in self.lists.values()]
+        leads = [e[0] for e in leads]
+        pairs = dict.fromkeys([(orders.QUOTE_KIND[i.type], i.symbol) for i in leads] + [p for li in lists for p in li])
+        return list(pairs), leads[0].symbol if leads else None
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.locks = {}  # symbol -> its lock (one read at a time per symbol)
-        self.last = {}   # symbol -> [quote, at, due (epoch s), slot read, retrying, seen slot]
-
-    def due_in(self, inst):
-        """Seconds until the next read of inst is due (0: now)."""
-        hit = self.last.get(inst.symbol)
-        return 0.0 if not hit else max(0.0, hit[2] - time.time())
-
-    def seen(self, inst):
-        hit = self.last.get(inst.symbol)
-        return None if not hit else max(hit[1], hit[5])
-
+    # ---- reading ----
     def _next_slot(self, at, after):
         """The first slot (at + k s) whose due time lies after `after`."""
-        k = max(1, int((after - self.margin - at) // REST_EVERY) + 1) if REST_EVERY > 0 else 1
+        k = max(1, int((after - self.margin - at) // REST_EVERY) + 1)
         return at + k * REST_EVERY
 
-    def get(self, inst):
-        from . import orders
-        with self.lock:
-            lk = self.locks.setdefault(inst.symbol, threading.Lock())
-        with lk:
-            hit = self.last.get(inst.symbol)
-            if hit and time.time() < hit[2]:
-                return hit[0], hit[1]
-            q = orders.quote(inst)
-            got = time.time()
-            at = getattr(q, "at", None)
-            q = tuple(q)[:4]
-            cls = type(self)
-            if at is None:  # (no time: once a second)
-                self.last[inst.symbol] = [q, got, got + REST_EVERY, None, False, got]
-                return q, got
-            if hit is None:
-                slot = self._next_slot(at, got)
-                self.last[inst.symbol] = [q, at, slot + cls.margin, slot, False, at]
-                return q, at
-            _, old_at, _, slot, retrying, seen = hit
-            if at > old_at:  # a change
-                if retrying:  # (the first read of this slot came too early)
-                    cls.margin = min(MARGIN_RANGE[1], cls.margin + MARGIN_UP)
+    def _schedule(self, lead, sent, got, timed):
+        """When the next read is due, after one sent at `sent` and answered at `got`. timed: it was
+        sent when due (one asked for in between says nothing about the margin)."""
+        item = self.items.get(lead) if lead else None
+        at = item and self._at(item)
+        if at is None:
+            self.slot, self.due = None, sent + REST_EVERY
+            return
+        s = self.slot if self.slot and self.slot["sym"] == lead else None
+        if s is None or at > s["at"]:  # a change (or a new lead)
+            if s and timed:
+                if s["retry"] or at <= s["slot"] - REST_EVERY / 2:  # (the read before came too early)
+                    self.margin = min(MARGIN_RANGE[1], self.margin + MARGIN_UP)
                 else:
-                    cls.margin = max(MARGIN_RANGE[0], cls.margin - MARGIN_DOWN)
-                nxt = self._next_slot(at, got)
-                self.last[inst.symbol] = [q, at, nxt + cls.margin, nxt, False, max(seen, at)]
-                return q, at
-            if not retrying and slot is not None:  # unchanged: early, or no change? once more
-                self.last[inst.symbol] = [hit[0], old_at, got + REST_RETRY, slot, True, seen]
-                return hit[0], old_at
-            # (unchanged twice: that slot held no change)
-            seen = max(seen, slot) if slot is not None else seen
-            nxt = self._next_slot(slot if slot is not None else old_at, got)
-            self.last[inst.symbol] = [hit[0], old_at, nxt + cls.margin, nxt, False, seen]
-            return hit[0], old_at
+                    self.margin = max(MARGIN_RANGE[0], self.margin - MARGIN_DOWN)
+            s = {"sym": lead, "at": at, "slot": self._next_slot(at, got), "retry": False, "quiet": False}
+        elif not timed and not s["retry"]:
+            s["slot"] = self._next_slot(at, got)
+        elif not s["retry"] and not s["quiet"]:  # unchanged: early, or no change? once more
+            s["retry"], self.slot, self.due = True, s, got + REST_RETRY
+            return
+        else:  # no change in that slot
+            s.update(retry=False, quiet=True, slot=self._next_slot(at, got))
+        self.slot, self.due = s, s["slot"] + self.margin
+
+    @staticmethod
+    def _at(item):
+        from . import orders
+        return orders.stamp(item)
+
+    def _store(self, pairs, items, sent):
+        by = {x["symbol"]: x for x in items}
+        with self.cond:
+            for _, s in pairs:
+                if sent < self.sent.get(s, 0.0) <= time.time():  # (an answer overtaken by a later read's)
+                    continue
+                self.items[s], self.sent[s] = by.get(s), sent
+                self.reads[s] = self.reads.get(s, 0) + 1
+            self.cycle += 1
+            self.cond.notify_all()
+
+    def _rest(self, pairs):
+        """The symbols past the first request's, on their own thread."""
+        try:
+            for i in range(0, len(pairs), CHUNK):
+                sent = time.time()
+                self._store(pairs[i:i + CHUNK], self.fetch(pairs[i:i + CHUNK]), sent)
+        except Exception as e:  # (the windows dim meanwhile)
+            self._failed(e)
+        finally:
+            self.rest_busy = False
+
+    def _failed(self, e):
+        with self.cond:
+            self.error = why(e)
+            self.wait_for.failed(e)
+            self.due, self.slot = self.wait_for.until, None
+            self.cond.notify_all()
+
+    def step(self, pairs, lead, timed=True):
+        """One round: read pairs (wanted()) and set when the next is due."""
+        self.last = sent = time.time()
+        self.due = sent + REST_EVERY  # (without an answer by then: the next one goes out all the same)
+        if len(pairs) > CHUNK and not self.rest_busy:
+            self.rest_busy = True
+            threading.Thread(target=self._rest, args=(pairs[CHUNK:],), daemon=True).start()
+        try:
+            self._store(pairs[:CHUNK], self.fetch(pairs[:CHUNK]), sent)
+        except Exception as e:
+            self._failed(e)
+            return
+        with self.cond:
+            self.error = None
+            self.wait_for.ok()
+            if self.last == sent:  # (else a later read is on its way: it sets the next)
+                self._schedule(lead, sent, time.time(), timed)
+                self.cond.notify_all()
+
+    def run(self):
+        """Read forever (daemon thread, started by the first symbol wanted)."""
+        while True:
+            pairs, lead = self.wanted()
+            with self.cond:
+                if not pairs:
+                    self.poked = False
+                    self.error = None
+                    self.cond.wait(1.0)
+                    continue
+                now = time.time()
+                hold = self.wait_for.left()
+                if self.due - now > 2 * REST_EVERY and not hold:  # (the clock was set back)
+                    self.due = now
+                due = min(self.due, self.last + POKE_GAP) if self.poked else self.due
+                if (left := max(due - now, hold)) > 0:
+                    self.cond.wait(min(left, 1.0))
+                    continue
+                timed, self.poked = not self.poked, False
+                self.last, self.due = now, now + REST_EVERY
+            threading.Thread(target=self.step, args=(pairs, lead, timed), daemon=True).start()
+
+    def late(self):
+        """Why the quotes wanted are old (none read for LATE s), or None."""
+        pairs, _ = self.wanted()
+        with self.cond:
+            now = time.time()
+            self.since = {s: self.since.get(s, now) for _, s in pairs}
+            old = any(age(max(self.sent.get(s, 0.0), t)) > LATE for s, t in self.since.items())
+            return (self.error or f"no answer for {LATE:g} s") if old else None
+
+    # ---- the books' side ----
+    def get(self, inst):
+        """inst's quote now (orders.Quote), read at most LATE s ago; waits up to LATE s for one,
+        then raises."""
+        from . import orders
+        end = time.time() + LATE
+        with self.cond:
+            while True:
+                sent = self.sent.get(inst.symbol)
+                if sent is not None and age(sent) <= LATE:
+                    item = self.items.get(inst.symbol)
+                    if item is None:
+                        raise LookupError(f"no quote for {inst.symbol}")
+                    return orders.quote_of(item)
+                left = end - time.time()
+                if left <= 0:
+                    raise OSError(self.error or "no quote")
+                self.cond.wait(left)
+
+    def latest(self, inst):
+        """The last quote read, however old, or None (none, or a side missing)."""
+        from . import orders
+        with self.cond:
+            item = self.items.get(inst.symbol)
+        try:
+            return orders.quote_of(item) if item else None
+        except (KeyError, ArithmeticError):
+            return None
+
+    def at(self, inst):
+        """The updated-at of inst's last quote: a new one, a new quote."""
+        with self.cond:
+            item = self.items.get(inst.symbol)
+        return self._at(item) if item else None
+
+    def wait(self, inst, at, timeout):
+        """Wait up to timeout s for a quote of inst other than the one updated `at`."""
+        end = time.time() + timeout
+        with self.cond:
+            while True:
+                item = self.items.get(inst.symbol)
+                left = end - time.time()
+                if (self._at(item) if item else None) != at or left <= 0:
+                    return
+                self.cond.wait(left)
+
+    def wait_read(self, inst, n, timeout):
+        """Wait up to timeout s for the read after the n-th of inst (reads.get), changed or not."""
+        end = time.time() + timeout
+        with self.cond:
+            while self.reads.get(inst.symbol, 0) <= n and (left := end - time.time()) > 0:
+                self.cond.wait(left)
+
+    # ---- the windows' side ----
+    def wait_cycle(self, seen, timeout):
+        """Wait up to timeout s for an answer after the seen-th; returns how many came so far."""
+        with self.cond:
+            if self.cycle == seen:
+                self.cond.wait(timeout)
+            return self.cycle
+
+    def shown(self, owner):
+        """{symbol: its quote (the SHOWN fields; None: tastytrade has none)} of everything owner
+        wants, or None while any of it isn't there or is older than LATE (so a window never
+        takes old quotes for new ones)."""
+        with self.cond:
+            pairs = self.lists.get(owner)
+            if not pairs or any(age(self.sent.get(s, 0.0)) > LATE for _, s in pairs):
+                return None
+            return {s: (it := self.items.get(s)) and {k: it[k] for k in SHOWN if k in it} for _, s in pairs}
 
 
 class Books:
-    """Where a symbol's bid / ask comes from now: the live feed while orders.streamed(inst) and
-    the feed is live with a quote for it, else the REST snapshot (RestQuotes)."""
+    """The bid / ask of the symbols watched (trade windows, auto mid), from Snapshots."""
 
-    def __init__(self, feed=None, rest=None):
-        self.feed, self.rest = feed, rest or RestQuotes()
+    def __init__(self, rest=None):
+        self.rest = rest or Snapshots()
 
-    def watch(self, inst):
-        if self.feed is not None:
-            self.feed.watch(inst.streamer)
+    def watch(self, inst, first=False):
+        self.rest.watch(inst, first)
 
     def unwatch(self, inst):
-        if self.feed is not None:
-            self.feed.unwatch(inst.streamer)
-
-    def _live(self, inst):
-        from . import orders
-        if self.feed is None or not orders.streamed(inst):
-            return None
-        return self.feed.get(inst.streamer)
+        self.rest.unwatch(inst)
 
     def book(self, inst):
-        """(bid, ask, bid size, ask size) now, and its source: "live" or "rest"."""
-        q = self._live(inst)
-        if q is not None:
-            return q, "live"
-        return self.rest.get(inst)[0], "rest"
+        """(bid, ask, bid size, ask size) now, at most LATE s old (Snapshots.get)."""
+        return tuple(self.rest.get(inst))[:4]
 
     def latest(self, inst):
-        """The latest book without reading again: the live quote, else the last REST answer
-        (None if none yet)."""
-        q = self._live(inst)
-        if q is not None:
-            return q
-        hit = self.rest.last.get(inst.symbol)
-        return hit[0] if hit else None
+        """The last one read, without waiting (None: none yet)."""
+        q = self.rest.latest(inst)
+        return None if q is None else tuple(q)[:4]
 
     def token(self, inst):
-        """Which book is the latest: ("live", update count) or ("rest", snapshot time)."""
-        if self._live(inst) is not None:
-            return ("live", self.feed.version(inst.streamer))
-        hit = self.rest.last.get(inst.symbol)
-        return ("rest", hit[1] if hit else None)
+        """Which quote is the latest (its updated-at)."""
+        return self.rest.at(inst)
 
     def wait_new(self, inst, token, timeout):
-        """Wait up to timeout s for a book newer than token (a live update, or the next REST
-        snapshot, read when due); returns the token now."""
-        if self._live(inst) is not None:
-            if token[0] == "live":
-                self.feed.wait(inst.streamer, token[1], timeout)
-            return self.token(inst)
-        wait = self.rest.due_in(inst)
-        if wait > timeout:
-            time.sleep(timeout)
-            return self.token(inst)
-        time.sleep(wait)
-        self.rest.get(inst)
+        """Wait up to timeout s for a quote other than token's; returns the token now."""
+        self.rest.wait(inst, token, timeout)
         return self.token(inst)
-

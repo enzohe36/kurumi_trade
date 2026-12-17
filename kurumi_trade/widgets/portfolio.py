@@ -7,33 +7,31 @@
   of the instrument), open p/l (cents). P/L = (mark - average) x quantity x
   multiplier, from the mark as shown. No day P/L: for positions opened today the
   previous close would give a false number.
-- Marks are tastytrade's REST snapshot (the price source of the trade widget and auto mid),
-  every QUOTE_EVERY s; positions and balances every ACCOUNT_EVERY s and at once when an
-  order changes. If a fetch fails or nothing new came for STALE_S s, the last values stay and
-  the values turn dim (the problem itself is on the controller board).
+- Everything comes from the session: marks every second (tastytrade's REST snapshot, the price
+  source of the trade widget and auto mid), positions and balances as tastytrade pushes their
+  changes. net is tastytrade's own number: it recomputes it every few minutes, so it can lag a
+  trade. No marks for LATE s, or the account not updating: the last values stay, dim (the
+  problem itself is on the controller board).
 - Link group chip at the top left. Rows act like buttons (highlighted while hovered, like the
   chart's trade button): clicking a position gives its symbol to the group (trade windows
-  there: default form) and to every ungrouped trade window (none: one opens beside this
-  window). A symbol from the group changes nothing here (the portfolio shows every position).
+  there: default form) and to every ungrouped trade window (none: nothing
+  opens). A symbol from the group changes nothing here (the portfolio shows every position).
   Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and
   its link group follows (session op drop); clicks act on release.
 - Columns: DEFAULT_CHARS in a new window; a wider one widens them by the table rules
   (ui.columns: gaps, prices, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX;
   what's left over is at the right edge); cut text ends in "…". Trackpad scrolls.
-
-Standalone (development): python3 -m kurumi_trade.widgets.portfolio
 """
 import threading
-import urllib.parse
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 from decimal import Decimal
 
-from .. import orders, shared, ui
-from ..api import access_token, request
+from .. import orders, ui
+from ..timing import LATE, PACE, age
 from ..ui import clip
-from .base import Link, parse_args, setup_window
+from .base import Link, need_session, parse_args, setup_window
 from .trade import DEFAULT_ROWS
 
 HEAD = ["symbol", "qty", "avg", "mark", "p/l"]
@@ -44,11 +42,7 @@ MAX_CHARS = [ui.column_max(k, m) for k, m in zip(KINDS, [None, 6, None, None, No
 MIN_CHARS = [6, 3, 4, 4, 4]
 RIGHT = {1, 2, 3, 4}  # numbers right aligned
 PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0  # 1 char between columns in a new window (ui.columns)
-QUOTE_EVERY, ACCOUNT_EVERY = 2.0, 4.0
-STALE_S = 15  # no good update for this long: the update time turns red
 TICKED = ("Equity", "Future", "Equity Option", "Future Option")  # positions whose prices go on their tick
-QUOTE_TYPE = {"Equity": "equity", "Future": "future", "Equity Option": "equity-option",
-              "Future Option": "future-option", "Cryptocurrency": "cryptocurrency"}
 
 DEFAULT_CELLS = (6, DEFAULT_ROWS)  # a new window's size in grid cells: DEFAULT_CHARS in full
 link = None
@@ -97,17 +91,18 @@ def rows(positions, marks, insts=None):
     return out, total
 
 
-def fetch_marks(positions):
-    """symbol -> mark for the positions, one REST request."""
+def quoted(positions):
+    """The positions' symbols to quote (Link.want_quotes)."""
     by = {}
     for p in positions:
-        if (t := QUOTE_TYPE.get(p["instrument-type"])):
-            by.setdefault(t, []).append(urllib.parse.quote(p["symbol"], safe="/"))  # (options have spaces)
-    if not by:
-        return {}
-    qs = "&".join(f"{t}={','.join(s)}" for t, s in by.items())
-    items = request("GET", f"/market-data/by-type?{qs}", access_token())["data"]["items"]
-    return {x["symbol"]: num(x.get("mark")) for x in items if num(x.get("mark"))}
+        if (k := orders.QUOTE_KIND.get(p["instrument-type"])):
+            by.setdefault(k, []).append(p["symbol"])
+    return by
+
+
+def marks_of(items):
+    """symbol -> mark of the session's quotes."""
+    return {s: m for s, x in items.items() if (m := num((x or {}).get("mark")))}
 
 
 class Portfolio:
@@ -136,13 +131,12 @@ class Portfolio:
         self.top = 0
         self.pos = 0.0  # where the fingers scrolled to (ui.scroll_rows); top: drawn at
         self.hover = None  # the hovered row's key (symbol)
-        # filled by the fetch thread, read by the Tk thread
+        # from the session; insts (tick sizes): filled by a thread
         self.positions, self.balances, self.marks, self.insts = None, None, {}, {}
         self.stale = False  # the data is old: values dim
-        self.ok_at, self.failed, self.err = None, False, None
-        self.refresh = threading.Event()  # an order changed: fetch the account now
+        self.ok, self.marks_at = True, time.time()  # the account is current; the last marks came
+        self.looking = False  # find_ticks() is running
         self.dirty = True
-        threading.Thread(target=self.fetch_loop, daemon=True).start()
         root.after(100, self.tick)
 
     def avail(self, w):
@@ -152,37 +146,39 @@ class Portfolio:
     def width_for(self, cols, gap=GAP):
         return 2 * PAD + (sum(cols) + gap * (len(cols) - 1)) * self.cw
 
-    # ---- data (thread) ----
-    def fetch_loop(self):
-        last_acct = 0.0
-        while True:
-            try:
-                if self.positions is None or time.monotonic() - last_acct >= ACCOUNT_EVERY or self.refresh.is_set():
-                    since = time.time() if self.refresh.is_set() else None  # (orders changed: fresh balances)
-                    self.refresh.clear()
-                    acct = orders.account()
-                    tok = access_token()
-                    pos = request("GET", f"/accounts/{acct}/positions", tok)["data"]["items"]
-                    path = f"/accounts/{acct}/balances"  # (shared with trade windows' buying power)
-                    bal = shared.get(path, ACCOUNT_EVERY, since, fetch=lambda: request("GET", path, tok))[0]["data"]
-                    self.positions, self.balances, last_acct = pos, bal, time.monotonic()
-                self.marks = fetch_marks(self.positions)
-                self.dirty = True  # the rows first; then the ticks of symbols new here
-                for p in self.positions:  # tick sizes, once per symbol (orders caches them; stocks: no request)
-                    if p["symbol"] not in self.insts and p["instrument-type"] in TICKED:
-                        try:
-                            self.insts[p["symbol"]] = orders.typed(p["instrument-type"], p["symbol"])
-                        except (OSError, orders.ApiError) as e:  # no answer: asked again next time
-                            if isinstance(e, orders.ApiError) and e.definite:
-                                self.insts[p["symbol"]] = None
-                        except Exception:  # not listed / not understood: shown as given
-                            self.insts[p["symbol"]] = None
-                self.ok_at, self.failed = time.time(), False
-            except Exception as e:  # network / API: keep the last values, show the failure
-                self.failed = True
-                self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
+    # ---- data ----
+    def on_account(self, m):
+        """The session's positions and balances (None: not loaded yet)."""
+        self.ok = m["ok"]
+        if m["positions"] is None or m["balances"] is None:
+            return
+        if self.positions is None or quoted(m["positions"]) != quoted(self.positions):
+            self.marks_at = time.time()  # (new symbols: their first marks are due)
+        self.positions, self.balances, self.dirty = m["positions"], m["balances"], True
+        link.want_quotes(quoted(self.positions))
+
+    def find_ticks(self):
+        """The tick sizes of symbols new here, once per symbol (orders caches them; stocks: no
+        request), on a thread: the rows don't wait for them."""
+        todo = [p for p in self.positions or [] if p["symbol"] not in self.insts and p["instrument-type"] in TICKED]
+        if not todo or self.looking:
+            return
+        self.looking = True
+
+        def work():
+            for p in todo:
+                try:
+                    self.insts[p["symbol"]] = orders.typed(p["instrument-type"], p["symbol"])
+                except (OSError, orders.ApiError) as e:  # no answer: asked again next time
+                    if isinstance(e, orders.ApiError) and e.definite:
+                        self.insts[p["symbol"]] = None
+                except Exception:  # not listed / not understood: shown as given
+                    self.insts[p["symbol"]] = None
             self.dirty = True
-            self.refresh.wait(QUOTE_EVERY)
+            if any(p["symbol"] not in self.insts for p in todo):
+                time.sleep(PACE)
+            self.looking = False
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- drawing ----
     def on_scroll(self, e):
@@ -236,7 +232,7 @@ class Portfolio:
 
     def trade(self, symbol):
         """A row click: the portfolio's link group takes symbol (its trade windows: default
-        form), and so does every ungrouped trade window (none: one opens beside this window)."""
+        form), and so does every ungrouped trade window (none: nothing opens)."""
         def done(r):
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))
@@ -263,17 +259,18 @@ class Portfolio:
             if op == "close":
                 self.root.destroy()
                 return
-            if op == "orders":
-                self.refresh.set()  # a fill changes positions and balances
+            if op == "account":
+                self.on_account(m)
+            elif op == "quotes":
+                marks, self.marks_at = marks_of(m["items"]), time.time()
+                if marks != self.marks:
+                    self.marks, self.dirty = marks, True
             elif op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])
-        if not self.ok_at:  # never loaded: a failure is a problem from the start
-            link.health("account", f"account data: {self.err}" if self.failed else None)
-        if self.ok_at:  # no clock; only old data is marked
-            stale = self.failed or time.time() - self.ok_at > STALE_S
-            link.health("account", f"account data: {self.err if self.failed else 'no update'}" if stale else None)
-            if stale != self.stale:  # old values: dim (the controller board says why)
-                self.stale, self.dirty = stale, True
+        self.find_ticks()
+        stale = not self.ok or bool(link.quoted) and age(self.marks_at) > LATE
+        if stale != self.stale:  # old values: dim (the controller board says why)
+            self.stale, self.dirty = stale, True
         if self.dirty:
             self.dirty = False
             self.draw()
@@ -283,8 +280,9 @@ class Portfolio:
 def main():
     global link
     wid, a = parse_args(lambda p: None)
-    st = a.state if wid is not None else {}
-    link = Link(wid, want=["orders"])
+    need_session(wid)
+    st = a.state
+    link = Link(wid, want=["account"])
     root = tk.Tk()
     root.title("portfolio")
     setup_window(root, link, st.get("geometry"), cells=DEFAULT_CELLS)

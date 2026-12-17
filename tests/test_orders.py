@@ -1,3 +1,4 @@
+import time
 from decimal import Decimal
 
 import pytest
@@ -69,18 +70,23 @@ def test_session_order_ops(tmp_path, monkeypatch):
     monkeypatch.setattr(orders, "place", lambda b: placed.append(b) or {"order": FILLED, "warnings": []})
     monkeypatch.setattr(orders, "preview", lambda b: previewed.append(b) or {"order": {}, "warnings": []})
     monkeypatch.setattr(orders, "live", lambda: [FILLED] if placed else [])
+    s.feed.refresh()  # (the first read: none)
     wid = s.open("orders")
     c = connect(s, wid)  # plain hello: no pushes wanted
     s.handle(c, {"op": "hello", "id": wid, "want": ["orders"]})
-    assert c.sent[-1] == {"op": "orders", "orders": []}
+    assert c.sent[-1] == {"op": "orders", "orders": [], "ok": True}
     r = s.handle(None, {"op": "order", "symbol": "f", "side": "sell", "quantity": 3, "type": "Market", "dry_run": True})
     assert r["ok"] and r["dry_run"] and previewed[0]["legs"][0]["action"] == "Sell to Close" and not placed
-    r = s.handle(c, {"op": "order", "ref": 5, "symbol": "F", "side": "buy", "quantity": 3, "price": "11.96"})
-    assert r["op"] == "reply" and r["ref"] == 5 and r["ok"]
+    assert s.handle(c, {"op": "order", "ref": 5, "symbol": "F", "side": "buy", "quantity": 3, "price": "11.96"}) is None
+    end = time.time() + 3
+    while not (r := next((m for m in c.sent if m["op"] == "reply"), None)) and time.time() < end:
+        time.sleep(0.005)  # (answered once tastytrade has: on a thread of its own)
+    assert r["ref"] == 5 and r["ok"]
     assert placed[0]["legs"][0]["action"] == "Buy to Open"
-    assert c.sent[-1]["op"] == "orders" and c.sent[-1]["orders"][0]["order_id"] == 7
+    s.feed.publish()  # (run()'s thread does)
+    assert [m["orders"][0]["order_id"] for m in c.sent if m["op"] == "orders" and m["orders"]][-1] == 7
     assert s.handle(None, {"op": "orders"})["orders"][0]["fill_price"] == "11.9567"
-    assert s.wants_orders()
+    assert s.wants("orders")
     bad = s.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 0, "price": "1"})
     assert bad == {"ok": False, "error": "quantity must be > 0"}
 

@@ -5,13 +5,13 @@ boxes right.
   type mid (qty empty, day, the session now; the side stays).
 - type first: a button per type, abbreviated as the orders list (mid mkt lmt stp stl,
   orders.TYPE_CODE), the chosen one selected (as the chart's bar size).
-- bid, mid, ask (8 chars each in a new window, QUOTE_CHARS; a wider window widens the value column 3 chars at a time, a char each, up to QUOTE_MAX, step_width; centered in three buttons filling the value column; pushed by the session from the source auto mid prices from (quotes.Books): the live feed on every update where `orders.streamed` trusts it and it is live, else the REST snapshot once a second; mid: the plain mid (Instrument.mid, auto mid's) on the nearest tick), then the price box (named price); clicking one puts it
+- bid, mid, ask (8 chars each in a new window, QUOTE_CHARS; a wider window widens the value column 3 chars at a time, a char each, up to QUOTE_MAX, step_width; centered in three buttons filling the value column; pushed by the session every second, as auto mid prices from (quotes.Books); mid: the plain mid (Instrument.mid, auto mid's) on the nearest tick), then the price box (named price); clicking one puts it
   in the price box (the stop box for stop orders), and turns an auto mid or market order into a
   limit order.
 - Boxes the type doesn't use are grayed out and not sent (price: lmt, stl, bracket only; stop:
   stp, stl, bracket only; after, last: not under mid). Dim text in an empty box is what
   the order would go out with as it is (show_hints): price (price_now, sent when nothing is
-  typed) lmt the mid now, exact (11.705 between ticks; sent rounded toward the fill side, side_price), while the quote is under PRICE_FRESH_S old; stl the stop
+  typed) lmt the mid now, exact (11.705 between ticks; sent rounded toward the fill side, side_price), while the quote is under LATE s old; stl the stop
   (a limit at the stop); a bracket none; after the time now (ET); nothing where there is no such
   value (an empty one the order needs is refused). - + on an empty price steps from its dim
   value. A type picked is taken as meant: the boxes it grays out are emptied (set_type); what
@@ -86,13 +86,10 @@ boxes right.
   session refreshes the orders before replying, so a push that came first (filled at once) is
   checked again once the reply names the order. Selling a long position closes it, selling with none opens a
   short; buying likewise closes a short.
-
-Standalone (development, can't place orders): python3 -m kurumi_trade.widgets.trade [SYMBOL]
 """
 import json
 import math
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-import re
 import threading
 import time
 import tkinter as tk
@@ -101,22 +98,19 @@ from datetime import datetime
 
 from .. import market, orders, ui
 from ..orders import TIF_LABEL, TYPE_LABEL
-from ..api import ApiError
-from .base import Link, parse_args, setup_window
+from ..api import ApiError, unanswered, why
+from ..timing import LATE, PACE, Backoff, Trouble, age
+from .base import Link, need_session, parse_args, setup_window, until_answered
 from .symbolbox import FULL_SYMBOL_CHARS, SymbolBox, default_px, long_px
 
-QUOTE_EVERY = 1.0  # standalone (no session): seconds between REST quote snapshots
-QUOTE_STALE_S = 10  # no good quote for this long: a problem (health)
 EXT_TYPES = ("Limit", "Stop Limit", orders.AUTO_MID)  # types tastytrade takes outside regular hours (dry runs)
 OPTION_EXT_TYPES = ("Limit", orders.AUTO_MID)  # options: overnight stop / stop limit refused ("ineligible", dry run XSP)
-PRICE_FRESH_S = 2  # an empty limit price goes out at the mid only while the quote is this fresh
 TYPES = [orders.AUTO_MID, "Market", "Limit", "Stop", "Stop Limit"]  # menu order; first = default (a bracket: kind())
 TIF_CHOICES = [("day", "day"), ("gtc", "good till canceled")]
 SESSION_CHOICES = [("regular", "regular"), ("extended", "extended"), ("overnight", "overnight")]  # (none open: the box shows empty, not a choice)
 TIF_API = {("day", "regular"): "Day", ("gtc", "regular"): "GTC",           # (tif, session) ->
            ("day", "extended"): "Ext", ("gtc", "extended"): "GTC Ext",     # API time-in-force
            ("day", "overnight"): "Ext Overnight", ("gtc", "overnight"): "GTC Ext Overnight"}
-BP_EVERY = 5.0  # seconds between buying power refreshes
 OPTION_MULT = 100  # equity options: shares per contract (only standard 100-share chains are listed)
 OPTION_FEE = Decimal("1.12")  # equity options: fees per contract opened (dry run SPY: commission 1.00,
 # clearing 0.10, regulatory 0.02; the commission's 10-contract cap per leg left out: avail errs low)
@@ -133,7 +127,7 @@ QTY_CHARS = 5  # pos / avail are sized for quantities up to 5 chars ("pos 10000"
                # widen them; bid / mid / ask take the width of the prices shown
 
 link = None
-net = {"sym": None, "ok_at": 0.0, "err": None}  # Instrument whose quote is kept in `quote` (session pushes / poll_quotes())
+net = {"sym": None, "ok_at": 0.0, "err": None}  # Instrument whose quote is kept in `quote` (session pushes)
 quote = {}  # {"bidPrice", "askPrice", "bidSize", "askSize"} of net["sym"] (a size None: missing)
 
 
@@ -141,26 +135,9 @@ def num(v):
     return v if isinstance(v, (int, float)) and not math.isnan(v) else None
 
 
-def poll_quotes():
-    """Standalone only (no session to push quotes): the quote of net["sym"] every QUOTE_EVERY
-    seconds from the REST snapshot (orders.quote). The mid shown is the plain mid rounded to
-    the nearest tick; auto mid rounds it toward its side (up buying, down selling)."""
-    while True:
-        sym = net["sym"]
-        if sym:
-            try:
-                b, a, bs, as_ = orders.quote(sym)  # sym: an orders.Instrument
-                if sym == net["sym"]:
-                    quote.update(bidPrice=float(b), askPrice=float(a), bidSize=bs, askSize=as_)
-                    net["ok_at"], net["err"] = time.monotonic(), None
-            except Exception as e:  # network hiccup / no quote: keep the last one (health shows it)
-                net["err"] = e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
-        time.sleep(QUOTE_EVERY)
-
-
 def watch(sym):
     net["sym"] = sym
-    net["ok_at"], net["err"] = time.monotonic(), None  # a new symbol's first quote is due
+    net["ok_at"], net["err"] = time.time(), None  # a new symbol's first quote is due
     quote.clear()
     link.send({"op": "quote", "symbol": sym.symbol})  # the session pushes it (push_quotes)
 
@@ -175,7 +152,7 @@ def on_quote(m):
         return
     quote.update(bidPrice=float(m["bid"]), askPrice=float(m["ask"]), bidSize=m.get("bid_size"),
                  askSize=m.get("ask_size"))
-    net["ok_at"], net["err"] = time.monotonic(), None
+    net["ok_at"], net["err"] = time.time(), None
 
 
 def bp_prices(type, price, stop, mid, far=None, side_mid=None):
@@ -224,18 +201,21 @@ class Trade:
         self.inst = None            # orders.Instrument once resolved
         self.margin = None          # futures / futures options: (buying power one contract uses, at price)
         self.margin_busy = False    # a margin dry run is out (one at a time)
-        self.margin_after = 0.0     # monotonic time before which a failed one isn't tried again
+        self.margin_wait = Backoff()  # a failed one isn't tried again before
         self.pos = None             # (signed shares, average open price) once loaded
         self.bp = None              # buying power for this kind of order (Decimal) once loaded
         self.last_oids = []         # orders placed from here (a bracket: its two), followed on the status line
         self.reset_next = False     # the pending symbol came from a chart's trade button
         self.form_next = st.get("form")  # values to fill in once the symbol shows (portfolio / orders row)
-        self.bp_err = None          # the last buying power load's failure (health)
+        self.bp_err = Trouble()     # the margin dry run failing (health)
+        self.hours_err = Trouble()  # the session hours failing to load (health)
+        self.account = None         # the session's last {"op": "account"}: positions, balances
         self.busy = False
         self.bpe = {}               # side -> [buying power changes] of the last dry runs (bp row)
-        self.bpe_due = None         # monotonic time of the last trade / form change not yet dry run
+        self.bpe_wait = Backoff()   # dry runs without an answer aren't tried again before
+        self.bpe_due = None         # time.time() of the last trade / form change not yet dry run
         self.bpe_gen = 0            # form changes so far: an older dry run's result is dropped
-        self.bpe_err = None         # the last dry runs' failure (health)
+        self.bpe_err = Trouble()    # the dry runs failing (health)
         self.bpe_pos = False        # the position loaded since (tick: estimate again)
         self.bpe_done = None        # (gen, inst, effects, error) from a dry-run thread, for tick
         self.cell_text = {}
@@ -332,6 +312,7 @@ class Trade:
         sess = None  # (a session picked isn't restored: the one now applies)
         self.tif, self.session = tif, sess  # session: the user's pick, None: the session now
         self.sess_shown = None  # what the session box shows (show_session)
+        self.hours_busy = False
         self.allowed = None  # the sessions the symbol trades in (orders.sessions), None: unknown
         self.tif_set = tif != DEFAULT_TIF[0]  # the time was entered (picked, an orders row): else the default, dim
         self.tif_dd = ui.Dropdown(row("tif", "time"), f, TIF_CHOICES, tif, self.pick_tif)
@@ -416,23 +397,31 @@ class Trade:
         self.update_cells()  # before the first sizing: the cells set the width
         self.set_type(self.type)
         self.sized = bool(st.get("geometry"))  # a saved size was restored by setup_window
-        self.beside = st.get("beside")  # opened for another window (its geometry): go to its right
         self.qty.trace_add("write", lambda *a: link.report(quantity=self.qty.get()))
         self.resolved = None  # (symbol, error) from a resolve thread, picked up in tick()
         self.open_symbol(st.get("symbol") or "SPY")
-        self.load_bp()
+        self.load_hours()
         root.after(100, self.tick)
 
     # ---- symbol ----
     def open_symbol(self, raw):
+        self.open_gen = gen = getattr(self, "open_gen", 0) + 1
+
         def work():
             try:
-                inst = orders.instrument(raw)
+                inst = until_answered(lambda: orders.instrument(raw), lambda: gen == self.open_gen,
+                                      "symbol", f"opening {raw}")
+                if inst is None:  # (another one picked meanwhile)
+                    return
                 inst.sessions = orders.sessions(inst)  # (looked up here, off the Tk thread)
-                orders.load_hours()  # (the stock session times: the session now)
-                self.resolved = (inst, None)
-            except (LookupError, ApiError, OSError, KeyError) as e:
-                self.resolved = (None, str(e))  # (the box names the symbol)
+                try:
+                    orders.load_hours()  # (the stock session times: the session now)
+                except (ApiError, OSError, KeyError):  # (load_hours goes on asking)
+                    pass
+                if gen == self.open_gen:
+                    self.resolved = (inst, None)
+            except (LookupError, ApiError, KeyError) as e:
+                self.resolved = (None, why(e) if isinstance(e, ApiError) else str(e))  # (the box names the symbol)
         threading.Thread(target=work, daemon=True).start()
 
     def reset_inputs(self):
@@ -508,9 +497,10 @@ class Trade:
 
         def work():
             try:
-                got = (raw, orders.trigger(raw), None)
-            except (LookupError, ApiError, OSError, KeyError) as e:
-                got = (raw, None, str(e))
+                got = (raw, until_answered(lambda: orders.trigger(raw), lambda: gen == self.cond_gen,
+                                           "condition", f"opening {raw}"), None)
+            except (LookupError, ApiError, KeyError) as e:
+                got = (raw, None, why(e) if isinstance(e, ApiError) else str(e))
             if gen == self.cond_gen:  # (not cleared or replaced meanwhile)
                 self.cond_resolved = got
         threading.Thread(target=work, daemon=True).start()
@@ -542,7 +532,6 @@ class Trade:
     def show_symbol(self, inst):
         switching = self.inst is not None  # the first symbol keeps its saved state
         self.inst, self.symbol, self.pos, self.margin = inst, inst.symbol, None, None
-        self.margin_after = 0.0  # (a new symbol's dry run goes out at once)
         self.bpe = {}  # (the last symbol's effect isn't this one's)
         self.allowed = getattr(inst, "sessions", None)
         if self.session and self.allowed and self.session not in self.allowed:
@@ -554,45 +543,50 @@ class Trade:
         self.price.set(""), self.stop.set("")  # a price typed for the last symbol is wrong here
         self.cleared = {}
         watch(inst)
-        self.load_position()
+        self.load_account()
         self.show_rows()
-        self.load_bp(again=False)
+        self.load_hours(again=False)
         link.report(symbol=inst.link)  # the group follows (charts, options)
 
-    def load_position(self):
-        inst = self.inst
-        if inst is None:
+    def on_account(self, m):
+        """The session's positions and balances (None: not loaded yet)."""
+        self.account = m
+        self.load_account()
+
+    def load_account(self):
+        """The symbol's position and the buying power, from what the session last sent."""
+        m, inst = self.account, self.inst
+        if inst is None or not m:
             return
+        if m["positions"] is not None and (p := orders.held(m["positions"], inst)) != self.pos:
+            self.pos = p
+            self.bpe_pos = True  # opening vs closing may differ now: estimate again (tick)
+        if m["balances"] is not None:
+            self.bp = orders.buying_power(inst, m["balances"])
 
-        def work():
-            try:
-                p = orders.position(inst)
-            except (ApiError, OSError, KeyError):
-                return
-            if inst is self.inst:
-                self.pos = p
-                self.bpe_pos = True  # opening vs closing may differ now: estimate again (tick)
-        threading.Thread(target=work, daemon=True).start()
-
-    def load_bp(self, again=True):
-        """Refresh the buying power now and, with again, every BP_EVERY seconds."""
+    def load_hours(self, again=True):
+        """Keep the session hours the session now is told by current (the main session asks
+        tastytrade only once they are old); again: every PACE s."""
         inst = self.inst
+        if again:
+            self.root.after(int(PACE * 1000), self.load_hours)
+        if self.hours_busy:
+            return
+        self.hours_busy = True
 
         def work():
             try:
-                orders.load_hours()  # (kept current for the session now; cached)
-                if inst is not None:
-                    orders.sessions(inst)  # (options: today's session times, looked up again once old)
-                bp = orders.buying_power(inst, BP_EVERY)  # (the portfolio's, if it has one this fresh)
+                if inst is not None:  # (options: today's session times)
+                    allowed = orders.sessions(inst)
+                    if allowed and inst is self.inst:
+                        self.allowed = allowed
+                orders.load_hours()
+                self.hours_err.set(None)
             except (ApiError, OSError, KeyError, InvalidOperation, ValueError) as e:
-                self.bp_err = e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
-                return
-            self.bp_err = None
-            if inst is self.inst:
-                self.bp = bp
+                self.hours_err.set(why(e))
+            finally:
+                self.hours_busy = False
         threading.Thread(target=work, daemon=True).start()
-        if again:
-            self.root.after(int(BP_EVERY * 1000), self.load_bp)
 
     def load_margin(self):
         """Futures and futures options: the buying power one contract uses, from a dry run of one
@@ -601,7 +595,7 @@ class Trade:
         Equity options need none: premium x 100 and fees (available)."""
         inst = self.inst
         if (inst is None or inst.type not in ("Future", "Future Option") or self.margin is not None
-                or self.margin_busy or time.monotonic() < self.margin_after
+                or self.margin_busy or self.margin_wait.left()
                 or not (mid := self.quote_price("mid"))):
             return
         self.margin_busy = True
@@ -610,11 +604,14 @@ class Trade:
             try:
                 p = inst.to_tick(mid)
                 m = (orders.margin(inst, "buy", p), p)
+                self.margin_wait.ok()
+                self.bp_err.set(None)
             except (ApiError, OSError, KeyError, InvalidOperation, ValueError) as e:
-                self.bp_err = e.reasons() if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
-                m, self.margin_after = None, time.monotonic() + BP_EVERY  # (tried again then)
+                self.bp_err.set(why(e))
+                self.margin_wait.failed(e)  # (tried again then)
+                m = None
             if inst is self.inst and m is not None:
-                self.margin, self.bp_err = m, None
+                self.margin = m
             self.margin_busy = False
         threading.Thread(target=work, daemon=True).start()
 
@@ -649,17 +646,16 @@ class Trade:
         return self.instr().to_tick(v)
 
     def use_price(self, k):
-        """bid / mid / ask clicked: the box the order uses takes it (stop: the stop box; limit,
-        stop limit, bracket: the price box); auto mid and market have no price: they become
-        limit orders (one of the two type switches the form makes; the other: pick_cond)."""
+        """bid / mid / ask clicked: the price box takes it (limit, stop limit, bracket); never the
+        stop, which is the user's own (a stop order: nothing); auto mid and market have no price:
+        they become limit orders (one of the two type switches the form makes; the other:
+        pick_cond)."""
         v = self.quote_price(k)
-        if v is None:
+        if v is None or self.kind() == "Stop":
             return
         if self.kind() in (orders.AUTO_MID, "Market"):
             self.set_type("Limit")
-        # (the mid exact, as shown: rounded toward the fill side when sent; a stop on the tick)
-        (self.stop if self.kind() == "Stop" else self.price).set(
-            f"{self.to_tick(v):f}" if self.kind() == "Stop" else self.exact_text(v))
+        self.price.set(self.exact_text(v))  # the mid exact, as shown: rounded toward the fill side when sent
 
     def step_price(self, var, d):
         """- + on the price or stop box: a tick down / up from its value; empty, from the value
@@ -685,7 +681,7 @@ class Trade:
     def price_now(self):
         """The limit price the order goes out at (what an empty price box shows dim): the box, or
         empty: limit the mid now, exact (rounded toward the fill side when sent: side_price),
-        while the quote is under PRICE_FRESH_S old; stop
+        while the quote is under LATE s old; stop
         limit the stop (a limit at the stop: the mid now would be on the wrong side of the market
         once it triggers); a bracket none. "": refused, "price: none entered"."""
         v = self.price.get().strip()
@@ -697,7 +693,7 @@ class Trade:
         if k != "Limit":
             return ""
         m = self.quote_price("mid")
-        fresh = time.monotonic() - net["ok_at"] < PRICE_FRESH_S
+        fresh = age(net["ok_at"]) <= LATE
         return "" if m is None or not fresh or self.qbtns["mid"].disabled else self.exact_text(m)
 
     def qty_now(self):
@@ -852,7 +848,7 @@ class Trade:
         self.update_cells()  # the boxes' full width (self.full_px), from the value rows
         if not self.sized:  # a new window: DEFAULT_COLS x DEFAULT_ROWS cells
             w, h = ui.cells_size(r, DEFAULT_COLS, DEFAULT_ROWS)
-            r.geometry(f"{w}x{h}{self.beside_pos(w, h)}")
+            r.geometry(f"{w}x{h}")
             self.sized = True
             r.update_idletasks()
         least = self.width_at(self.least_px())  # the prices shown in full
@@ -864,19 +860,6 @@ class Trade:
             self.stepping = True
             r.bind("<Configure>", lambda e: e.widget is r and self.step_width(), add="+")
         self.step_width()
-
-    def beside_pos(self, w, h):
-        """"+X+Y" for a new window opened for another one (self.beside, its geometry): to its
-        right, top aligned; against the screen's right / bottom edge where it doesn't fit. "" if
-        there is none."""
-        m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", self.beside or "")
-        if not m:
-            return ""
-        bw, _, bx, by = map(int, m.groups())
-        left, top, sw, sh = ui.screen_area(self.root)
-        x = min(bx + bw, int(left + sw) - w)
-        y = min(by, int(top + sh) - h - ui.TITLE_BAR)
-        return f"+{max(int(left), x)}+{max(int(top), y)}"
 
     def step_width(self):
         """The value column for the window's width: its width in a least wide window, and 3
@@ -1054,7 +1037,7 @@ class Trade:
         """A trade came in or a form value changed: the shown effect is old (dim) until the
         dry runs for the form as it is now (bp_run, DRY_WAIT after the last change)."""
         self.bpe_gen += 1
-        self.bpe_due = time.monotonic()
+        self.bpe_due = time.time()
         self.show_bp()
 
     def bp_run(self):
@@ -1062,7 +1045,7 @@ class Trade:
         last change), at the prices bp_prices names. Prices moving afterwards don't rerun it:
         only a new trade or a form change does. Waits for the symbol, and the quote auto mid /
         market need."""
-        if self.bpe_due is None or time.monotonic() - self.bpe_due < DRY_WAIT or self.inst is None:
+        if self.bpe_due is None or age(self.bpe_due) < DRY_WAIT or self.inst is None or self.bpe_wait.left():
             return
         inst, gen = self.inst, self.bpe_gen
         try:
@@ -1091,7 +1074,7 @@ class Trade:
             dry = orders.preview
 
         def work():
-            out, err = {}, None
+            out, err, again = {}, None, False
             for side in ("buy", "sell"):
                 vals = []
                 for p in prices[side]:
@@ -1107,11 +1090,13 @@ class Trade:
                             d = json.loads(e.body)["data"]
                             d["buying-power-effect"]
                         except (ValueError, KeyError, TypeError):
-                            err = e.reasons()
+                            err, again = why(e), unanswered(e)
+                            self.bpe_wait.failed(e)
                             vals = []
                             break
                     except OSError as e:
-                        err = f"{type(e).__name__}: {e}"
+                        err, again = why(e), True
+                        self.bpe_wait.failed(e)
                         vals = []
                         break
                     try:
@@ -1120,7 +1105,9 @@ class Trade:
                         vals = []
                         break
                 out[side] = vals
-            self.bpe_done = (gen, inst, out, err)  # shown by tick (Tk only on its own thread)
+            if err is None:
+                self.bpe_wait.ok()
+            self.bpe_done = (gen, inst, out, err, again)  # shown by tick (Tk only on its own thread)
         threading.Thread(target=work, daemon=True).start()
 
     def show_bp(self):
@@ -1227,7 +1214,6 @@ class Trade:
             warnings = [w.get("message") for w in r.get("warnings", [])]
             for i, o in enumerate(placed):
                 self.show_order(orders.summary(o), () if i else warnings)
-            self.load_position()
         # the session refreshes the orders before it replies: their push (e.g. filled at once)
         # may have come first, and the feed only pushes changes, so look there too
         self.on_orders(self.orders_seen)
@@ -1279,8 +1265,6 @@ class Trade:
         for o in items:
             if o["order_id"] in self.last_oids:
                 self.show_order(o)
-        if any(o["symbol"] == self.symbol for o in items):
-            self.load_position()
 
     # ---- session ----
     def set_group(self, group):
@@ -1294,6 +1278,8 @@ class Trade:
             return False
         if op == "orders":
             self.on_orders(m["orders"])
+        elif op == "account":
+            self.on_account(m)
         elif op == "quote":
             on_quote(m)
         elif op == "set":
@@ -1317,12 +1303,14 @@ class Trade:
             self.qty_seen = None
             self.bp_stale()  # the implied quantity moved (pos loaded, avail with the price): estimate again
         self.show_hints()  # (the mid and the time move without a form change)
-        old = net["sym"] and time.monotonic() - net["ok_at"] > QUOTE_STALE_S  # health
-        link.health("quotes", f"quotes: {net['err'] or 'no update'}" if old else None)
+        old = net["sym"] and age(net["ok_at"]) > LATE
+        link.health("quote", f"quote: {net['err'] or 'no update'}" if old else None)
         for b in self.qbtns.values():  # old quotes: bid / mid / ask dim, not usable (the board says why)
             if b.disabled != bool(old):
                 b._set(disabled=bool(old))
-        link.health("bp", f"buying power: {self.bp_err}" if self.bp_err else None)
+        for key, what, t in (("bp", "buying power", self.bp_err), ("hours", "session hours", self.hours_err),
+                             ("bpe", "buying power effect", self.bpe_err)):
+            link.health(key, f"{what}: {t.text()}" if t.text() else None)
         if self.cond_resolved:
             (_, cond, err), self.cond_resolved = self.cond_resolved, None
             if err:
@@ -1353,12 +1341,14 @@ class Trade:
             self.bpe_pos = False
             self.bp_stale()
         if self.bpe_done:
-            (gen, inst, out, err), self.bpe_done = self.bpe_done, None
+            (gen, inst, out, err, again), self.bpe_done = self.bpe_done, None
             if gen == self.bpe_gen and inst is self.inst:  # (not for an older form or symbol)
-                self.bpe, self.bpe_err = out, err
+                self.bpe = out
+                self.bpe_err.set(err)
+                if again and self.bpe_due is None:  # no answer: asked again
+                    self.bpe_due = time.time()
                 self.show_bp()
         self.bp_run()
-        link.health("bpe", f"buying power effect: {self.bpe_err}" if self.bpe_err else None)
         self.update_cells()
         for b in (self.buy, self.sell):
             b._set(disabled=self.busy or not self.symbol)
@@ -1366,14 +1356,10 @@ class Trade:
 
 def main():
     global link
-
-    def standalone_args(p):
-        p.add_argument("symbol", nargs="?", default="SPY")
-    wid, a = parse_args(standalone_args)
-    st = a.state if wid is not None else {"symbol": a.symbol}
-    link = Link(wid, want=["orders"])
-    if not link.conn:  # standalone: no session pushes quotes
-        threading.Thread(target=poll_quotes, daemon=True).start()
+    wid, a = parse_args(lambda p: None)
+    need_session(wid)
+    st = a.state
+    link = Link(wid, want=["orders", "account"])
     root = tk.Tk()
     root.title(st.get("symbol") or "trade")
     setup_window(root, link, st.get("geometry"))

@@ -6,7 +6,7 @@ tastytrade app), with quotes; symbols can be added and deleted here.
   the top bar), and the symbol box ("symbol" while empty): a picked stock, index (VIX, SPX),
   futures contract or option is added at the end of the list. A futures root (/NNQ, listed
   first in the search) is added as the root, as tastytrade's own lists: the row follows the
-  front contract (tastytrade's active month, looked up again every orders.FRONT_TTL s, so a roll
+  front contract (tastytrade's active month, looked up again every KEEP s, so a roll
   shows), quoted at that contract and shown as /NNQ with its month in dim (Z6); a click gives
   the contract. A contract picked (/NNQH7) is added as that contract.
 - Row per symbol, in the list's own order (never sorted here): symbol, last, % change, date,
@@ -18,7 +18,7 @@ tastytrade app), with quotes; symbols can be added and deleted here.
   (or else the next one) is the stock's last before its earnings report, the session to act
   in before the release (market.earnings_session: tastytrade's expected report date; AMC on
   D: D's session; BMO on D: the trading day before; an unknown time: either). It shows from
-  the close before that session until its close. Dates are fetched every EARNINGS_EVERY s and
+  the close before that session until its close. Dates are read again every KEEP s and
   at once for a symbol new to the list; if that fails, the dates dim (the board says why).
   Futures and options: their last trading date instead (fetch_last_trade: a contract's
   last-trade-date, a root's front contract's; an option's stops-trading-at, so AM-settled
@@ -31,7 +31,7 @@ tastytrade app), with quotes; symbols can be added and deleted here.
   "halted" in red in place of the % change.
 - Rows act like buttons (hover highlight, as the chart's trade button): clicking one gives its
   symbol to the watchlist's group, if any (session op link_symbol; its trade windows reset),
-  and to every ungrouped trade window (none: one opens beside this window). Clicks act on
+  and to every ungrouped trade window (none: nothing opens). Clicks act on
   release. Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and
   its link group follows, as on a click.
 - Dragged (past ui.Carry.SLOP px), a row's symbol follows the pointer. Over the list it is
@@ -40,15 +40,12 @@ tastytrade app), with quotes; symbols can be added and deleted here.
   order at once and writes it to the account (as other edits: the list re-read first, the
   symbol put before the one it now precedes, so edits made elsewhere are kept); a failure puts
   the old order back, with the error dropped under the top row.
-- Quotes: the REST market-data snapshot (as the portfolio and trade widgets) every QUOTE_EVERY
-  s, one request per 100 symbols; the lists every LIST_EVERY s, so edits made in the tastytrade
-  app show up. If a fetch fails or nothing new came for STALE_S s, the last values stay and
-  the values turn dim (the problem itself is on the controller board).
+- Quotes and the lists come from the session (quotes every second; the lists every minute, so
+  edits made in the tastytrade app show up, and at once after an edit here). No quotes for
+  LATE s: the last values stay, dim (the problem itself is on the controller board).
 - Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first
   re-reads the list, then changes only its one symbol, so edits made elsewhere since the last
   refresh are kept. An edit that fails shows its error in red at the top right.
-
-Standalone (development): python3 -m kurumi_trade.widgets.watchlist
 """
 import threading
 import time
@@ -59,11 +56,12 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from .. import orders, shared, ui
-from ..api import access_token, request
+from .. import orders, ui
+from ..api import access_token, reads, request, why
 from ..market import FUT_ROOT, Calendar, earnings_session, futures_contracts, load_holidays, symbol_kind
+from ..timing import KEEP, LATE, PACE, Trouble, age
 from ..ui import clip
-from .base import Link, parse_args, setup_window
+from .base import Link, need_session, parse_args, setup_window
 from .symbolbox import FULL_SYMBOL_CHARS, SYMBOL_CHARS, SymbolBox, list_px, watch_px
 
 HEAD = ["symbol", "last", "%", "date"]
@@ -74,16 +72,11 @@ MIN_CHARS = [4, 4, 4, 5]      # narrower than a new window
 RIGHT = {1, 2}
 X_CHARS = 1                 # x, a gap after the last column
 PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0  # 1 char between columns in a new window (ui.columns)
-QUOTE_EVERY, LIST_EVERY = 2.0, 30.0
-EARNINGS_EVERY = 1800.0     # earnings dates (market-metrics), and at once for symbols new to the list
 _last_trade = {}            # option symbol -> its last trading date (YYYY-MM-DD, ET): never changes, kept
-STALE_S = 15
 CHUNK = 100                 # symbols per market-data request
 NEW = object()              # the dropdown's "new…" choice
 DELETE = object()           # the dropdown's "delete <list>…" choice
 ET = ZoneInfo("America/New_York")
-QUOTE_TYPE = {"Equity": "equity", "Future": "future", "Index": "index", "Cryptocurrency": "cryptocurrency",
-              "Equity Option": "equity-option", "Future Option": "future-option"}
 
 DEFAULT_CELLS = (5, 15)  # a new window's size in grid cells (cols, rows): the top row fits in full
 link = None
@@ -121,43 +114,37 @@ def row(entry, q, inst=None):
     return [orders.short_symbol(sym), fmt(last, inst), pct], chg, halted
 
 
-def fetch_quotes(ents):
-    """symbol -> market-data item for the entries, CHUNK symbols per request."""
-    out, todo = {}, [e for e in ents if e["instrument-type"] in QUOTE_TYPE]
-    for i in range(0, len(todo), CHUNK):
-        by = {}
-        for e in todo[i:i + CHUNK]:
-            by.setdefault(QUOTE_TYPE[e["instrument-type"]], []).append(urllib.parse.quote(e["symbol"], safe="/"))
-        qs = "&".join(f"{t}={','.join(s)}" for t, s in by.items())
-        path = f"/market-data/by-type?{qs}"  # (the same list in another window: shared)
-        got, _ = shared.get(path, QUOTE_EVERY, fetch=lambda: request("GET", path, access_token()))
-        for x in got["data"]["items"]:
-            out[x["symbol"]] = x
-    return out
-
-
-def list_quotes(ents, insts):
-    """A list's quotes: (fronts, quotes). fronts: its futures roots (/NNQ) -> front contract
-    (None: none listed), in one request; quotes: symbol -> market-data item, CHUNK symbols per
-    request, a root quoted at its front contract. insts (symbol -> Instrument, for tick sizes)
-    gets the roots' contracts and, once per symbol, the stocks' and futures' (orders caches them)."""
+def list_fronts(ents, insts):
+    """A list's futures roots (/NNQ) -> front contract (None: none listed), in one request. insts (symbol -> Instrument, for tick sizes) gets the roots' contracts
+    and, once per symbol, the stocks' and futures' (orders caches them)."""
     roots = [e["symbol"] for e in ents if e["instrument-type"] == "Future" and orders.is_future_root(e["symbol"])]
     got = orders.fronts(roots) if roots else {}
     fronts = {r: got.get(r) for r in roots}
-    quotes = fetch_quotes([{"symbol": f.symbol, "instrument-type": "Future"}
-                           if (f := fronts.get(e["symbol"])) else e for e in ents
-                           if not (e["symbol"] in fronts and fronts[e["symbol"]] is None)])
-    for root, f in fronts.items():
-        quotes[root] = quotes.get(f.symbol) if f else None
-        if f:
-            insts[root] = f
+    insts.update({r: f for r, f in fronts.items() if f})
     for e in ents:
         if e["symbol"] not in insts and e["instrument-type"] in ("Equity", "Future"):
             try:
                 insts[e["symbol"]] = orders.typed(e["instrument-type"], e["symbol"])
             except LookupError:
                 insts[e["symbol"]] = None
-    return fronts, quotes
+    return fronts
+
+
+def quoted(ents, fronts):
+    """The symbols to quote for a list (Link.want_quotes), a futures root at its front contract."""
+    by = {}
+    for e in ents:
+        sym, kind = e["symbol"], orders.QUOTE_KIND.get(e["instrument-type"])
+        if sym in fronts:
+            sym = fronts[sym] and fronts[sym].symbol
+        if kind and sym:
+            by.setdefault(kind, []).append(sym)
+    return by
+
+
+def with_roots(items, fronts):
+    """Quotes by the list's own symbols: a root's is its front contract's."""
+    return {**items, **{r: items.get(f.symbol) if f else None for r, f in fronts.items()}}
 
 
 def wl_path(name):
@@ -235,20 +222,21 @@ class Watchlist:
         self.pos = 0.0  # where the fingers scrolled to (ui.scroll_rows); top: drawn at
         self.hover = None
         # filled by the threads, read by the Tk thread
-        self.lists = None          # [watchlist] from the API, or None before the first load
-        self.quotes, self.insts = {}, {}
+        self.lists = None          # [watchlist] from the account, or None before the first load
+        self.items = {}            # the session's last quotes (symbol -> market-data fields)
+        self.quotes, self.insts = {}, {}  # quotes: items by the list's own symbols (with_roots)
         self.fronts = {}  # futures roots in the list (/NNQ) -> front contract (orders.front), None if none
-        self.ok_at, self.failed, self.err = None, False, None
+        self.ok_at, self.err = None, Trouble()  # last quotes; the symbols failing to be looked up
         self.cal = None             # the equity calendar (holidays), for the earnings mark
         self.earnings = {}          # stock symbol -> (expected report date, "BMO" / "AMC" / None)
-        self.earn_err = None        # the last earnings fetch failed: the marks dim
+        self.earn_at = 0.0          # when they were read
+        self.earn_err = Trouble()   # the earnings reads failing: the marks dim
         self.last_trade = {}        # futures / option symbol -> last trading date (YYYY-MM-DD, ET)
-        self.trade_err = None       # the last last-trading-date fetch failed: those dates dim
+        self.trade_err = Trouble()  # the last-trading-date reads failing: those dates dim
+        self.old = None             # what dims now (tick)
         self.busy = set()          # symbols being added / deleted
         self.gone = set()          # lists being deleted: hidden until the account has dropped them
         self.wake = threading.Event()
-        self.reload = None         # the lists changed then (an edit here or in another window):
-                                   # re-read now, an answer from after it
         self.dirty = True
         self.msgs = []             # errors from edit threads, shown by tick()
         threading.Thread(target=self.fetch_loop, daemon=True).start()
@@ -270,62 +258,65 @@ class Watchlist:
         return es
 
     # ---- data (thread) ----
+    def on_lists(self, items, sent):
+        """The account's watchlists, as the session asked for them at `sent` (time.time())."""
+        m = self.moved
+        if m and m["done"] and sent > m["done"]:  # this answer has the reorder: no override
+            self.moved = None
+        for k, done in list(self.removed.items()):  # this answer has the delete
+            if done and sent > done:
+                self.removed.pop(k, None)
+        # a list deleted here may still come back in an answer asked for before
+        self.gone &= {w["name"] for w in items}
+        lists = [w for w in items if w["name"] not in self.gone]
+        if lists != self.lists:
+            self.lists = lists
+            self.wake.set()
+        self.dirty = True
+
     def fetch_loop(self):
-        last_lists, last_earn = 0.0, 0.0
         while True:
             try:
-                if self.lists is None or self.reload or time.monotonic() - last_lists >= LIST_EVERY:
-                    since, self.reload = self.reload, None
-                    got, t0 = shared.get("/watchlists", LIST_EVERY, since,  # (shared with mini charts)
-                                         fetch=lambda: request("GET", "/watchlists", access_token()))
-                    items = got["data"]["items"]
-                    m = self.moved
-                    if m and m["done"] and t0 > m["done"]:  # this fetch has the reorder: no override
-                        self.moved = None
-                    for k, done in list(self.removed.items()):  # this fetch has the delete
-                        if done and t0 > done:
-                            self.removed.pop(k, None)
-                    # a list deleted here may still come back from a fetch that started before
-                    self.gone &= {w["name"] for w in items}
-                    self.lists = [w for w in items if w["name"] not in self.gone]
-                    last_lists = time.monotonic()
                 ents = self.current()
-                self.fronts, self.quotes = list_quotes(ents, self.insts)
-                self.ok_at, self.failed = time.time(), False
-                self.dirty = True  # the rows are complete: draw them before fetching earnings
+                self.fronts = list_fronts(ents, self.insts)
+                self.err.set(None)
+                link.want_quotes(quoted(ents, self.fronts))
                 stocks = {e["symbol"] for e in ents if e["instrument-type"] == "Equity"}
-                since = time.monotonic() - last_earn  # (after a failure, new symbols retry once a minute)
-                if stocks and (since >= EARNINGS_EVERY or stocks - set(self.earnings)
-                               and (self.earn_err is None or since >= 60)):
+                if stocks and (age(self.earn_at) > KEEP or stocks - set(self.earnings)):
                     try:
                         self.fetch_earnings(stocks)
-                        self.earn_err = None
+                        self.earn_err.set(None)
+                        self.dirty = True
                     except Exception as e:  # keep the last dates; the marks dim, the board says why
-                        self.earn_err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
-                    last_earn = time.monotonic()
+                        self.earn_err.set(why(e))
                 try:
+                    last = self.last_trade
                     self.fetch_last_trade(ents)
-                    self.trade_err = None
+                    self.trade_err.set(None)
+                    self.dirty = self.dirty or last != self.last_trade
                 except Exception as e:  # keep the last dates; they dim, the board says why
-                    self.trade_err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
+                    self.trade_err.set(why(e))
             except Exception as e:  # network / API: keep the last values, show the failure
-                self.failed = True
-                self.err = getattr(e, "reasons", None) and e.reasons() or f"{type(e).__name__}: {e}"
-            self.dirty = True
-            self.wake.wait(QUOTE_EVERY)
+                self.err.set(why(e))
+            self.wake.wait(PACE)
             self.wake.clear()
 
     def fetch_earnings(self, stocks):
         """Expected earnings report dates of the list's stocks (tastytrade market-metrics)."""
+        days = load_holidays(access_token())
         if self.cal is None:
-            self.cal = Calendar("equity", load_holidays(access_token()))
-        got, syms = {}, sorted(stocks)
+            self.cal = Calendar("equity", days)
+        self.cal.set_holidays(days)
+        got, syms, at = {}, sorted(stocks), time.time()
         for i in range(0, len(syms), CHUNK):
             q = urllib.parse.quote(",".join(syms[i:i + CHUNK]), safe=",/")
-            for it in request("GET", f"/market-metrics?symbols={q}", access_token())["data"]["items"]:
+            path = f"/market-metrics?symbols={q}"
+            items = request("GET", path, access_token())["data"]["items"]
+            at = min(at, reads.at(path))
+            for it in items:
                 er = it.get("earnings") or {}
                 got[it["symbol"]] = (er.get("expected-report-date"), er.get("time-of-day")) if er.get("visible") else (None, None)
-        self.earnings = {**{s: (None, None) for s in syms}, **got}
+        self.earnings, self.earn_at = {**{s: (None, None) for s in syms}, **got}, at
 
     def fetch_last_trade(self, ents):
         """Last trading dates of the list's futures and options. Futures (a root: its front
@@ -395,12 +386,11 @@ class Watchlist:
         return bool(d and self.cal and earnings_session(d, tod, self.cal, time.time() * 1000))
 
     def run_edit(self, label, work):
-        """work() (writes to the account) in a thread, then the lists are re-read; errors flash."""
+        """work() (writes to the account) in a thread, then the session re-reads the lists; errors flash."""
         def go():
             try:
                 work()
-                self.reload = time.time()
-                link.send({"op": "watchlists"})  # the other watchlist / mini charts windows re-read
+                link.send({"op": "watchlists"})  # the session reads the lists again, for every window
             except Exception as e:
                 self.msgs.append(f"{label}: " + (getattr(e, "reasons", None) and e.reasons() or str(e)))
             self.busy.discard(label)
@@ -593,7 +583,7 @@ class Watchlist:
         self.run_edit(f"delete list {name}", work)
 
     def show_list(self, name):
-        self.list, self.top, self.pos, self.quotes = name, 0, 0.0, {}
+        self.list, self.top, self.pos = name, 0, 0.0
         self.dd.set(name)
         link.report(list=name)
         self.wake.set()
@@ -672,7 +662,7 @@ class Watchlist:
                     if ed:
                         stock = kind not in ("Future", "Equity Option", "Future Option")
                         mark = stock and self.earnings_mark(sym)
-                        err = self.earn_err if stock else self.trade_err
+                        err = (self.earn_err if stock else self.trade_err).text()
                         ed = clip(ed, n)
                         if mark:
                             cv.create_rectangle(x, y + 1, x + len(ed) * self.cw, y + self.rh - 1, outline="",
@@ -712,7 +702,7 @@ class Watchlist:
 
     def select(self, sym):
         """A row click: the watchlist's link group takes the symbol, and every ungrouped trade
-        window (none: one opens beside this window)."""
+        window (none: nothing opens)."""
         def done(r):
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))
@@ -744,20 +734,24 @@ class Watchlist:
                 return
             if op == "set" and "group" in m:  # (a symbol from the group: nothing to show)
                 self.set_group(m["group"])
-            if op == "watchlists":  # edited in another window: re-read now
-                self.reload = time.time()
-                self.wake.set()
+            if op == "lists":
+                self.on_lists(m["items"], m["sent"])
+            if op == "quotes":
+                self.items, self.ok_at = m["items"], time.time()
         while self.msgs:
             self.flash(self.msgs.pop(0))
-        if not self.ok_at:
-            link.health("quotes", f"watchlist: {self.err}" if self.failed else None)
-        else:
-            stale = self.failed or time.time() - self.ok_at > STALE_S
-            link.health("quotes", f"watchlist: {self.err if self.failed else 'no update'}" if stale else None)
-            if stale != self.stale:
-                self.stale, self.dirty = stale, True
-        link.health("earnings", f"watchlist earnings dates: {self.earn_err}" if self.earn_err else None)
-        link.health("last_trade", f"watchlist last trading dates: {self.trade_err}" if self.trade_err else None)
+        link.health("quotes", f"watchlist: {self.err.text()}" if self.err.text() else None)
+        quotes = with_roots(self.items, self.fronts)
+        if quotes != self.quotes:
+            self.quotes, self.dirty = quotes, True
+        stale = bool(self.ok_at and link.quoted) and (bool(self.err.text()) or age(self.ok_at) > LATE)
+        if stale != self.stale:  # old quotes: dim (the board says why)
+            self.stale, self.dirty = stale, True
+        earn, trade = self.earn_err.text(), self.trade_err.text()
+        link.health("earnings", f"watchlist earnings dates: {earn}" if earn else None)
+        link.health("last_trade", f"watchlist last trading dates: {trade}" if trade else None)
+        if (bool(earn), bool(trade)) != self.old:
+            self.old, self.dirty = (bool(earn), bool(trade)), True
         if self.list is None and self.lists:  # first run: the first list
             self.show_list(self.lists[0]["name"])
         if self.dirty:
@@ -769,8 +763,9 @@ class Watchlist:
 def main():
     global link
     wid, a = parse_args(lambda p: None)
-    st = a.state if wid is not None else {}
-    link = Link(wid)
+    need_session(wid)
+    st = a.state
+    link = Link(wid, want=["watchlists"])
     root = tk.Tk()
     root.title("watchlist")
     setup_window(root, link, st.get("geometry"), cells=DEFAULT_CELLS)

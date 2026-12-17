@@ -2,9 +2,13 @@
 several, and none at all for a stock. Offline: every request is faked and counted."""
 from decimal import Decimal
 
+import json
+import time
+
 import pytest
 
-from kurumi_trade import market, orders
+from kurumi_trade import api as api_mod, market, orders
+from kurumi_trade.timing import KEEP
 
 D = Decimal
 
@@ -23,10 +27,13 @@ NNQ = [contract("NNQ", "U6", "2026-09-18", closing=True), contract("NNQ", "Z6", 
 
 @pytest.fixture
 def api(monkeypatch):
-    """Fakes market/orders requests and records every URL asked for."""
+    """Fakes tastytrade's answers and records every URL asked for."""
     seen = []
 
-    def fake(method, path, access, body=None):
+    def fake(method, path, *a, **k):
+        return json.dumps(answer(path)).encode()
+
+    def answer(path):
         seen.append(path)
         if path.startswith("/instruments/futures?"):
             items = []
@@ -42,17 +49,12 @@ def api(monkeypatch):
         if path.startswith("/instruments/cryptocurrencies/"):
             if path.endswith("/BTC%2FUSD"):
                 return {"data": {"symbol": "BTC/USD", "tick-size": "0.01"}}
-            raise market.ApiError(404, "Not Found")
+            raise api_mod.ApiError(404, "Not Found")
         raise AssertionError(f"unexpected request {path}")
 
-    monkeypatch.setattr(market, "request", fake)
-    monkeypatch.setattr(orders, "request", fake)
+    monkeypatch.setattr(api_mod, "_http", fake)
+    monkeypatch.setattr(api_mod, "access_token", lambda: "tok")
     monkeypatch.setattr(orders, "access_token", lambda: "tok")
-    monkeypatch.setattr(market, "access_token", lambda: "tok", raising=False)
-    orders._instruments.clear()
-    orders._fronts.clear()
-    market.clear_futures()
-    market._crypto.clear()
     return seen
 
 
@@ -161,26 +163,17 @@ def test_fronts_takes_one_request_for_every_root(api):
     assert got["/NES"].tick == D("0.25")
 
 
-def test_fronts_reuses_a_fresh_contract_and_matches_front(api):
-    one = orders.front("/NES")
-    n = len(api)
-    assert orders.fronts(["/NES"]) == {"/NES": one} and len(api) == n   # fresh: no request
-    assert orders.instrument("/NES") is one                            # the root keeps its contract
-
-
-def test_fronts_rolls_once_the_contract_is_stale(api, monkeypatch):
-    orders.fronts(["/NES"])
-    n = len(api)
-    monkeypatch.setattr(orders, "FRONT_TTL", -1)      # the contract we picked is stale
-    monkeypatch.setattr(market, "FUTURES_TTL", -1)    # and so is the listing it came from
-    orders.fronts(["/NES"])
-    assert len(api) == n + 1
-
-
-def test_a_listing_is_never_held_longer_than_the_contract_picked_from_it():
-    """A roll has to show: fronts() re-picks after FRONT_TTL, so the listing it re-picks from
-    must have expired by then, or it would pick the old month out of the memo again."""
-    assert market.FUTURES_TTL < orders.FRONT_TTL
+def test_a_front_contract_is_reused_until_the_listing_is_old(api, monkeypatch):
+    one = orders.fronts(["/NES"])["/NES"]
+    assert orders.fronts(["/NES"]) == {"/NES": one} and len(api) == 1
+    assert orders.instrument("/NES") is one
+    now = time.time()
+    monkeypatch.setattr(api_mod.time, "time", lambda: now + KEEP + 1)  # a roll can show
+    rolled = [dict(NES[0], **{"active-month": False}), dict(NES[1], **{"active-month": True})]
+    real = api_mod._http
+    monkeypatch.setattr(api_mod, "_http", lambda m, p, *a, **k: real(m, p) and json.dumps({"data": {"items": rolled}}).encode())
+    assert orders.fronts(["/NES"])["/NES"].symbol == "/NESH7" and len(api) == 2
+    assert orders.instrument("/NES").symbol == "/NESH7" and len(api) == 2  # a root follows it
 
 
 def test_a_products_contracts_are_asked_for_once(api):
@@ -194,7 +187,7 @@ def test_a_products_contracts_are_asked_for_once(api):
     market.tick_size("/NESZ26:XCME", "future", "tok")
     orders.instrument("/NES")
     assert len(api) == 1, api                              # all three off the same listing
-    market.clear_futures()
+    orders.clear_caches()
     market.futures_contracts(["NES"], "tok")
     assert len(api) == 2                                   # a refresh asks again
 

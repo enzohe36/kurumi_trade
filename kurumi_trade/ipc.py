@@ -2,9 +2,13 @@
 one JSON object per line over a Unix socket (paths.CONTROL_SOCK)."""
 import json
 import socket
+import struct
 import threading
 
 from .paths import CONTROL_SOCK
+
+SEND_BUF = 1 << 20  # bytes the session can send a widget ahead of its reading (macOS: 8 KB by default)
+SEND_WAIT = 10      # s it then waits for a widget that doesn't read, before it drops the connection
 
 
 class Connection:
@@ -14,12 +18,24 @@ class Connection:
         self.wlock = threading.Lock()
 
     def send(self, msg):
-        data = (json.dumps(msg) + "\n").encode()
+        self.send_line(json.dumps(msg).encode())
+
+    def send_data(self, msg, raw):
+        """msg with "data": raw, JSON bytes passed on as they came."""
+        if b"\n" in raw:
+            raw = json.dumps(json.loads(raw)).encode()
+        self.send_line(json.dumps(msg).encode()[:-1] + b', "data": ' + (raw.strip() or b"{}") + b"}")
+
+    def send_line(self, data):
+        data += b"\n"
         with self.wlock:
             try:
                 self.sock.sendall(data)
-            except OSError:
-                pass  # peer gone; its reader notices
+            except OSError:  # peer gone, or not reading (SEND_WAIT): a message cut short would garble
+                try:         # the next, so the connection ends; its reader notices
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def __iter__(self):
         """Incoming messages until the peer disconnects."""
@@ -46,8 +62,10 @@ def connect(path=CONTROL_SOCK, timeout=None):
     return Connection(s)
 
 
-def call(op, path=CONTROL_SOCK, timeout=5, **args):
-    """One request to the main session; returns its reply dict."""
+def call(op, path=CONTROL_SOCK, timeout=None, **args):
+    """One request to the main session; returns its reply dict. Waits for it (timeout None): the
+    session always answers, or ends; giving up on an order earlier would leave its outcome
+    unknown."""
     c = connect(path, timeout)
     try:
         c.sock.settimeout(timeout)
@@ -78,6 +96,8 @@ def serve(path, handle):
                 s, _ = srv.accept()
             except OSError:
                 return  # server closed
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUF)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", SEND_WAIT, 0))
             threading.Thread(target=client, args=(Connection(s),), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
