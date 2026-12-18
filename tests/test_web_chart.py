@@ -83,6 +83,35 @@ def test_an_index_keeps_its_closing_value_and_drops_the_resends():
     assert s.times == [ms(2026, 12, 7, 15, 59), ms(2026, 12, 7, 16, 0)]
 
 
+def test_a_batch_makes_the_series_its_bars_make_one_by_one():
+    """History comes in parts, the newer one first: load() gives what update() gives bar by bar, in a fraction of the time."""
+    import random
+    rnd = random.Random(7)
+    for kind in ("equity", "index", "future"):
+        t0 = ms(2026, 12, 3, 4, 0)
+        rows = [(t0 + i * 60_000, (p := 100 + rnd.random(), p + 1, p - 1, 100 + rnd.random(), float(i))) for i in range(0, 8000, 1) if rnd.random() < 0.7]
+        a, b = series(kind), series(kind)
+        half = len(rows) // 2
+        for t, bar in rows[half:] + rows[:half]:  # (the newer part, then the older)
+            a.update(t, bar)
+        b.load(rows[half:])
+        b.load(rows[:half])
+        assert (b.times, b.bars, b.filled) == (a.times, a.bars, a.filled) and b.changed == set(b.times)
+        b.update(*rows[-1][:1], (1.0, 1.0, 1.0, 1.0, 1.0))  # a bar after a batch, as before
+        a.update(*rows[-1][:1], (1.0, 1.0, 1.0, 1.0, 1.0))
+        assert (b.times, b.bars, b.filled) == (a.times, a.bars, a.filled)
+
+
+def test_a_batch_in_two_parts_is_quick():
+    t0 = ms(2026, 12, 3, 4, 0)
+    rows = [(t0 + i * 60_000, (1.0, 2.0, 0.5, 1.5, 1.0)) for i in range(0, 12000, 3)]
+    s = series()
+    t = time.time()
+    s.load(rows[2000:])
+    s.load(rows[:2000])
+    assert time.time() - t < 0.5 and len(s.times) > len(rows)
+
+
 def test_daily_bars_are_not_filled():
     s = chart.Series("SPY", Calendar("equity", HOL), "1d")
     s.update(ms(2026, 12, 1, 19, 0), (1, 1, 1, 1, 1))

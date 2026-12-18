@@ -23,10 +23,10 @@ def running(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "KEY_DIR", tmp_path)
     hub = server.Hub()
     hub.quotes = {}
-    real_place = hub.place
+    real_cell_for = hub.cell_for
 
     def beside(cells, wid=None):
-        """New panels side by side (the server opens each at the top left, over the others: a test couldn't click what is under it). hub.real_place: the server's own."""
+        """New panels side by side (the server opens each at the top left, over the others: a test couldn't click what is under it). hub.real_cell_for: the server's own."""
         taken = [w.state["cell"] for i, w in hub.widgets.items() if i != wid and w.state.get("cell")] + [hub.controller["cell"]]
         cw, ch = cells
         for y in range(60):
@@ -35,7 +35,7 @@ def running(tmp_path, monkeypatch):
                     return [x, y, cw, ch]
         return [0, 0, cw, ch]
 
-    hub.place, hub.real_place = beside, real_place
+    hub.cell_for, hub.real_cell_for = beside, real_cell_for
     hub.books.rest.fetch = lambda pairs: [{"symbol": s, **hub.quotes[s]} for _, s in pairs if s in hub.quotes]
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

@@ -191,8 +191,26 @@ def test_the_board_lines_carry_their_time_and_a_dismiss_key(tmp_path, monkeypatc
 
 def test_a_new_panel_opens_at_the_top_left_in_front(tmp_path, monkeypatch):
     with running(tmp_path, monkeypatch) as (hub, url):
-        hub.place = hub.real_place
+        hub.cell_for = hub.real_cell_for
         a = hub.open("orders", front=True)
         b = hub.open("portfolio", front=True)
         assert hub.widgets[a].state["cell"] == [0, 0, 5, 14] and hub.widgets[b].state["cell"] == [0, 0, 6, 14]  # over the controller, and each other
         assert hub.widgets[b].state["z"] > hub.widgets[a].state["z"] > hub.controller["z"]
+
+
+def test_the_server_overrides_only_what_it_means_to():
+    """Hub is the session: a method of its own with a session method's name replaces it for the session's code too (its `place`, where a panel goes, once stood in for the session's `place`, which sends an order: no order from the page went out)."""
+    from kurumi_trade.session import Session
+    same = sorted(n for n in vars(server.Hub) if not n.startswith("__") and hasattr(Session, n))
+    assert same == ["save", "set_locked"]
+
+
+def test_an_order_through_the_server_is_sent(tmp_path, monkeypatch, lookups):
+    from decimal import Decimal
+    from kurumi_trade import orders
+    placed = []
+    monkeypatch.setattr(orders, "place", lambda body: placed.append(body) or {"order": {"id": 1, "status": "Routed", "legs": []}})
+    monkeypatch.setattr(orders, "position", lambda inst: (Decimal(0), None))
+    with running(tmp_path, monkeypatch) as (hub, url):
+        r = hub.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Limit", "price": "1.00", "tif": "Day"})
+        assert r["ok"] and r["order"]["id"] == 1 and len(placed) == 1

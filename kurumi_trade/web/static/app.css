@@ -58,8 +58,8 @@ body:not(.locked) .chip:hover { background: var(--hover); }
 .box > input { flex: 1 1 0; min-width: 0; width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--hi); padding: 0 0 0 calc(var(--cw) * 1); text-overflow: ellipsis; caret-color: var(--hi); }
 .box > input::placeholder { color: var(--dim); opacity: 1; }
 input { user-select: text; -webkit-user-select: text; }  /* (Safari: an input under user-select: none can't be selected in) */
-/* --sel and --hi, written out: Safari doesn't resolve var() in ::selection, and the selection then has no highlight at all */
-input::selection { background: #4f4f4f; color: #ffffff; }
+/* --sel and --hi, written out: Safari doesn't resolve var() in ::selection, and it draws no highlight at all for a fully opaque background there (seen in WebKit: #4f4f4f nothing, the same color at alpha 0.99 drawn), so the alpha is just under 1 */
+input::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .box > input:disabled { color: var(--dim); }
 .box.bad > input { color: var(--dn); }
 .box > .val { flex: 1 1 0; min-width: 0; padding-left: calc(var(--cw) * 1); color: var(--hi); overflow: hidden; white-space: pre; }
@@ -102,7 +102,7 @@ input::selection { background: #4f4f4f; color: #ffffff; }
 /* a message section's text: whole rows only (what is left of a row stays empty under it), so at the panel's least height it is 3 rows in every panel */
 .board { position: absolute; inset: 0; height: round(down, 100%, var(--rh)); overflow-y: auto; scrollbar-width: none; padding: 0 4px; line-height: var(--rh); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; cursor: text; color: var(--fg); }
 .board::-webkit-scrollbar { display: none; }
-.board ::selection { background: #4f4f4f; color: #ffffff; }
+.board ::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .board > .line { padding-left: calc(var(--cw) * 9); text-indent: calc(var(--cw) * -9); }  /* a wrapped line continues under the text after its time stamp */
 .board .x { color: var(--fg); user-select: none; -webkit-user-select: none; cursor: default; } .board .x:hover { color: var(--hi); }
 

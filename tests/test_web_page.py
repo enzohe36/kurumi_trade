@@ -272,7 +272,7 @@ def test_text_selected_in_a_box_is_highlighted(served):
         inp.type("AAPL")
         got = page.evaluate("""wid => { const i = document.querySelector(`.panel[data-id="${wid}"] .box input`); i.select();
             const s = getComputedStyle(i, '::selection'); return [i.selectionEnd - i.selectionStart, getComputedStyle(i).userSelect, s.backgroundColor, s.color]; }""", wid)
-        assert got == [4, "text", "rgb(79, 79, 79)", "rgb(255, 255, 255)"]
+        assert got == [4, "text", "rgba(79, 79, 79, 0.99)", "rgb(255, 255, 255)"]
 
 
 def test_the_page_scrolls_only_when_a_panel_lies_past_its_edge(served):

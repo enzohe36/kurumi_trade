@@ -105,7 +105,7 @@ class Hub(Session):
         wid, state = int(args[args.index("--id") + 1]), json.loads(args[args.index("--state") + 1])
         w = self.widgets[wid]
         if not w.state.get("cell"):
-            w.state["cell"] = self.place(panels.load(kind).CELLS, wid)
+            w.state["cell"] = self.cell_for(panels.load(kind).CELLS, wid)
         if "--front" in args or not w.state.get("z"):
             self.z += 1
             w.state["z"] = self.z
@@ -127,7 +127,7 @@ class Hub(Session):
         for work in (lambda: market.load_holidays(api.access_token()), lambda: api.request("GET", dxlink.TOKEN, api.access_token())):
             threading.Thread(target=quiet, args=(work,), daemon=True).start()
 
-    def place(self, cells, wid=None):
+    def cell_for(self, cells, wid=None):
         """Where a new panel goes: the top left, in front of everything, the controller too (the user moves it from there)."""
         return [0, 0, *cells]
 

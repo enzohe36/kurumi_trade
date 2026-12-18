@@ -24,6 +24,7 @@ DEFAULT_PERIOD = "1m"  # every chart loads at this bar size (new, restored, refr
 PMIN = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "1d": 1440}  # minutes per bar
 TICK = 0.1        # s between looks at what changed (the page is sent bars at most 10x/sec)
 DELTA_MAX = 500   # more changed bars than this (history coming in): the whole series is sent again
+BATCH = 20        # more bars than this in one message from the session: history, taken in in one pass (Series.load)
 
 
 class Series:
@@ -73,6 +74,25 @@ class Series:
                 self.filled.add(x)
                 self.bars[x] = (c, c, c, c, 0.0)
                 self.changed.add(x)
+
+    def load(self, rows):
+        """Many bars at once ([(t, bar)]: history coming in), in one pass: the series update() would make of them bar by bar, in any order. Bar by bar an older part arriving after a newer one cost seconds (its first bar filled the whole gap up to the newer part flat, and each bar after it rewrote what was left of that fill: 2.6 s for 8000 bars in two parts, with every other panel waiting). The flat bars after the last real one (fill_to) come back at the next tick."""
+        pmin = PMIN[self.period]
+        keeps = self.cal.kind != "index" or not self.step  # (as update(): an index's values outside its hours are dropped)
+        real = {t: self.bars[t] for t in self.times if t not in self.filled}
+        real.update((t, bar) for t, bar in rows if keeps or self.cal.keeps(t, pmin))
+        ts = sorted(real)
+        self.bars, self.filled = real, set()
+        if self.step:
+            for a, b in zip(ts, ts[1:]):
+                if b - a > self.step:
+                    c = real[a][3]
+                    for x in range(a + self.step, b, self.step):
+                        if self.cal.in_session(x, pmin):
+                            self.filled.add(x)
+                            self.bars[x] = (c, c, c, c, 0.0)
+        self.times = sorted(self.bars)
+        self.changed = set(self.times)
 
     def fill_to(self, now):
         """Flat bars from the last bar up to the period of `now` (ms: the feed's last message, whose data covers everything before it) inside the symbol's trading hours; a trade arriving later replaces them. True if bars were added."""
@@ -180,8 +200,11 @@ class Chart(Panel):
                     if m.get("reset") and cur.times:
                         cur = self.cur = Series(cur.symbol, cur.cal, cur.period)
                         self.gen, self.full_due = self.gen + 1, True
-                    for t, *bar in m["bars"]:
-                        cur.update(t, tuple(bar))
+                    if len(m["bars"]) > BATCH:  # history: in one pass
+                        cur.load([(t, tuple(bar)) for t, *bar in m["bars"]])
+                    else:
+                        for t, *bar in m["bars"]:
+                            cur.update(t, tuple(bar))
             elif (f := m["series"].get(cur.key)):
                 self.net["seen"], self.net["error"], self.net["complete"] = f["seen"], f["error"], f.get("complete", False)
 
