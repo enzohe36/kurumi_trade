@@ -5,8 +5,9 @@
 - Rows act like buttons (hover highlight, as the chart's trade button): clicking one gives its symbol to the watchlist's group, if any (session op link_symbol; its trade windows reset), and to every ungrouped trade window (none: nothing opens). Clicks act on release. Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and its link group follows, as on a click.
 - Dragged (past ui.Carry.SLOP px), a row's symbol follows the pointer. Over the list it is reordered: the row is highlighted as selected text, a line shows where it will go, the list scrolls at the top / bottom edge; onto a chart, options or trade window, it takes the symbol (above). The drop shows the new order at once and writes it to the account (as other edits: the list re-read first, the symbol put before the one it now precedes, so edits made elsewhere are kept); a failure puts the old order back, with the error dropped under the top row.
 - Quotes and the lists come from the session (quotes every second; the lists every minute, so edits made in the tastytrade app show up, and at once after an edit here). No quotes for LATE s: the last values stay, dim (the problem itself is on the controller board).
-- Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first re-reads the list, then changes only its one symbol, so edits made elsewhere since the last refresh are kept. An edit that fails shows its error in red at the top right.
+- Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first re-reads the list, then changes only its one symbol, so edits made elsewhere since the last refresh are kept. A window writes its edits one at a time, in click order (edit_loop): two at once both read the same list, and the second write put back what the first deleted. An edit that fails shows its error in red at the top right.
 """
+import queue
 import threading
 import time
 import tkinter as tk
@@ -187,11 +188,13 @@ class Watchlist:
         self.trade_err = Trouble()  # the last-trading-date reads failing: those dates dim
         self.old = None             # what dims now (tick)
         self.busy = set()          # symbols being added / deleted
+        self.edits = queue.Queue()  # edits waiting to be written, in click order (edit_loop)
         self.gone = set()          # lists being deleted: hidden until the account has dropped them
         self.wake = threading.Event()
         self.dirty = True
         self.msgs = []             # errors from edit threads, shown by tick()
         threading.Thread(target=self.fetch_loop, daemon=True).start()
+        threading.Thread(target=self.edit_loop, daemon=True).start()
         root.after(100, self.tick)
 
     def width_for(self, cols, gap=GAP):
@@ -324,8 +327,15 @@ class Watchlist:
         return bool(d and self.cal and earnings_session(d, tod, self.cal, time.time() * 1000))
 
     def run_edit(self, label, work):
-        """work() (writes to the account) in a thread, then the session re-reads the lists; errors flash."""
-        def go():
+        """work() (writes to the account) queued: edits are written one at a time, in click order (edit_loop), then the session re-reads the lists; errors flash."""
+        self.busy.add(label)
+        self.dirty = True
+        self.edits.put((label, work))
+
+    def edit_loop(self):
+        """Write the queued edits one at a time (thread). Each re-reads the list and puts back the whole of it (PUT replaces it), so two at once lost one: quick deletes of A and B both read A B C, wrote B C, then A C, and A came back."""
+        while True:
+            label, work = self.edits.get()
             try:
                 work()
                 link.send({"op": "watchlists"})  # the session reads the lists again, for every window
@@ -334,9 +344,6 @@ class Watchlist:
             self.busy.discard(label)
             self.wake.set()
             self.dirty = True
-        self.busy.add(label)
-        self.dirty = True
-        threading.Thread(target=go, daemon=True).start()
 
     # ---- edits ----
     def add(self, raw):

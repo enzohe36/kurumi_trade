@@ -157,3 +157,38 @@ def test_futures_and_options_show_their_last_trading_date(monkeypatch):
     with pytest.raises(OSError):
         w.fetch_last_trade(ents)
     assert len(calls) == n + 1  # SPX kept (never changes); only SPY asked again
+
+
+def test_quick_deletes_are_written_one_at_a_time_and_none_comes_back(monkeypatch):
+    import queue
+    import threading
+    import time as _t
+    store = {"name": "w", "watchlist-entries": [{"symbol": s, "instrument-type": "Equity"} for s in "ABCD"]}
+
+    def request(method, path, tok, body=None):
+        if method == "GET":
+            got = {"data": {**store, "watchlist-entries": list(store["watchlist-entries"])}}
+            _t.sleep(0.02)  # a slow answer: edits running at once would both read this list
+            return got
+        _t.sleep(0.02)
+        store["watchlist-entries"] = body["watchlist-entries"]
+        return {"data": store}
+
+    class FakeLink:
+        def send(self, m):
+            pass
+    monkeypatch.setattr(W, "request", request)
+    monkeypatch.setattr(W, "access_token", lambda: "t")
+    monkeypatch.setattr(W, "link", FakeLink(), raising=False)
+    w = W.Watchlist.__new__(W.Watchlist)
+    w.list, w.removed, w.busy, w.msgs = "w", {}, set(), []
+    w.edits, w.wake, w.dirty = queue.Queue(), threading.Event(), False
+    threading.Thread(target=w.edit_loop, daemon=True).start()
+    for s in "ABC":  # three x clicks in a row
+        w.delete(s)
+    for _ in range(200):
+        if not w.busy:
+            break
+        _t.sleep(0.01)
+    assert [e["symbol"] for e in store["watchlist-entries"]] == ["D"]
+    assert not w.msgs
