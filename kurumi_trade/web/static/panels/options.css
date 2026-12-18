@@ -1,0 +1,18 @@
+/* The option chain (panels/options.py): calls, the strike, puts; a header that stays, rows that scroll under it, the price line and its spot button. */
+.w-contract { width: calc(calc(var(--cw) * 24) + 2px); }  /* the contract box: "GOOGL 12/09 Wed 374d" in full (170 px) */
+.chain { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; overflow: hidden; }
+.chain > .empty { padding-left: 4px; }
+.chain > .obody { position: absolute; left: 0; right: 0; top: var(--rh); bottom: 0; overflow: hidden; }
+.orow { height: var(--rh); line-height: var(--rh); white-space: pre; display: flex; overflow: hidden; color: var(--fg); }
+.orow span { flex: 0 0 auto; overflow: hidden; height: var(--rh); text-align: right; }
+.orow > .side { display: flex; flex: 0 0 auto; height: var(--rh); }
+.orow > .side.put { flex: 1 1 0; min-width: 0; }
+.orow > .side.itm { background: #151515; }
+.orow > .side[data-s]:hover { background: var(--hover); color: var(--hi); }
+.orow > .strike { text-align: center; color: var(--hi); }
+.orow.head, .orow.head > .strike, .orow > .side.old, .orow > .side.old[data-s]:hover, .chain.stale .orow > .side, .chain.stale .orow > .side[data-s]:hover { color: var(--dim); }
+.orow.price { position: relative; }
+.orow.price::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--grid); }
+.chain .spot { position: absolute; height: calc(var(--rh) - 2px); line-height: calc(var(--rh) - 2px); padding: 0 4px; white-space: pre; background: var(--sel); color: var(--hi); }
+.chain .spot:hover { background: var(--sel-hover); }
+.chain .spot.dim { color: var(--dim); }

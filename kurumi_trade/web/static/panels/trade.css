@@ -1,0 +1,22 @@
+/* The trade panel's form (static/panels/trade.js). Heights as panels/trade.py counts them (FORM_PX): a button row 18 px, a box row 24 px, 1 px under each, buy / sell 34 px, 1 px more above it. */
+.trade .tform { flex: 0 0 auto; padding: 0 4px; display: flex; flex-direction: column; }
+.trade .trow { display: flex; align-items: center; margin-bottom: 1px; }
+.trade .trow .btn { height: 18px; line-height: 18px; }
+.trade .trow.sides { margin-top: 1px; margin-bottom: 0; }
+.trade .tname { flex: 0 0 calc(var(--cw) * 6); color: var(--fg); white-space: pre; }
+.trade .tname.off { color: var(--dim); }
+.trade .tcell { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.trade .tcell > .btn { flex: 1 1 0; min-width: 0; }
+.trade .tcell > .box { flex: 1 1 0; width: auto; margin-left: 0; }
+.trade .box > input:focus::placeholder { color: transparent; }
+.trade .steps { flex: 0 0 auto; display: flex; }
+.trade .steps > .btn { width: calc(var(--cw) * 3); }
+.trade .steps > .btn + .btn { margin-left: 1px; }
+.trade .pre { flex: 0 0 auto; padding-left: calc(var(--cw) * 1); color: var(--fg); }
+.trade .box.off > .pre { color: var(--dim); }
+.trade .side { flex: 1 1 0; min-width: 0; height: 34px; padding: 0; line-height: 17px; text-align: center; white-space: pre; overflow: hidden; color: var(--bg); }
+.trade .side.buy { background: var(--up); } .trade .side.sell { background: var(--dn); }
+.trade .side.buy:hover { background: color-mix(in srgb, var(--up) 80%, var(--hi)); } .trade .side.sell:hover { background: color-mix(in srgb, var(--dn) 80%, var(--hi)); }
+.trade .side.buy.off { background: color-mix(in srgb, var(--up) 35%, var(--bg)); } .trade .side.sell.off { background: color-mix(in srgb, var(--dn) 35%, var(--bg)); }
+.trade .side > .sub.dim { color: var(--bg); opacity: 0.5; }
+.trade .tstatus { flex: 1 1 0; min-height: 0; position: relative; overflow: hidden; }

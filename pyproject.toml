@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = ["websockets>=12"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pyflakes", "pillow"]
+dev = ["pytest", "pyflakes", "pillow", "playwright"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

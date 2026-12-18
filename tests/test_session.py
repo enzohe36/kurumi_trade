@@ -25,8 +25,6 @@ class FakeConn:
 
 
 def make(tmp_path, monkeypatch):
-    monkeypatch.setattr(session, "LAYOUT_FILE", tmp_path / "layout.json")
-    monkeypatch.setattr(session, "DATA_DIR", tmp_path)
     spawned = []
     s = session.Session(lambda module, args: spawned.append((module, args)) or FakeProc())
     return s, spawned
@@ -42,7 +40,7 @@ def test_open_spawns_widget_process(tmp_path, monkeypatch):
     s, spawned = make(tmp_path, monkeypatch)
     wid = s.handle(None, {"op": "open", "kind": "chart", "symbol": "AAPL"})["id"]
     module, args = spawned[0]
-    assert module == "kurumi_trade.widgets.chart"
+    assert module == "chart"
     assert json.loads(args[args.index("--state") + 1])["symbol"] == "AAPL"
     assert s.handle(None, {"op": "open", "kind": "nope"})["ok"] is False
     assert s.handle(None, {"op": "set", "id": wid, "symbol": "X"})["ok"] is False  # not connected yet
@@ -64,21 +62,6 @@ def test_group_sync(tmp_path, monkeypatch):
     assert cc.sent == [{"op": "set", "symbol": "AAPL"}] and ca.sent == []
 
 
-def test_layout_saved_and_closed_widgets_dropped(tmp_path, monkeypatch):
-    s, spawned = make(tmp_path, monkeypatch)
-    a, b = s.open("chart", symbol="SPY"), s.open("chart", symbol="QQQ")
-    connect(s, a)
-    s.on_state(a, {"geometry": "800x500+10+20"})
-    s.widgets[b].proc.code = 0                             # b's window was closed
-    s.reap()
-    saved = json.loads((tmp_path / "layout.json").read_text())["widgets"]
-    assert [w["state"]["symbol"] for w in saved] == ["SPY"]
-    assert saved[0]["state"]["geometry"] == "800x500+10+20"
-    s2, spawned2 = make(tmp_path, monkeypatch)
-    s2.restore()
-    assert len(spawned2) == 1 and '"SPY"' in spawned2[0][1][-1]
-
-
 def test_ipc_roundtrip():
     path = Path(tempfile.mkdtemp(prefix="tt")) / "s.sock"  # short path: Unix sockets max ~104 chars
     srv = ipc.serve(path, lambda conn, m: m and {"ok": True, "echo": m["x"]})
@@ -87,78 +70,6 @@ def test_ipc_roundtrip():
     finally:
         srv.close()
         shutil.rmtree(path.parent)
-
-
-def test_raise_all_reaches_every_other_window(tmp_path, monkeypatch):
-    s, _ = make(tmp_path, monkeypatch)
-    monkeypatch.setattr(session.ui, "window_stack", lambda: None)  # order unknown: all at once
-    a, b, c = s.open("chart"), s.open("chart"), s.open("chart")
-    ca, cb, cc = connect(s, a), connect(s, b), connect(s, c)
-    assert s.handle(ca, {"op": "raise_all", "id": a, "below": 77}) is None
-    assert ca.sent == [] and cb.sent == cc.sent == [{"op": "raise", "below": 77}]
-    assert s.ui_raise.get_nowait() == (77, None)       # the adder window too
-    s.raise_all(None, 5)                               # adder activated: all widgets, not the adder
-    assert ca.sent == [{"op": "raise", "below": 5}] and s.ui_raise.empty()
-
-
-def test_raise_all_keeps_the_windows_order(tmp_path, monkeypatch):
-    import os
-    import time
-    s, _ = make(tmp_path, monkeypatch)
-    a, b, c = s.open("chart"), s.open("chart"), s.open("chart")
-    pa, pb, pc, me = s.widgets[a].proc.pid, s.widgets[b].proc.pid, s.widgets[c].proc.pid, os.getpid()
-    conns = {}
-
-    class AckConn(FakeConn):  # a widget: in place at once, then "raised"
-        def send(self, m):
-            super().send(m)
-            if m.get("ack"):
-                s.handle(self, {"op": "raised", "id": next(i for i, x in conns.items() if x is self)})
-    for i in (a, b, c):
-        conns[i] = AckConn()
-        s.handle(conns[i], {"op": "hello", "id": i})
-    # a clicked, the others already right below it: nothing moves
-    stack = [(pa, 77), (pb, 2), (pc, 3), (me, 4), (999, 9)]
-    monkeypatch.setattr(session.ui, "window_stack", lambda: stack)
-    s.raise_all(a, 77)
-    time.sleep(0.05)
-    assert conns[b].sent == conns[c].sent == [] and s.ui_raise.empty()
-    # another app's window between them: each below the one before it, in their order (c, b, adder)
-    stack[:] = [(pa, 77), (999, 9), (pc, 3), (pb, 2), (me, 4)]
-    s.raise_all(a, 77)
-    for _ in range(100):
-        if not s.ui_raise.empty():
-            break
-        time.sleep(0.01)
-    assert conns[c].sent == [{"op": "raise", "below": 77, "ack": True}]
-    assert conns[b].sent == [{"op": "raise", "below": 3, "ack": True}]
-    below, done = s.ui_raise.get_nowait()
-    assert below == 2 and conns[a].sent == []
-    done.set()
-
-
-def test_raise_all_rechecks_and_repeats(tmp_path, monkeypatch):
-    import os
-    import time
-    s, _ = make(tmp_path, monkeypatch)
-    monkeypatch.setattr(session, "RAISE_SETTLE", 0.01)
-    monkeypatch.setattr(session, "RAISE_WAIT", 0.01)
-    a, b = s.open("chart"), s.open("chart")
-    pa, pb, me = s.widgets[a].proc.pid, s.widgets[b].proc.pid, os.getpid()
-    ca, cb = connect(s, a), connect(s, b)        # never ack: each step times out
-    # the clicked window not in front yet (a dock click read too early): the others still move
-    stacks = [[(999, 9), (me, 4), (pa, 1), (pb, 2)],     # first read: adder behind another app
-              [(me, 4), (999, 9), (pa, 1), (pb, 2)],     # after round 1: still not right
-              [(me, 4), (pa, 1), (pb, 2), (999, 9)]]     # after round 2: in place
-    monkeypatch.setattr(session.ui, "window_stack", lambda: stacks[0] if len(stacks) == 1 else stacks.pop(0))
-    s.raise_all(None, 4)
-    for _ in range(200):
-        if len(cb.sent) == 2:
-            break
-        time.sleep(0.01)
-    time.sleep(0.05)
-    assert ca.sent == [{"op": "raise", "below": 4, "ack": True}] * 2
-    assert cb.sent == [{"op": "raise", "below": 1, "ack": True}] * 2   # two rounds, then in place
 
 
 def test_layout_lock(tmp_path, monkeypatch):
@@ -170,9 +81,6 @@ def test_layout_lock(tmp_path, monkeypatch):
     assert not s.handle(None, {"op": "open", "kind": "chart"})["ok"]
     assert not s.handle(None, {"op": "close", "id": wid})["ok"] and len(spawned) == 1
     assert connect(s, wid).sent[-1] == {"op": "lock", "locked": True}  # a widget (re)connecting
-    s2, _ = make(tmp_path, monkeypatch)
-    s2.restore()
-    assert s2.locked  # kept in the layout
     s.handle(None, {"op": "lock", "locked": False})
     assert s.handle(None, {"op": "close", "id": wid})["ok"]
 
@@ -346,8 +254,6 @@ class ExitingProc(FakeProc):
 
 
 def test_refresh_restarts_widgets_in_place(tmp_path, monkeypatch):
-    monkeypatch.setattr(session, "LAYOUT_FILE", tmp_path / "layout.json")
-    monkeypatch.setattr(session, "DATA_DIR", tmp_path)
     procs = []
     s = session.Session(lambda module, args: procs.append((module, args, ExitingProc())) or procs[-1][2])
     monkeypatch.setattr(session.orders, "clear_caches", lambda: cleared.append(1))
@@ -553,18 +459,16 @@ def test_drop_gives_the_target_and_its_group_the_symbol(tmp_path, monkeypatch):
     ch, tr, op, free_tr, wl = (s.open("chart", group=1), s.open("trade", group=1), s.open("options", group=1),
                                s.open("trade"), s.open("watchlist"))
     conns = {i: connect(s, i) for i in (ch, tr, op, free_tr, wl)}
-    for i, w in s.widgets.items():
-        w.proc.pid = 1000 + i
-    r = s.handle(None, {"op": "drop", "symbol": "AAPL", "pid": 1000 + ch})          # onto the grouped chart
+    r = s.handle(None, {"op": "drop", "symbol": "AAPL", "id": ch})          # onto the grouped chart
     assert r["ok"] and sorted(r["ids"]) == sorted([ch, tr, op])
     assert conns[ch].sent[-1] == {"op": "set", "symbol": "AAPL"}
     assert conns[tr].sent[-1] == {"op": "set", "symbol": "AAPL", "reset": True}     # trade: form reset
     assert conns[op].sent[-1] == {"op": "set", "symbol": "AAPL"}
     assert conns[free_tr].sent == []                                                  # only the group
-    r = s.handle(None, {"op": "drop", "symbol": "F", "pid": 1000 + free_tr})        # an ungrouped trade
+    r = s.handle(None, {"op": "drop", "symbol": "F", "id": free_tr})        # an ungrouped trade
     assert r["ids"] == [free_tr] and conns[free_tr].sent[-1] == {"op": "set", "symbol": "F", "reset": True}
-    assert s.handle(None, {"op": "drop", "symbol": "F", "pid": 1000 + wl})["ids"] == []   # takes no symbols
-    assert s.handle(None, {"op": "drop", "symbol": "F", "pid": 1})["ids"] == []           # not a session window
+    assert s.handle(None, {"op": "drop", "symbol": "F", "id": wl})["ids"] == []   # takes no symbols
+    assert s.handle(None, {"op": "drop", "symbol": "F", "id": 999})["ids"] == []           # not a session window
 
 
 def test_a_watched_quote_is_pushed_after_every_read(tmp_path, monkeypatch):
@@ -672,3 +576,33 @@ def test_a_wake_from_sleep_refreshes_once_tastytrade_answers(tmp_path, monkeypat
         pass
     # no refresh on plain ticks; after the jump: probe (down), retry wait, probe (up), refresh, once
     assert events == ["tick", "tick", "tick", BAL, "tick", BAL, "refresh", "tick", "tick"]
+
+
+def test_a_restored_window_showing_its_symbol_again_moves_no_other(tmp_path, monkeypatch):
+    """A restart or refresh: a group saved out of step (a trade window that refused the group's index kept its own symbol) stays as saved; picks sync as ever."""
+    s, _ = make(tmp_path, monkeypatch)
+    a = s.open("chart", restored=True, symbol="SPX", group=1)
+    b = s.open("trade", restored=True, symbol="NVDA", group=1)
+    conns = {i: connect(s, i) for i in (a, b)}
+    s.on_state(a, {"group": 1})                     # (in its group again: no joining)
+    s.on_state(b, {"group": 1, "symbol": "NVDA"})
+    s.on_state(a, {"symbol": "SPX"})
+    assert conns[a].sent == conns[b].sent == []
+    assert s.widgets[a].state["symbol"] == "SPX" and s.widgets[b].state["symbol"] == "NVDA"
+    s.on_state(a, {"symbol": "AAPL"})               # a pick in the chart: the group follows
+    assert conns[b].sent == [{"op": "set", "symbol": "AAPL"}] and conns[a].sent == []
+    c = s.open("chart", symbol="QQQ")               # a new window joining the group adopts its symbol
+    cc = connect(s, c)
+    s.on_state(c, {"group": 1, "symbol": "QQQ"})
+    assert cc.sent == [{"op": "set", "symbol": "AAPL"}]
+
+
+def test_a_restored_window_reporting_another_symbol_syncs_its_group(tmp_path, monkeypatch):
+    """What it shows isn't what was saved (a root's front contract rolled; a pick made before it had loaded): a symbol choice as any other."""
+    s, _ = make(tmp_path, monkeypatch)
+    a = s.open("chart", restored=True, symbol="/ESZ6", group=1)
+    b = s.open("trade", restored=True, symbol="/ESZ6", group=1)
+    conns = {i: connect(s, i) for i in (a, b)}
+    s.on_state(b, {"group": 1, "symbol": "/ESZ6"})
+    s.on_state(a, {"group": 1, "symbol": "/ESH7"})
+    assert conns[b].sent == [{"op": "set", "symbol": "/ESH7"}]

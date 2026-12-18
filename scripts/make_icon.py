@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build assets/icon.png (the main session's dock icon) from a square picture.
+"""Build assets/icon.png (the app's icon: the page's home screen icon) and assets/favicon.png (its tab icon) from a square picture.
 
 Usage: python3 scripts/make_icon.py SOURCE_IMAGE
 
@@ -13,6 +13,8 @@ import io
 from PIL import Image, ImageCms, ImageDraw, ImageFilter
 
 OUT = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
+TAB = OUT.with_name("favicon.png")  # the page's tab icon: the shape alone (no margin or shadow: at 16 px every pixel counts), TAB_PX square
+TAB_PX = 64
 CANVAS, BODY, RADIUS = 1024, 824, 185.4  # Apple macOS icon template
 SS = 4                                   # supersampling for smooth edges
 
@@ -80,6 +82,13 @@ def main(src):
     icon.paste((0, 0, 0, 255), (0, 0), shadow.filter(ImageFilter.GaussianBlur(14)))
     icon.paste(art, (off, off), m)
     icon.save(OUT, icc_profile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+    # (the picture and its shape made at the tab's size, each by itself: resizing the masked RGBA picture mixed the transparent pixels' black into the edge, a gray fringe)
+    small = im.resize((TAB_PX, TAB_PX), Image.LANCZOS).convert("RGBA")
+    shape = mask(TAB_PX, RADIUS * TAB_PX / BODY)
+    for flip in (Image.FLIP_LEFT_RIGHT, Image.FLIP_TOP_BOTTOM):  # the four corners alike (the polygon's edge pixels fall a little differently on each side, which shows at this size)
+        shape = Image.blend(shape, shape.transpose(flip), 0.5)
+    small.putalpha(shape.point(lambda v: 0 if v < 8 else 255 if v > 247 else v))  # (the resize's ringing: specks outside, pinholes inside)
+    small.save(TAB, optimize=True)
     print(f"wrote {OUT} ({CANVAS}x{CANVAS}, shape {BODY}x{BODY} r={RADIUS}, source {side}px)")
 
 

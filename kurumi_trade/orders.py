@@ -376,7 +376,7 @@ _hours = []  # [/market-time/equities/sessions/current data, as last read]
 
 
 def load_hours():
-    """Keep tastytrade's equity market times (previous, current and next sessions) current. Network: call off the Tk thread. Raises when they can't be read (the last ones stand)."""
+    """Keep tastytrade's equity market times (previous, current and next sessions) current. Network: on a worker thread. Raises when they can't be read (the last ones stand)."""
     _hours[:] = [request("GET", "/market-time/equities/sessions/current", access_token())["data"]]
 
 

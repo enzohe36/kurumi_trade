@@ -3,7 +3,7 @@ from decimal import Decimal
 import pytest
 
 from kurumi_trade import orders
-from kurumi_trade.widgets import orders as orders_widget
+from kurumi_trade.panels import orders as orders_widget
 
 
 def test_build_bracket_closes_and_keeps_each_sides_condition(lookups):

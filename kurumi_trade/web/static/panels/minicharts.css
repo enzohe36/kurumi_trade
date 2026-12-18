@@ -1,0 +1,10 @@
+/* Mini charts: a block per symbol, its texts at the left of its chart (panels/minicharts.js places and sizes them). */
+.mc { position: absolute; inset: 0; overflow: hidden; }
+.mc-b { position: absolute; white-space: pre; }
+.mc-b:hover { background: var(--hover); }
+.mc-b:hover .fg { color: var(--hi); }
+.mc-t { position: absolute; top: 0; left: calc(var(--cw) / 2); line-height: var(--rh); }
+.mc-t > div { height: var(--rh); overflow: hidden; }
+.mc-t > div.r { text-align: right; }
+.mc-b > canvas { position: absolute; top: 0; display: block; }
+.mc-w { position: absolute; top: 0; text-align: center; color: var(--dim); pointer-events: none; }

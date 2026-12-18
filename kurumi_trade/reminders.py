@@ -11,7 +11,12 @@ from .market import NY
 
 CLOSE_DAYS = 5  # trading days before the closing-only date the reminder starts
 FUTURES_DAY_H = 6  # a futures trade date starts at 18:00 ET the evening before: now + 6 h is in it
-_last_day = {}  # option symbol -> its last trading date (YYYY-MM-DD, ET): never changes, kept for the process
+_last_day = {}  # option symbol -> its last trading date (YYYY-MM-DD, ET): never changes, kept until a refresh
+
+
+def clear():
+    """Forget the kept dates (a refresh: everything is read again)."""
+    _last_day.clear()
 
 
 def trade_date(now_s):

@@ -108,9 +108,9 @@ def test_a_root_costs_one_request_and_carries_its_tick(api):
 
 
 def test_an_explicit_contract_is_found_in_its_products_listing(api):
-    f = market.futures_contract("/NESH7", "tok")            # "NESH7" is no product code: its product NES
+    f = market.futures_contract("/NESH7", "tok")            # "NESH7" is no product code: its product NES, looked in first
     assert f["symbol"] == "/NESH7"
-    assert len(api) == 2 and "product-code[]=NESH7" in api[0] and "product-code[]=NES" in api[1]
+    assert api == ["/instruments/futures?product-code[]=NES"]  # one request, none for "NESH7" as a product
 
 
 def test_the_feeds_two_digit_year_finds_the_contract(api):
@@ -226,3 +226,24 @@ def test_a_product_with_nothing_listed_is_not_asked_for_twice(api):
 
 def test_fronts_without_roots_asks_nothing(api):
     assert orders.fronts([]) == {} and api == []
+
+
+def test_both_holiday_lists_are_asked_for_together_and_a_failure_is_raised(monkeypatch):
+    import threading
+    asked, both = [], threading.Barrier(2, timeout=2)
+
+    def request(method, path, access):
+        asked.append(path)
+        both.wait()  # (passes only if the two are asked for at the same time)
+        return {"data": path}
+    monkeypatch.setattr(market, "request", request)
+    got = market.load_holidays("tok")
+    assert got == {"equity": "/market-time/equities/holidays", "cme": "/market-time/futures/holidays/CME"} and len(asked) == 2
+
+    def down(method, path, access):
+        if "CME" in path:
+            raise OSError("down")
+        return {"data": []}
+    monkeypatch.setattr(market, "request", down)
+    with pytest.raises(OSError):
+        market.load_holidays("tok")

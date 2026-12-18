@@ -17,8 +17,8 @@ from .timing import CHECK, PACE, Backoff, Pulse, age
 
 SERIES_MAX = 100  # Candle subscriptions per connection (tastytrade's limit)
 LINES_MAX = 4     # connections (tastytrade's limit: 5)
-MINI = "5m"       # the mini charts' bar size (no chart has it)
-MINI_DAYS = 32    # calendar days of them asked for (the volatility band: 20 trading days, holidays included)
+MINI = "5m"       # the mini charts' bar size (a chart at 5m shares the series: one per symbol and bar size)
+MINI_DAYS = 32    # calendar days of them the mini charts ask for (the volatility band: 20 trading days, holidays included); a chart asks for everything
 FIELDS = {"Candle": ["eventType", "eventSymbol", "time", "open", "high", "low", "close", "volume", "eventFlags"]}
 SNAPSHOT_END = 0x08 | 0x10  # eventFlags SNAPSHOT_END / SNAPSHOT_SNIP: the history asked for has all come (an empty one: this event alone, no prices)
 SEND_EVERY = 0.1  # s between messages to one window (charts draw ten times a second)
@@ -49,17 +49,19 @@ def bar(ev):
 
 
 class Series:
-    def __init__(self, symbol, period, order):
+    def __init__(self, symbol, period, order, days=None):
         self.symbol, self.period, self.order = symbol, period, order
+        self.days = days   # how far back its windows need it, calendar days (None: all the server has: a chart's)
+        self.again = False  # asked for with fewer days than a window needs now: its whole history is asked for once more (Line.ask)
         self.bars = {}     # t (ms) -> (open, high, low, close, volume)
         self.line = None   # the connection it is on (None: waiting for a place)
         self.complete = False  # its history has all come since it was last asked for (the feed's snapshot end)
 
     def start(self):
-        """What to ask for: from the last bar held on (it is refreshed), else all the server has (0: about 8000 bars) or the mini charts' days."""
-        if self.bars:
+        """What to ask for: from the last bar held on (it is refreshed); with none, or when more is needed than was asked for (again): all the server has (0: about 8000 bars), or the days its windows need."""
+        if self.bars and not self.again:
             return max(self.bars)
-        return 0 if self.period != MINI else int((time.time() - MINI_DAYS * 86400) * 1000)
+        return 0 if self.days is None else int((time.time() - self.days * 86400) * 1000)
 
 
 class Viewer:
@@ -68,6 +70,7 @@ class Viewer:
     def __init__(self, hub, send):
         self.hub, self.send = hub, send
         self.keys, self.pending = set(), {}  # pending: key -> times changed, or None: every bar
+        self.days = None  # how far back it needs its series (Candles.want)
         self.wake, self.gone = threading.Event(), False
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -162,12 +165,13 @@ class Line:
     async def ask(self, ws, reset=False):
         """Bring the server's subscriptions in line with keys: first what goes, then what comes."""
         with self.hub.lock:
-            gone, new = self.sent - self.keys, self.keys - self.sent
+            again = {k for k in self.keys & self.sent if self.hub.series[k].again}  # more history needed: dropped and asked for anew
+            gone, new = (self.sent - self.keys) | again, (self.keys - self.sent) | again
             self.sent = set(self.keys)
             series = {k: self.hub.series[k] for k in new}
-            for s in series.values():  # asked for (again): its history comes anew
-                s.complete = False
             add = [{"type": "Candle", "symbol": k, "fromTime": s.start()} for k, s in series.items()]
+            for s in series.values():  # asked for (again): its history comes anew
+                s.complete = s.again = False
         drop = [{"type": "Candle", "symbol": k} for k in gone]
         if drop:
             await dxlink.unsubscribe(ws, drop)
@@ -182,12 +186,13 @@ class Candles:
         self.loop, self.n = None, 0
 
     # ---- the windows' side ----
-    def want(self, owner, series, send):
-        """owner shows these [(symbol, period)] now, and nothing else; send(message): to it."""
+    def want(self, owner, series, send, days=None):
+        """owner shows these [(symbol, period)] now, and nothing else; send(message): to it. days: how far back it needs them (None: all the server has). A series is asked for as far back as the window that needs most: one a mini chart started (MINI_DAYS) is asked for once more, whole, when a chart shows it too."""
         with self.lock:
             v = self.viewers.get(owner)
             if v is None:
                 v = self.viewers[owner] = Viewer(self, send)
+            v.days = days
             keys = {name(*x): x for x in map(tuple, series)}
             new = keys.keys() - v.keys
             v.keys = set(keys)
@@ -195,10 +200,19 @@ class Candles:
             for k in keys:
                 if k not in self.series:
                     self.n += 1
-                    self.series[k] = Series(*keys[k], self.n)
+                    self.series[k] = Series(*keys[k], self.n, days)
                 if k in new:
                     v.pending[k] = None
+            more = set()
+            for k in keys:
+                s = self.series[k]
+                if s.days is not None and (days is None or days > s.days):
+                    s.days, s.again = days, True
+                    if s.line:
+                        more.add(s.line)
             self._settle()
+            for line in more:
+                self._on_loop(line.wake.set)
             v.wake.set()
 
     def drop(self, owner):
@@ -224,7 +238,7 @@ class Candles:
             if s.line:
                 s.line.keys.discard(k)
                 changed.add(s.line)
-        waiting = [(s.period == MINI, s.order, k) for k, s in self.series.items() if s.line is None]
+        waiting = [(s.days is not None, s.order, k) for k, s in self.series.items() if s.line is None]  # (charts before mini charts)
         for *_, k in sorted(waiting):
             line = next((x for x in self.lines if len(x.keys) < SERIES_MAX), None)
             if line is None:

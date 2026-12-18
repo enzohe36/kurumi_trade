@@ -133,17 +133,17 @@ def test_connections_are_filled_one_by_one_and_places_used_again(server, monkeyp
     monkeypatch.setattr(candles, "LINES_MAX", 2)
     c, mini, chart = Candles(), Window(), Window()
     syms = [f"S{i}" for i in range(4)]
-    c.want("mini", [(s, "5m") for s in syms], mini)
+    c.want("mini", [(s, "5m") for s in syms], mini, days=32)
     until(lambda: len(server.up()) == 2 and sorted(len(w.candles()) for w in server.up()) == [1, 3])
     assert not any(t == "Profile" for w in server.up() for t, _ in w.subs)
-    c.want("mini", [(s, "5m") for s in syms[1:] + ["S4", "S5", "S6", "S7"]], mini)  # 7: one too many
+    c.want("mini", [(s, "5m") for s in syms[1:] + ["S4", "S5", "S6", "S7"]], mini, days=32)  # 7: one too many
     until(lambda: sorted(len(w.candles()) for w in server.up()) == [3, 3])
     until(lambda: mini.feed("S7{=5m}"))
     assert "no room" in mini.feed("S7{=5m}")["error"] and mini.feed("S1{=5m}")["error"] is None
     c.want("chart", [("SPY", "1m")], chart)
     until(lambda: chart.feed("SPY{=1m}"))
     assert "no room" in chart.feed("SPY{=1m}")["error"]
-    c.want("mini", [(s, "5m") for s in syms[2:] + ["S4", "S5", "S6", "S7"]], mini)  # one place: the chart first
+    c.want("mini", [(s, "5m") for s in syms[2:] + ["S4", "S5", "S6", "S7"]], mini, days=32)  # one place: the chart first
     until(lambda: any("SPY{=1m}" in w.candles() for w in server.up()))
     assert not any("S7{=5m}" in w.candles() for w in server.up())
     assert max(w.most for w in server.all) == 3  # never over the limit, not for a moment
@@ -218,3 +218,26 @@ def test_an_empty_history_is_complete_and_a_new_ask_waits_for_its_end(server):
 def test_the_feeds_names():
     assert [candles.echo(candles.name("X", p)) for p in ("1m", "15m", "1h", "1d", "5m")] == [
         "X{=m}", "X{=15m}", "X{=h}", "X{=d}", "X{=5m}"]
+
+
+def test_a_series_goes_as_far_back_as_the_window_that_needs_most(server):
+    """Mini charts ask for their days, a chart for everything: a series a mini chart started is asked for once more, whole, when a chart shows it too."""
+    c, mini, chart, other = Candles(), Window(), Window(), Window()
+    c.want("mini", [("SPY", "5m")], mini, days=32)
+    until(lambda: server.all and server.all[0].candles() == {"SPY{=5m}"})
+    ws = server.all[0]
+    assert abs(ws.subs["Candle", "SPY{=5m}"] - (time.time() - 32 * 86400) * 1000) < 5000  # 32 days back
+    ws.bars("SPY{=5m}", (NOW - 300_000, 1.0), (NOW, 2.0), flags=candles.SNAPSHOT_END)
+    until(lambda: mini.feed("SPY{=5m}") and mini.feed("SPY{=5m}")["complete"])
+    c.want("chart", [("SPY", "5m")], chart)  # a chart: what is held at once, and all the history asked for
+    until(lambda: chart.bars("SPY{=5m}") == {NOW - 300_000: 1.0, NOW: 2.0})
+    until(lambda: ws.subs.get(("Candle", "SPY{=5m}")) == 0)
+    assert [("remove" in m, "add" in m) for m in ws.log if "remove" in m or "add" in m] == [(False, True), (True, False), (False, True)]  # dropped, then asked for again (never subscribed twice)
+    until(lambda: not chart.feed("SPY{=5m}")["complete"] and not mini.feed("SPY{=5m}")["complete"])  # its history is coming again
+    ws.bars("SPY{=5m}", (NOW - 600_000, 0.5), (NOW, 2.0), flags=candles.SNAPSHOT_END)
+    until(lambda: chart.bars("SPY{=5m}").get(NOW - 600_000) == 0.5 and mini.bars("SPY{=5m}").get(NOW - 600_000) == 0.5 and chart.feed("SPY{=5m}")["complete"])
+    n = len(ws.log)
+    c.want("other", [("SPY", "5m")], other, days=32)  # another mini chart: nothing asked for
+    c.want("chart", [("SPY", "5m")], chart)
+    time.sleep(0.1)
+    assert len([m for m in ws.log[n:] if "add" in m or "remove" in m]) == 0

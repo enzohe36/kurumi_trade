@@ -1,3 +1,3 @@
-from .session import main
+from .web.server import main
 
 main()

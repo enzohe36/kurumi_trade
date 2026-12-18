@@ -1,0 +1,117 @@
+/* The shared terminal style (CLAUDE.md, Style): black, one monospace font, flat text buttons, boxes with a thin border, highlights as selected text. Sizes in px and ch (a char of the font). */
+:root {
+  --bg: #0b0b0b; --fg: #b8b8b8; --hi: #ffffff; --dim: #4a4a4a; --grid: #1b1b1b; --hover: #222222;
+  --sel: #4f4f4f; --sel-hover: #6a6a6a; --up: #39ff88; --dn: #ff5c57; --edge: #333333;
+  --g1: #027ff5; --g2: #f58800; --g3: #ff5a87;
+  --rh: 18px;      /* a list row */
+  --top: 24px;     /* a top row: a box's height */
+  --bar: 24px;     /* a panel's title bar: a row of text (--rh), 3 px above and under it (the line under it included) */
+  --cw: 7px;       /* a char: the font's own width evened out to whole px by letter spacing (ui.js measure), so columns line up the same in every browser */
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+body, input, button { font: 12px "JetBrains Mono", "IBM Plex Mono", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", "Courier New", monospace; font-variant-ligatures: none; }
+body, input { letter-spacing: var(--ls, 0px); }
+/* The page scrolls only when a panel lies past its edge (the canvas, #desk, is as large as the panels need, the window at least): the body scrolls, the document never does, and neither bounces past its ends (a trackpad would move a page that has nowhere to go). */
+html { overflow: hidden; overscroll-behavior: none; }
+body { overflow: auto; overscroll-behavior: none; user-select: none; -webkit-user-select: none; cursor: default; }
+#desk { position: relative; min-width: 100%; min-height: 100%; overflow: hidden; }
+body:not(.locked) #desk { background-image: linear-gradient(to right, var(--grid) 1px, transparent 1px), linear-gradient(to bottom, var(--grid) 1px, transparent 1px); }
+#coords > span { position: absolute; font-size: 9px; line-height: 10px; letter-spacing: 0; color: var(--dim); }
+body.locked #coords { display: none; }
+#pop { position: fixed; left: 0; top: 0; width: 0; height: 0; z-index: 100000; }
+#measure { position: absolute; visibility: hidden; white-space: pre; }
+
+/* panels */
+.panel { position: absolute; background: var(--bg); outline: 1px solid var(--edge); outline-offset: -1px; display: flex; flex-direction: column; overflow: hidden; }
+.panel > .bar { flex: 0 0 var(--bar); line-height: var(--rh); border-bottom: 1px solid var(--grid); color: var(--dim); text-align: center; white-space: pre; overflow: hidden; text-overflow: ellipsis; padding: 3px calc(var(--cw) * 3) 2px; position: relative; }
+.panel.front > .bar { color: var(--fg); }
+.panel > .bar > .close { position: absolute; right: 0; top: 0; bottom: 0; padding-top: 3px; width: calc(var(--cw) * 3); color: var(--dim); }
+.panel > .bar > .close:hover { color: var(--hi); background: var(--hover); }
+.panel > .body { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; padding: 4px; position: relative; overflow: hidden; }
+.panel > .rs { position: absolute; z-index: 5; }
+.rs.n, .rs.s { left: 8px; right: 8px; height: 5px; cursor: ns-resize; } .rs.n { top: -1px; } .rs.s { bottom: -1px; }
+.rs.w, .rs.e { top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; } .rs.w { left: -1px; } .rs.e { right: -1px; }
+.rs.nw, .rs.ne, .rs.sw, .rs.se { width: 9px; height: 9px; }
+.rs.nw { left: -1px; top: -1px; cursor: nwse-resize; } .rs.se { right: -1px; bottom: -1px; cursor: nwse-resize; }
+.rs.ne { right: -1px; top: -1px; cursor: nesw-resize; } .rs.sw { left: -1px; bottom: -1px; cursor: nesw-resize; }
+body.locked .rs, body.locked .panel > .bar > .close { display: none; }
+body.down .panel > .body { pointer-events: none; }
+body.down .panel > .body * { color: var(--dim) !important; border-color: var(--dim) !important; }
+body.down canvas { opacity: 0.35; }
+
+/* top rows */
+.top { flex: 0 0 var(--top); height: var(--top); display: flex; align-items: center; white-space: pre; position: relative; }
+.top > .left { display: flex; align-items: center; flex: 0 0 auto; min-width: 0; height: 100%; }
+.top > .btns { margin-left: auto; display: flex; height: 100%; align-items: center; flex: 0 0 auto; }
+.rule { flex: 0 0 1px; background: var(--grid); margin: 4px 0; }
+.main { flex: 1 1 0; min-height: 0; position: relative; overflow: hidden; }
+.chip { font-size: 16px; line-height: var(--top); width: 21px; flex: 0 0 21px; text-align: center; letter-spacing: 0; margin-right: 4px; color: var(--dim); }
+body:not(.locked) .chip:hover { background: var(--hover); }
+.chipmenu { position: fixed; background: var(--bg); border: 1px solid var(--grid); }
+.chipmenu > div { font-size: 16px; line-height: 20px; padding: 0 6px; }
+.chipmenu > div:hover { background: var(--hover); } .chipmenu > div.on, .chipmenu > div.on:hover { background: var(--sel); }
+.g0 { color: var(--dim); } .g1 { color: var(--g1); } .g2 { color: var(--g2); } .g3 { color: var(--g3); }
+.box { height: var(--top); border: 1px solid var(--fg); display: flex; align-items: center; flex: 0 0 auto; min-width: 0; background: var(--bg); }
+.box + .box { margin-left: 12px; }
+.box.off { border-color: var(--dim); }
+.box > input { flex: 1 1 0; min-width: 0; width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--hi); padding: 0 0 0 calc(var(--cw) * 1); text-overflow: ellipsis; caret-color: var(--hi); }
+.box > input::placeholder { color: var(--dim); opacity: 1; }
+input { user-select: text; -webkit-user-select: text; }  /* (Safari: an input under user-select: none can't be selected in) */
+/* --sel and --hi, written out: Safari doesn't resolve var() in ::selection, and the selection then has no highlight at all */
+input::selection { background: #4f4f4f; color: #ffffff; }
+.box > input:disabled { color: var(--dim); }
+.box.bad > input { color: var(--dn); }
+.box > .val { flex: 1 1 0; min-width: 0; padding-left: calc(var(--cw) * 1); color: var(--hi); overflow: hidden; white-space: pre; }
+.box > .val.dim, .box.off > .val { color: var(--dim); }
+.box > .arrow { flex: 0 0 auto; padding: 0 3px 0 calc(var(--cw) * 1); color: var(--fg); }
+.box.off > .arrow { color: var(--dim); }
+.w-default { width: calc(calc(var(--cw) * 20) + 4px); } .w-long { width: calc(calc(var(--cw) * 25) + 4px); } .w-list { width: calc(calc(var(--cw) * 13) + 5px); }
+.w-watch { width: calc(calc(var(--cw) * 13) + 6px); } .w-chart { width: calc(calc(var(--cw) * 9) + 6px); }
+.txt.red { color: var(--dn); padding-left: 0; }
+.txt { padding: 0 calc(var(--cw) * 1); color: var(--fg); } .txt.dim { color: var(--dim); }
+.btn { text-align: center; line-height: 20px; height: 20px; white-space: pre; color: var(--fg); flex: 0 0 auto; overflow: hidden; }
+.btn:hover { background: var(--hover); color: var(--hi); }
+.btn.sel { background: var(--sel); color: var(--hi); } .btn.sel:hover { background: var(--sel-hover); }
+.btn.off, .btn.off:hover { background: var(--bg); color: var(--dim); }
+
+/* lists */
+.tbl { position: absolute; inset: 0; overflow: hidden; padding: 0 4px; }
+.row { height: var(--rh); line-height: var(--rh); white-space: pre; margin: 0 -4px; padding: 0 4px; overflow: hidden; }
+.row > span { display: inline-block; overflow: hidden; vertical-align: top; height: var(--rh); }
+.row > span.r { text-align: right; }
+.row.click:hover { background: var(--hover); }
+.row.click:hover > .fg { color: var(--hi); }
+.fg { color: var(--fg); } .hi { color: var(--hi); } .dim { color: var(--dim); } .up { color: var(--up); } .dn { color: var(--dn); }
+.row > .x.on { color: var(--dn); } .row > .x.on:hover { color: var(--hi); } .row > .x.dead { color: var(--dim); }
+.row i { font-style: normal; } .row i.mark { background: var(--sel); display: inline-block; height: calc(var(--rh) - 2px); line-height: calc(var(--rh) - 2px); margin-top: 1px; vertical-align: top; }
+.row.held, .row.held:hover { background: var(--sel); } .row.held > .fg { color: var(--hi); }
+.goes { position: absolute; left: 0; right: 0; height: 2px; background: var(--hi); pointer-events: none; }
+.empty { color: var(--dim); height: var(--rh); line-height: var(--rh); white-space: pre; }
+.ghost { position: fixed; background: var(--sel); color: var(--hi); padding: 1px 4px; white-space: pre; pointer-events: none; }
+
+/* dropdown lists and notes */
+.drop { position: fixed; box-sizing: border-box; background: var(--bg); border: 1px solid var(--grid); overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
+.drop::-webkit-scrollbar { display: none; }
+.drop > div { height: var(--rh); line-height: var(--rh); padding: 0 calc(var(--cw) * 1); white-space: pre; overflow: hidden; color: var(--fg); }
+.drop > div.sel { background: var(--sel); color: var(--hi); }
+.drop > div.off { color: var(--dim); }
+.note { position: fixed; background: var(--bg); border: 1px solid var(--grid); color: var(--dn); padding: 2px calc(var(--cw) * 1); white-space: pre-wrap; overflow-wrap: anywhere; line-height: var(--rh); }
+
+/* the controller's board, and other message sections */
+/* a message section's text: whole rows only (what is left of a row stays empty under it), so at the panel's least height it is 3 rows in every panel */
+.board { position: absolute; inset: 0; height: round(down, 100%, var(--rh)); overflow-y: auto; scrollbar-width: none; padding: 0 4px; line-height: var(--rh); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; cursor: text; color: var(--fg); }
+.board::-webkit-scrollbar { display: none; }
+.board ::selection { background: #4f4f4f; color: #ffffff; }
+.board > .line { padding-left: calc(var(--cw) * 9); text-indent: calc(var(--cw) * -9); }  /* a wrapped line continues under the text after its time stamp */
+.board .x { color: var(--fg); user-select: none; -webkit-user-select: none; cursor: default; } .board .x:hover { color: var(--hi); }
+
+/* login */
+#login { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--bg); z-index: 200000; }
+#login .box { width: calc(var(--cw) * 40); }
+
+/* a main section over a message section (ui.js sections) */
+.sec { position: relative; overflow: hidden; flex: 0 0 auto; }
+.rule2 { height: 9px; position: relative; flex: 0 0 auto; }
+.rule2::after { content: ""; position: absolute; left: 0; right: 0; top: 4px; height: 1px; background: var(--grid); }
+.split { position: absolute; inset: 0; display: flex; flex-direction: column; }

@@ -129,7 +129,6 @@ def main():
     if any(o["status"] not in orders.DONE and o["legs"][0]["symbol"] == "F" for o in orders.live()):
         raise SystemExit("F has working orders: not testing beside them")
     tmp = Path(tempfile.mkdtemp(prefix="live_f"))
-    session.LAYOUT_FILE, session.DATA_DIR = tmp / "layout.json", tmp
     from kurumi_trade import account
     account.MISS_LOG = tmp / "misses.log"
     s = session.Session(lambda module, args: Proc())

@@ -1,4 +1,4 @@
-"""Messages between the main session, its widget processes and external controllers: one JSON object per line over a Unix socket (paths.CONTROL_SOCK)."""
+"""Messages between the session and external controllers (client.py): one JSON object per line over a Unix socket (paths.CONTROL_SOCK)."""
 import json
 import socket
 import struct

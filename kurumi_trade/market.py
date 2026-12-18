@@ -54,14 +54,15 @@ def pick_contract(items):
 def futures_contract(sym, access):
     """A typed futures symbol -> its tastytrade contract item (symbol, streamer-symbol, tick-size, ...). Root /NNQ: the front contract; /NNQZ6, /NNQZ26 or /NNQZ26:XCME (the feed's year and exchange): that contract. Product listings are cached (futures_contracts). LookupError if nothing is listed. Callers that want the tick size as well as the streamer symbol should use this rather than resolve_symbol, which throws the rest of the item away."""
     sym = sym.strip().upper().split(":")[0]  # the feed's /MNQZ26:XCME: its exchange suffix off
-    items = futures_contracts([sym[1:]], access).get(sym[1:]) or []
-    if items:  # a bare root
-        pick = pick_contract(items)
-    else:      # a contract: tastytrade's /MBTZ6 or the feed's /MBTZ26, among its product's listed ones
-        m = FUT_ROOT.match(sym)
-        listed = futures_contracts([m.group(1)], access)[m.group(1)] if m else []
+    m, pick = FUT_ROOT.match(sym), None
+    if m:  # it reads as a contract: tastytrade's /MBTZ6 or the feed's /MBTZ26, among its product's listed ones (looked for first: its listing is usually known already, and asking for "MBTZ6" as a product was a request per contract for nothing)
+        listed = futures_contracts([m.group(1)], access)[m.group(1)]
         pick = next((f for f in listed if sym in (f["symbol"], f["streamer-symbol"].split(":")[0])), None)
-        if pick is None:  # not under that product code (or not a month code): ask by symbol
+    if pick is None:
+        items = futures_contracts([sym[1:]], access).get(sym[1:]) or []
+        if items:  # a bare root
+            pick = pick_contract(items)
+        else:      # not under a product code: ask by symbol
             items = request("GET", f"/instruments/futures?symbol[]={sym}", access)["data"]["items"]
             pick = items[0] if items else None
     if not pick:
@@ -145,9 +146,22 @@ def price_decimals(price, tick_dec, kind):
 
 
 def load_holidays(access):
-    """Equity + CME holiday / half-day lists."""
-    return {"equity": request("GET", "/market-time/equities/holidays", access)["data"],
-            "cme": request("GET", "/market-time/futures/holidays/CME", access)["data"]}
+    """Equity + CME holiday / half-day lists (asked for together: a chart waits for both)."""
+    got = {}
+
+    def read(name, path):
+        try:
+            got[name] = request("GET", path, access)["data"]
+        except Exception as e:
+            got[name] = e
+    t = threading.Thread(target=read, args=("cme", "/market-time/futures/holidays/CME"), daemon=True)
+    t.start()
+    read("equity", "/market-time/equities/holidays")
+    t.join()
+    for v in got.values():
+        if isinstance(v, Exception):
+            raise v
+    return {"equity": got["equity"], "cme": got["cme"]}
 
 
 # Trading hours for bar filling (CLAUDE.md, Style): one row per product type, one set of blocks per date type, each covering the widest hours any product of the type trades in (slight overfilling is accepted, underfilling isn't). Blocks: (open "HH:MM", days before the trade date it opens, close "HH:MM"), New York time. Checked 12/2026 against the feed (1h bars since 03/2026, 15m / 5m since 09/2026) and the exchanges' calendars (CME, Cboe, NYSE, Nasdaq).
@@ -211,7 +225,7 @@ def contract_stop(item):
 
 
 def hours_of(sym, kind, access, opt=None):
-    """(row of HOURS, stop ms or None) for a resolved symbol of kind (symbol_kind), or for an option's Instrument opt (orders.option_instrument). Network: off the Tk thread."""
+    """(row of HOURS, stop ms or None) for a resolved symbol of kind (symbol_kind), or for an option's Instrument opt (orders.option_instrument). Network: on a worker thread."""
     if opt is not None:
         stop = int(opt.stops.timestamp() * 1000) if opt.stops else None
         if opt.type == "Future Option":

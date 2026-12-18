@@ -47,7 +47,7 @@ class Stream:
         wait = Backoff()
         while True:
             if not self.wanted():
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)  # (looked at often: a window that wants it shouldn't wait for this)
                 continue
             self.again = was = False
             self.down_at = self.down_at or time.time()
@@ -164,6 +164,11 @@ class Account:
             "positions": Job(self.read_positions, lambda: wanted("account"), live),
             "balances": Job(self.read_balances, lambda: wanted("account"), live),
             "watchlists": Job(self.read_lists, lambda: wanted("watchlists"), lambda: CHECK)}
+
+    def nudge(self):
+        """A window just said what it wants: the reads look now, not at their next half second."""
+        for j in self.jobs.values():
+            j.wake.set()
 
     def start(self):
         threading.Thread(target=self.feed.run, daemon=True).start()

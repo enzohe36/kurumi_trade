@@ -167,3 +167,23 @@ def test_tick_lookup_retries_only_when_unanswered(monkeypatch):
     orders.with_ticks([item2])
     assert calls.count("/MESH7") == 2                     # until a refresh
     orders._no_ticks.clear()
+
+
+def test_with_ticks_looks_each_symbol_up_once(monkeypatch):
+    from decimal import Decimal
+    from kurumi_trade import orders
+    looked = []
+
+    def typed(kind, sym):
+        looked.append(sym)
+        if sym == "/BAD":
+            raise LookupError("gone")
+        return orders.Instrument("Future", sym, Decimal("0.25"))
+    monkeypatch.setattr(orders, "typed", typed)
+    monkeypatch.setattr(orders, "_no_ticks", set())
+    items = [{"symbol": "F", "itype": "Equity"}, {"symbol": "/ESZ6", "itype": "Future"},
+             {"symbol": "/BAD", "itype": "Future"}]
+    out = orders.with_ticks(items)
+    assert [o["ticks"] for o in out] == [None, [[None, "0.25"]], None]
+    orders.with_ticks(items)
+    assert looked == ["/ESZ6", "/BAD", "/ESZ6"]  # stocks never; a failed symbol isn't retried
