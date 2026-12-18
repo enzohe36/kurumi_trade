@@ -1,5 +1,4 @@
-"""Futures contract lookup and the per-symbol Instrument: one request where there used to be
-several, and none at all for a stock. Offline: every request is faked and counted."""
+"""Futures contract lookup and the per-symbol Instrument: one request where there used to be several, and none at all for a stock. Offline: every request is faked and counted."""
 from decimal import Decimal
 
 import json
@@ -81,6 +80,26 @@ def test_many_codes_come_back_grouped_from_one_request(api):
     assert len(api) == 1 and api[0].count("product-code[]=") == 3
     assert [c["symbol"] for c in by["NES"]] == ["/NESZ6", "/NESH7"]
     assert by["ZZZ"] == []                                  # nothing listed: an empty list, no error
+
+
+def test_a_long_list_is_asked_for_in_parts_and_a_retry_asks_only_for_the_rest(api, monkeypatch):
+    """One request for 65 products never came within LATE s, so the list never loaded."""
+    codes = [f"A{i:02}" for i in range(44)] + ["NES"]
+    real, down = api_mod._http, [True]
+
+    def http(method, path, *a, **k):
+        if down[0] and "product-code[]=NES" in path:
+            raise TimeoutError("timed out")
+        return real(method, path, *a, **k)
+    monkeypatch.setattr(api_mod, "_http", http)
+    with pytest.raises(OSError):
+        market.futures_contracts(codes, "tok")
+    assert [p.count("product-code[]=") for p in api] == [20, 20]  # the last part failed
+    down[0] = False
+    api_mod.reads.clear()                                         # (its wait after a failure)
+    by = market.futures_contracts(codes, "tok")
+    assert [p.count("product-code[]=") for p in api] == [20, 20, 5]
+    assert set(by) == set(codes) and [c["symbol"] for c in by["NES"]] == ["/NESZ6", "/NESH7"]
 
 
 def test_a_root_costs_one_request_and_carries_its_tick(api):
@@ -177,8 +196,7 @@ def test_a_front_contract_is_reused_until_the_listing_is_old(api, monkeypatch):
 
 
 def test_a_products_contracts_are_asked_for_once(api):
-    """The streamer symbol and the tick size of one product used to cost a request each, for the
-    identical URL (resolve_symbol, then tick_size / instrument())."""
+    """The streamer symbol and the tick size of one product used to cost a request each, for the identical URL (resolve_symbol, then tick_size / instrument())."""
     market.futures_contracts(["NES"], "tok")
     assert len(api) == 1
     market.futures_contracts(["NES"], "tok")

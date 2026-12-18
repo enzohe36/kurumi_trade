@@ -1,15 +1,8 @@
-"""The account in the main session: orders, positions, balances and watchlists, kept once and
-sent to the windows that show them.
+"""The account in the main session: orders, positions, balances and watchlists, kept once and sent to the windows that show them.
 
-Stream: tastytrade's account streamer (a websocket) pushes every order, position and balance
-change as a full object. While it is up, each of these is also read over REST every CHECK s, in case a push never came (a difference nobody pushed is written to data/stream_misses.log:
-what changed, no amounts). Net value is the known case: tastytrade recomputes it every few
-minutes without pushing it. Watchlists aren't pushed at all: read every CHECK s, and at once
-after an edit.
+Stream: tastytrade's account streamer (a websocket) pushes every order, position and balance change as a full object. While it is up, each of these is also read over REST every CHECK s, in case a push never came (a difference nobody pushed is written to data/stream_misses.log: what changed, no amounts). Net value is the known case: tastytrade recomputes it every few minutes without pushing it. Watchlists aren't pushed at all: read every CHECK s, and at once after an edit.
 
-While the stream is down, orders, positions and balances are read every PACE s instead. Once it is
-back everything is read again (it doesn't resend what was missed). Without any answer for LATE s
-(to its pings: one every PACE s) the stream counts as down.
+While the stream is down, orders, positions and balances are read every PACE s instead. Once it is back everything is read again (it doesn't resend what was missed). Without any answer for LATE s (to its pings: one every PACE s) the stream counts as down.
 
 Each kind is read on a thread of its own (Job), so a slow answer holds up nothing else.
 """
@@ -34,9 +27,7 @@ MISS_LOG = DATA_DIR / "stream_misses.log"
 
 
 class Stream:
-    """The account streamer's connection. on_event(type, object) for each push; on_up() once it is
-    subscribed (every time), on_down() when it is lost. Connects when wanted() first holds and
-    stays up from then on."""
+    """The account streamer's connection. on_event(type, object) for each push; on_up() once it is subscribed (every time), on_down() when it is lost. Connects when wanted() first holds and stays up from then on."""
 
     def __init__(self, on_event, on_up, on_down, wanted):
         self.on_event, self.on_up, self.on_down, self.wanted = on_event, on_up, on_down, wanted
@@ -103,9 +94,7 @@ class Stream:
 
 
 class Job:
-    """One kind of data read over REST on a thread of its own, while wanted(): every every() s,
-    and when soon() asks. One that fails (work() raises) is missing: read again after
-    timing.Backoff's wait."""
+    """One kind of data read over REST on a thread of its own, while wanted(): every every() s, and when soon() asks. One that fails (work() raises) is missing: read again after timing.Backoff's wait."""
 
     def __init__(self, work, wanted, every):
         self.work, self.wanted, self.every = work, wanted, every
@@ -155,10 +144,7 @@ def quantity(p):
 
 
 class Account:
-    """feed: the session's OrderFeed. wanted(name): whether a window (or auto mid) needs "orders",
-    "account" (positions and balances) or "watchlists". on_change(): positions or balances
-    changed (message()); on_lists(): the watchlists were read (lists); on_orders_age(): the orders
-    held got old, or current again (orders_ok())."""
+    """feed: the session's OrderFeed. wanted(name): whether a window (or auto mid) needs "orders", "account" (positions and balances) or "watchlists". on_change(): positions or balances changed (message()); on_lists(): the watchlists were read (lists); on_orders_age(): the orders held got old, or current again (orders_ok())."""
 
     def __init__(self, feed, wanted, on_change, on_lists, on_orders_age=lambda: None):
         self.on_orders_age = on_orders_age
@@ -272,9 +258,7 @@ class Account:
         self.on_lists()
 
     def check(self, what, t0, changes, store, brief, skip=lambda old, new: False):
-        """changes: [(key, was, is)] the REST read asked for at t0 brought. Those the stream should
-        have pushed (it was up since before the read before) and still hasn't LATE s later are
-        logged (what, not amounts)."""
+        """changes: [(key, was, is)] the REST read asked for at t0 brought. Those the stream should have pushed (it was up since before the read before) and still hasn't LATE s later are logged (what, not amounts)."""
         before, self.read_at[what] = self.read_at.get(what, 0.0), t0
         if before < self.since:
             return
@@ -305,15 +289,13 @@ class Account:
 
     # ---- for the windows and the board ----
     def message(self):
-        """What the portfolio and trade windows get: positions and balances (None: not loaded
-        yet), ok False while they are old (no stream, and not read for LATE s)."""
+        """What the portfolio and trade windows get: positions and balances (None: not loaded yet), ok False while they are old (no stream, and not read for LATE s)."""
         pos, bal = self.positions.list(), self.balances.list()
         ok = self.stream.up or not any(self.late(n) for n in ("positions", "balances"))
         return {"op": "account", "positions": pos, "balances": bal and bal[0], "ok": ok}
 
     def late(self, name):
-        """Whether what is held of it is old: read every second, and not for LATE s; or, every minute,
-        LATE s past that."""
+        """Whether what is held of it is old: read every second, and not for LATE s; or, every minute, LATE s past that."""
         j = self.jobs[name]
         every = j.every()
         return age(j.ok_at or j.first or time.time()) > LATE + (every if every > PACE else 0.0)

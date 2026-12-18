@@ -1,36 +1,11 @@
-"""Orders widget: the account's orders of today, from any origin (this app, the website, a GTC
-from earlier days). Working orders first, then finished ones; newest first within each.
+"""Orders widget: the account's orders of today, from any origin (this app, the website, a GTC from earlier days). Working orders first, then finished ones; newest first within each.
 
-- Top bar: link-group chip and the symbol box, a filter: empty (the default, also after a
-  restart), every order; a symbol picked there, only its orders (matches()): a stock or index
-  also shows its options, a futures root (/ES) its contracts and their options. Emptied and
-  Enter: every order again. Only the box sets the filter: a pick there also goes to the link
-  group (as a chart's symbol box), but a symbol from the group, or a row click, leaves the
-  filter alone (as the watchlist and portfolio, nothing here takes the group's symbol).
-- Rows act like buttons (highlighted while hovered, like the chart's trade button); clicking one
-  gives its symbol to the widget's link group, as a watchlist row (its trade windows: form
-  reset), and every ungrouped trade window gets the same order filled in (quantity, type, time
-  in force, prices; not the side). With no ungrouped trade window, one opens (as the portfolio).
-  Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and its
-  link group follows (as a watchlist row); the click then acts on release.
-- Header row, then a row per order: symbol, qty (signed: +5 buys, -5 sells; filled/quantity
-  while partly filled, +2/5), type (lmt, mkt, stp, stl, mid; TYPE_CODE), price, no time in
-  force, status (header "stat"; abbreviated: live, fill, cxl, rej, ...; STATUS_LABEL); x cancels a working
-  order, and is grayed out (dim, no click) while that order can't be cancelled: a cancel already
-  sent (status pend), or one the broker refuses (an order stuck In Flight at tastytrade). A
-  finished order has no x. Numbers (qty, price) right-aligned, words left.
-  Price, numbers only: a finished order with fills, its average fill (the status says fill);
-  else the order's price: limit (lmt, stl), stop trigger (stp), auto mid's working limit
-  (blank until priced), blank for market. Every price is on the nearest tick of its
-  instrument (stocks: cents, 0.0001 below $1; futures and options: their tick, which the
-  session attaches, orders.with_ticks).
-- An auto-mid run is one row (its API orders merged by the session); x on it stops the run. A run
-  that stopped with its order still working at the broker keeps that order's own status (sent,
-  live) in the row until it is done, not the run's: it can still fill.
+- Top bar: link-group chip and the symbol box, a filter: empty (the default, also after a restart), every order; a symbol picked there, only its orders (matches()): a stock or index also shows its options, a futures root (/ES) its contracts and their options. Emptied and Enter: every order again. Only the box sets the filter: a pick there also goes to the link group (as a chart's symbol box), but a symbol from the group, or a row click, leaves the filter alone (as the watchlist and portfolio, nothing here takes the group's symbol).
+- Rows act like buttons (highlighted while hovered, like the chart's trade button); clicking one gives its symbol to the widget's link group, as a watchlist row (its trade windows: form reset), and every ungrouped trade window gets the same order filled in (quantity, type, time in force, prices; not the side). With no ungrouped trade window, one opens (as the portfolio). Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and its link group follows (as a watchlist row); the click then acts on release.
+- Header row, then a row per order: symbol, qty (signed: +5 buys, -5 sells; filled/quantity while partly filled, +2/5), type (lmt, mkt, stp, stl, mid; TYPE_CODE), price, no time in force, status (header "stat"; abbreviated: live, fill, cxl, rej, ...; STATUS_LABEL); x cancels a working order, and is grayed out (dim, no click) while that order can't be cancelled: a cancel already sent (status pend), or one the broker refuses (an order stuck In Flight at tastytrade). A finished order has no x. Numbers (qty, price) right-aligned, words left. Price, numbers only: a finished order with fills, its average fill (the status says fill); else the order's price: limit (lmt, stl), stop trigger (stp), auto mid's working limit (blank until priced), blank for market. Every price is on the nearest tick of its instrument (stocks: cents, 0.0001 below $1; futures and options: their tick, which the session attaches, orders.with_ticks).
+- An auto-mid run is one row (its API orders merged by the session); x on it stops the run. A run that stopped with its order still working at the broker keeps that order's own status (sent, live) in the row until it is done, not the run's: it can still fill.
 - Nothing to show: dim "no orders" where the rows would be.
-- Columns: DEFAULT_CHARS in a new window; a wider one widens them by the table rules
-  (ui.columns: gaps, price, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX).
-  x after the last column, a gap apart; what's left over is at the right edge. Text longer than its column ends in "…". Trackpad scrolls.
+- Columns: DEFAULT_CHARS in a new window; a wider one widens them by the table rules (ui.columns: gaps, price, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX). x after the last column, a gap apart; what's left over is at the right edge. Text longer than its column ends in "…". Trackpad scrolls.
 
 The list comes from the main session ({"op": "orders"} pushes).
 """
@@ -44,7 +19,7 @@ from ..ui import clip
 from ..orders import BRACKET, DONE, TYPE_CODE, Instrument, future_root, is_future_root, short_symbol, show_price
 from .base import Link, need_session, parse_args, setup_window
 from .symbolbox import FULL_SYMBOL_CHARS, SymbolBox, default_px
-from .trade import DEFAULT_COLS, DEFAULT_ROWS
+from .trade import DEFAULT_COLS
 
 HEAD = ["symbol", "qty", "", "price", "stat"]  # header row (dim), as the portfolio's; type: no header (lmt, mkt: plain)
 DEFAULT_CHARS = [7, 4, 3, 8, 4]   # at least; a new window (5 cells) is exactly this (room left: ui.columns)
@@ -63,15 +38,12 @@ SCROLL_PT = 10.0                # points moved per unit of scroll delta (as in t
 STATUS_FG = {"Filled": ui.HI, "Rejected": ui.DN, "Cancelled": ui.DIM, "Expired": ui.DIM,
              "Removed": ui.DIM, "Partially Removed": ui.DIM}
 
-DEFAULT_CELLS = (DEFAULT_COLS, DEFAULT_ROWS)  # a new window's size in grid cells: a new trade window's
+DEFAULT_CELLS = (DEFAULT_COLS, 15)  # a new window's size in grid cells: a new trade window's width
 link = None
 
 
 def fmt(o, p):
-    """A price to its instrument's tick decimals (orders.show_price): stocks cents (4 decimals
-    below $1), futures and options their own tick ("ticks", from the session); a non-stock whose
-    tick is unknown: at least 2 decimals. Rounded, not snapped (an average fill lies between
-    ticks); a price longer than the column is cut with "…" when drawn."""
+    """A price to its instrument's tick decimals (orders.show_price): stocks cents (4 decimals below $1), futures and options their own tick ("ticks", from the session); a non-stock whose tick is unknown: at least 2 decimals. Rounded, not snapped (an average fill lies between ticks); a price longer than the column is cut with "…" when drawn."""
     if p is None:
         return "?"
     grid = o.get("ticks")
@@ -86,9 +58,7 @@ def fmt(o, p):
 
 
 def price_text(o):
-    """The price column, numbers only: the average fill of a finished order with fills; else
-    its limit (lmt, stl, auto mid's working limit), its stop trigger (stp); blank when it has
-    none (market, auto mid not priced yet)."""
+    """The price column, numbers only: the average fill of a finished order with fills; else its limit (lmt, stl, auto mid's working limit), its stop trigger (stp); blank when it has none (market, auto mid not priced yet)."""
     if o["status"] in DONE and o["fill_price"]:
         return fmt(o, o["fill_price"])
     p = o.get("stop") if o["type"] == "Stop" else o.get("price")
@@ -96,8 +66,7 @@ def price_text(o):
 
 
 def qty_text(o):
-    """The quantity, signed by side (+ buys, - sells); filled/quantity only while part of it is
-    filled (all or none: the status tells which)."""
+    """The quantity, signed by side (+ buys, - sells); filled/quantity only while part of it is filled (all or none: the status tells which)."""
     f, q = str(o["filled"]), str(o["quantity"])
     sign = "-" if o["side"] == "sell" else "+"
     return sign + (f"{f}/{q}" if f not in ("0", q) else q)
@@ -109,9 +78,7 @@ def cells(o):
 
 
 def matches(o, f):
-    """Order o is one of filter f's: the symbol itself (/ESZ26 as /ESZ6, an option in its short
-    form), an option on it (the order's underlying), or for a futures root (/ES) its contracts
-    and their options. An empty filter: every order."""
+    """Order o is one of filter f's: the symbol itself (/ESZ26 as /ESZ6, an option in its short form), an option on it (the order's underlying), or for a futures root (/ES) its contracts and their options. An empty filter: every order."""
     f = re.sub(r"^(/[A-Z0-9]+?[FGHJKMNQUVXZ])\d(\d)$", r"\1\2", (f or "").strip().upper())
     if not f:
         return True
@@ -122,10 +89,7 @@ def matches(o, f):
 
 
 def form_of(o, items=()):
-    """The trade form for the same order as o: quantity, type, time in force, limit / stop price
-    (auto mid: no price, it follows the mid), its condition. The side stays the user's choice.
-    A bracket's side (items: the list, for the other side): the bracket, its limit and stop and
-    each side's condition."""
+    """The trade form for the same order as o: quantity, type, time in force, limit / stop price (auto mid: no price, it follows the mid), its condition. The side stays the user's choice. A bracket's side (items: the list, for the other side): the bracket, its limit and stop and each side's condition."""
     cid = o.get("complex_id")
     sides = {x["type"]: x for x in items if cid and x.get("complex_id") == cid}
     if "Limit" in sides and "Stop" in sides:
@@ -196,8 +160,7 @@ class Orders:
         self.draw()
 
     def set_filter(self, sym):
-        """A pick in the symbol box: only its orders show, and the link group takes it ("":
-        every order, nothing to the group)."""
+        """A pick in the symbol box: only its orders show, and the link group takes it ("": every order, nothing to the group)."""
         self.filter = sym.strip().upper()
         self.box.show(self.filter)
         self.top = self.pos = 0
@@ -207,8 +170,7 @@ class Orders:
                          lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
 
     def drop(self, symbol, pid):
-        """A row dropped on a window (process pid): a chart, options or trade window there takes
-        the symbol, and its link group (session op drop)."""
+        """A row dropped on a window (process pid): a chart, options or trade window there takes the symbol, and its link group (session op drop)."""
         link.request({"op": "drop", "symbol": symbol, "pid": pid},
                      lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
 
@@ -267,8 +229,7 @@ class Orders:
         ui.drop_note(self.cv, self.font, text, over=True)
 
     def trade(self, symbol, form=None):
-        """A row click: the link group takes symbol (as a watchlist row), and the ungrouped trade
-        windows the order (form), or one opens (as the portfolio's rows)."""
+        """A row click: the link group takes symbol (as a watchlist row), and the ungrouped trade windows the order (form), or one opens (as the portfolio's rows)."""
         def done(r):
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))

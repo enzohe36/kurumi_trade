@@ -1,17 +1,12 @@
 """tastytrade's REST API (stdlib only), and who may ask it: only the main session. A window's
 request() goes to the session (Link sets `ask`), so windows share its answers.
 
-- request("GET", path): data the session keeps (Reads): one answer for everyone who asks, used
-  for KEEP s (an option's details: until a refresh), then asked for again. The account, the
-  watchlists and quotes are never kept: whoever reads them times it (account.Account,
-  quotes.Snapshots).
+- request("GET", path): data the session keeps (Reads): one answer for everyone who asks, used for KEEP s (an option's details: until a refresh), then asked for again. The account, the watchlists and quotes are never kept: whoever reads them times it (account.Account, quotes.Snapshots).
 - Anything else (orders, cancels, dry runs, watchlist edits) is sent once, never again by itself.
-- A read without any data for LATE s is unanswered. Unanswered reads of one kind wait longer
-  and longer (timing.Backoff); callers just go on asking: until then they get the last error.
+- A read without any data for LATE s is unanswered. Unanswered reads of one kind wait longer and longer (timing.Backoff); callers just go on asking: until then they get the last error.
 - "No" (4xx) is an answer: kept like one.
 
-Secrets: api_keys/tastytrade_client_secret.txt and api_keys/tastytrade_refresh_token.txt
-(or env TT_CLIENT_SECRET / TT_REFRESH_TOKEN). TT_SANDBOX=1 uses the cert environment.
+Secrets: api_keys/tastytrade_client_secret.txt and api_keys/tastytrade_refresh_token.txt (or env TT_CLIENT_SECRET / TT_REFRESH_TOKEN). TT_SANDBOX=1 uses the cert environment.
 """
 import http.client
 import json
@@ -39,9 +34,7 @@ class ApiError(RuntimeError):
 
     @property
     def definite(self):
-        """The server's answer about the request itself (4xx: not found, invalid), as opposed to
-        no answer yet (5xx, timeout 408, rate limit 429, expired login 401): asking again later
-        can't change it."""
+        """The server's answer about the request itself (4xx: not found, invalid), as opposed to no answer yet (5xx, timeout 408, rate limit 429, expired login 401): asking again later can't change it."""
         return 400 <= self.status < 500 and self.status not in (401, 408, 429)
 
     def reasons(self):
@@ -55,8 +48,7 @@ class ApiError(RuntimeError):
 
 
 class LoginRefused(ApiError):
-    """tastytrade refused the login. Not tried again until a refresh: repeated failed logins get
-    the IP address blocked for hours."""
+    """tastytrade refused the login. Not tried again until a refresh: repeated failed logins get the IP address blocked for hours."""
     definite = False  # (nothing was said about the request itself)
 
     def reasons(self):
@@ -73,8 +65,7 @@ def why(e):
 
 
 def unanswered(e):
-    """Whether a read that failed with e simply has no answer yet (no network, timeout, 5xx, 429):
-    to be asked for again."""
+    """Whether a read that failed with e simply has no answer yet (no network, timeout, 5xx, 429): to be asked for again."""
     return isinstance(e, OSError) or isinstance(e, ApiError) and not e.definite
 
 
@@ -88,8 +79,7 @@ def read_secret(name, env=None):
 
 
 def _http(method, path, token=None, form=None, body=None, timeout=LATE):
-    """One request to tastytrade -> the answer's bytes. timeout: s without any data before it is
-    given up (a slow download that goes on isn't)."""
+    """One request to tastytrade -> the answer's bytes. timeout: s without any data before it is given up (a slow download that goes on isn't)."""
     headers = {"User-Agent": UA, "Accept": "application/json", "Accept-Version": VERSION}
     data = None
     if form is not None:
@@ -134,8 +124,7 @@ def keep_for(path):
 
 
 def request(method, path, token=None, form=None, body=None, timeout=None):
-    """tastytrade's answer, parsed (shared: don't change it). token: access_token() (a window has
-    none: the session adds its own). timeout: an order's, whose outcome is followed anyway."""
+    """tastytrade's answer, parsed (shared: don't change it). token: access_token() (a window has none: the session adds its own). timeout: an order's, whose outcome is followed anyway."""
     if ask is not None:
         if method == "GET" and keep_for(path):
             return reads.get(path)
@@ -154,8 +143,7 @@ class _Kept:
 
 
 class Reads:
-    """GET answers by path, each kept for keep_for(path) s. A failed one is asked for again once its
-    kind's Backoff is over (until then: the same error)."""
+    """GET answers by path, each kept for keep_for(path) s. A failed one is asked for again once its kind's Backoff is over (until then: the same error)."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -251,8 +239,7 @@ def get_access_token():
 
 
 def access_token():
-    """The login's access token, renewed every KEEP s (it expires after 15 minutes; while a
-    renewal isn't answered, the old one goes on). A refused login isn't tried again until
+    """The login's access token, renewed every KEEP s (it expires after 15 minutes; while a renewal isn't answered, the old one goes on). A refused login isn't tried again until
     clear(). None in a window: the session adds its own."""
     if ask is not None:
         return None

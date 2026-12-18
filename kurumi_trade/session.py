@@ -1,18 +1,12 @@
 """Main session: the single dock-icon process of kurumi_trade.
 
-- Shows only the widget adder. Each widget runs in its own process (no dock icon); closing
-  its window ends the process and frees its memory.
+- Shows only the widget adder. Each widget runs in its own process (no dock icon); closing its window ends the process and frees its memory.
 - Services (SERVICES) are processes that run for the whole session, restarted if they exit.
-- Owns the session temp dir shared by all its processes (e.g. candle history read by several
-  charts); the dir is removed when the session ends.
-- Keeps widget link groups in sync: a symbol picked in one widget of a group is sent to the
-  others.
-- Saves the layout (open widgets, their state and window geometry) to data/layout.json and
-  reopens it on the next start.
+- Owns the session temp dir shared by all its processes (e.g. candle history read by several charts); the dir is removed when the session ends.
+- Keeps widget link groups in sync: a symbol picked in one widget of a group is sent to the others.
+- Saves the layout (open widgets, their state and window geometry) to data/layout.json and reopens it on the next start.
 - Places and cancels orders (op "order" / "cancel").
-- Gets all the data windows share, once, and sends it to those that want it: the account's
-  orders, positions, balances and watchlists (account.Account: pushed by tastytrade's account
-  streamer, checked over REST) and every quote (quotes.Snapshots: one request a second).
+- Gets all the data windows share, once, and sends it to those that want it: the account's orders, positions, balances and watchlists (account.Account: pushed by tastytrade's account streamer, checked over REST) and every quote (quotes.Snapshots: one request a second).
 - Listens on paths.CONTROL_SOCK for control requests (client.py), one JSON object per line.
 
 Run: python3 -m kurumi_trade
@@ -38,7 +32,7 @@ from .paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, ROOT, RUN_DIR
 from .timing import CHECK, LATE, PACE, age
 from .widgets import WIDGETS
 from .widgets.symbolbox import BOX_GAP, SYMBOL_CHARS, list_px
-from .widgets.trade import DEFAULT_COLS, DEFAULT_ROWS
+from .widgets.trade import DEFAULT_COLS
 
 LAYOUT_FILE = DATA_DIR / "layout.json"
 SERVICES = {}  # name -> module run for the whole session (e.g. an order monitor); none yet
@@ -57,16 +51,14 @@ class Widget:
         self.quote_gen = 0  # its quote requests so far: a newer one stops the older pusher (push_quotes)
 
 
-ADDER_CELLS = (DEFAULT_COLS, DEFAULT_ROWS)  # a new controller's size in grid cells: a new trade window's
+ADDER_CELLS = (DEFAULT_COLS, 15)  # a new controller's size in grid cells: a new trade window's width
 RAISE_WAIT = 0.3  # s raise_chain waits for a window to be in place before the next
 RAISE_POLL_MS = 15  # the adder handles raise requests this soon
 RAISE_SETTLE = 0.15  # s after a raise chain before the stack is checked again
 RAISE_ROUNDS = 3  # raise chain rounds at most (a check after each)
-WAKE_GAP = 30.0   # s the wall clock ran ahead of the monotonic one (mach_absolute_time, which stops
-                  # while the Mac sleeps): the Mac just woke
+WAKE_GAP = 30.0   # s the wall clock ran ahead of the monotonic one (mach_absolute_time, which stops while the Mac sleeps): the Mac just woke
 NET_WAIT = CHECK  # s a wake waits for tastytrade to answer (Wi-Fi back) before refreshing anyway
-SILENT_S = 15    # no heartbeat from a window for this long: "not responding" (windows opening together
-                 # take a while; nothing to do with tastytrade's answers)
+SILENT_S = 15    # no heartbeat from a window for this long: "not responding" (windows opening together take a while; nothing to do with tastytrade's answers)
 
 
 class Session:
@@ -103,9 +95,7 @@ class Session:
 
     # ---- widgets ----
     def open(self, kind, front=False, **state):
-        """Start a widget. front: the user just asked for it (the adder, a click, the open op):
-        its window comes in front of the controller and every other window. Restored ones
-        don't (a restart shouldn't shuffle the windows)."""
+        """Start a widget. front: the user just asked for it (the adder, a click, the open op): its window comes in front of the controller and every other window. Restored ones don't (a restart shouldn't shuffle the windows)."""
         if kind not in WIDGETS:
             raise ValueError(f"unknown widget kind {kind!r}; one of {sorted(WIDGETS)}")
         st = {**WIDGETS[kind], **{k: v for k, v in state.items() if v is not None}}
@@ -118,11 +108,7 @@ class Session:
         return wid
 
     def refresh(self, wait=5.0):
-        """Start over from fresh data, keeping the layout: every widget process closes and the
-        same widget (id, state, geometry) starts again, after the session's temp data (cached
-        candles etc.) is deleted and the session's own caches (instruments, option chains) are
-        cleared. Works while locked (the layout doesn't change). Auto-mid runs and the order
-        feed keep going."""
+        """Start over from fresh data, keeping the layout: every widget process closes and the same widget (id, state, geometry) starts again, after the session's temp data (cached candles etc.) is deleted and the session's own caches (instruments, option chains) are cleared. Works while locked (the layout doesn't change). Auto-mid runs and the order feed keep going."""
         with self.lock:
             if self.refreshing:
                 raise ValueError("a refresh is already running")
@@ -163,10 +149,7 @@ class Session:
         return sorted(old)
 
     def watch_sleep(self):
-        """Refresh once the Mac wakes from sleep (wake()). Sleep shows as the wall clock running
-        ahead of the monotonic one, which stops while the Mac sleeps; checked every PACE s, so a
-        wake is seen within a second. (Ages go by the wall clock, so nothing read before the
-        sleep passes for current meanwhile.)"""
+        """Refresh once the Mac wakes from sleep (wake()). Sleep shows as the wall clock running ahead of the monotonic one, which stops while the Mac sleeps; checked every PACE s, so a wake is seen within a second. (Ages go by the wall clock, so nothing read before the sleep passes for current meanwhile.)"""
         last = (time.time(), time.monotonic())
         while True:
             time.sleep(PACE)
@@ -178,9 +161,7 @@ class Session:
             last = now
 
     def wake(self, asleep):
-        """After a sleep: wait until tastytrade answers (the network may not be back yet; up to
-        NET_WAIT s), then refresh (every widget restarts on fresh data, the caches cleared; auto
-        mid runs and the order feed go on)."""
+        """After a sleep: wait until tastytrade answers (the network may not be back yet; up to NET_WAIT s), then refresh (every widget restarts on fresh data, the caches cleared; auto mid runs and the order feed go on)."""
         print(f"woke after ~{asleep:.0f} s asleep: refreshing once tastytrade answers", flush=True)
         woke = time.time()
         while age(woke) < NET_WAIT:
@@ -196,8 +177,7 @@ class Session:
             pass
 
     def set_locked(self, locked):
-        """Lock / unlock the layout: widgets lose their close button and resize handle, link
-        groups can't change, the adder can't add, and the open / close ops are refused."""
+        """Lock / unlock the layout: widgets lose their close button and resize handle, link groups can't change, the adder can't add, and the open / close ops are refused."""
         with self.lock:
             self.locked = bool(locked)
             for w in self.widgets.values():
@@ -207,10 +187,7 @@ class Session:
         self.save()
 
     def trade_symbol(self, symbol, open_new=False, form=None):
-        """Every ungrouped trade window switches to symbol and resets its form to the defaults
-        (even if it already shows symbol). open_new: with no ungrouped trade window, open one
-        on symbol (not while the layout is locked). form: values the trade windows fill in after
-        the reset (quantity, type, tif, price, stop). Returns the ids that show it."""
+        """Every ungrouped trade window switches to symbol and resets its form to the defaults (even if it already shows symbol). open_new: with no ungrouped trade window, open one on symbol (not while the layout is locked). form: values the trade windows fill in after the reset (quantity, type, tif, price, stop). Returns the ids that show it."""
         with self.lock:
             free = [i for i, w in self.widgets.items() if w.kind == "trade" and not w.state.get("group")]
             ids = [i for i in free if self.widgets[i].conn]
@@ -225,15 +202,8 @@ class Session:
 
     def link_symbol(self, wid, symbol, sync=True, trade=False, form=None, group=None, free=False):
         """Widget wid chose symbol.
-        sync (a watchlist / portfolio / option chain row click): its link group takes the
-        symbol; group: that group instead (a watchlist's group squares). Charts, options and
-        trade windows there switch (trade windows: form reset to the defaults). Ungrouped:
-        nothing (ungrouped widgets neither take nor give symbols).
-        trade (the exceptions): the trade windows of wid's group take it (form reset, then
-        form: an orders row's order); ungrouped, or none in the group (a chart's trade button):
-        every ungrouped trade window. free (a portfolio, watchlist, option chain or orders row):
-        every ungrouped trade window, whatever wid's group (its own group's synced above). With
-        none to take it, nothing opens. Returns the ids that show it."""
+        sync (a watchlist / portfolio / option chain row click): its link group takes the symbol; group: that group instead (a watchlist's group squares). Charts, options and trade windows there switch (trade windows: form reset to the defaults). Ungrouped: nothing (ungrouped widgets neither take nor give symbols).
+        trade (the exceptions): the trade windows of wid's group take it (form reset, then form: an orders row's order); ungrouped, or none in the group (a chart's trade button): every ungrouped trade window. free (a portfolio, watchlist, option chain or orders row): every ungrouped trade window, whatever wid's group (its own group's synced above). With none to take it, nothing opens. Returns the ids that show it."""
         if group is not None and group not in ui.GROUP_COLORS:
             raise ValueError(f"no link group {group!r}")
         sent = []
@@ -267,10 +237,7 @@ class Session:
             return sent
 
     def drop(self, symbol, pid):
-        """A watchlist / portfolio row or an option chain call / put dropped on the window of
-        process pid: if that widget takes symbols (chart, options, trade), it takes this one
-        (trade: form reset to the defaults) and its link group follows, as on a row click
-        (link_symbol). Any other window: nothing. Returns the ids that take it."""
+        """A watchlist / portfolio row or an option chain call / put dropped on the window of process pid: if that widget takes symbols (chart, options, trade), it takes this one (trade: form reset to the defaults) and its link group follows, as on a row click (link_symbol). Any other window: nothing. Returns the ids that take it."""
         with self.lock:
             wid = next((i for i, w in self.widgets.items() if w.proc and w.proc.pid == pid and w.conn
                         and "symbol" in WIDGETS.get(w.kind, {})), None)
@@ -281,11 +248,7 @@ class Session:
         return [wid] + self.link_symbol(wid, symbol)
 
     def raise_all(self, origin, below):
-        """A session window was activated (window number `below`, widget origin; None = the
-        adder): bring the others forward, directly below it, without activating them, in the
-        order they were in (front to back), so a click changes nothing but the clicked window's
-        place. Already right below it (no other app's window between): nothing moves. Else one
-        window after another, each below the one before (raise_chain)."""
+        """A session window was activated (window number `below`, widget origin; None = the adder): bring the others forward, directly below it, without activating them, in the order they were in (front to back), so a click changes nothing but the clicked window's place. Already right below it (no other app's window between): nothing moves. Else one window after another, each below the one before (raise_chain)."""
         with self.lock:
             procs = {w.proc.pid: i for i, w in self.widgets.items() if i != origin and w.proc and w.conn}
             self.raise_gen += 1
@@ -306,11 +269,7 @@ class Session:
 
     @staticmethod
     def raise_plan(below, procs):
-        """The windows to move, front to back, one per process ([(pid, window number)]): [] when
-        they are already in place, the activated window `below` in front of every other app's
-        window and the others directly below it; None when the order can't be told. A window
-        just activated may not be in front yet when the stack is read (a dock click): then
-        everything moves, so nothing is left behind another app's window."""
+        """The windows to move, front to back, one per process ([(pid, window number)]): [] when they are already in place, the activated window `below` in front of every other app's window and the others directly below it; None when the order can't be told. A window just activated may not be in front yet when the stack is read (a dock click): then everything moves, so nothing is left behind another app's window."""
         stack = ui.window_stack()
         if stack is None or all(n != below for _, n in stack):
             return None
@@ -322,11 +281,7 @@ class Session:
         return [(p, n) for p, n in stack if p in procs and n != below and p not in mine and not mine.add(p)]
 
     def raise_chain(self, gen, below, rest, procs):
-        """Each process's windows directly below the window before (front to back), one at a
-        time: each waits for the one before to be done (its "raised"), up to RAISE_WAIT s. Then
-        the stack is read again: a slow window (one that missed its RAISE_WAIT, so the next went
-        below it while it was still behind another app's) or the activated window coming
-        forward late is put right by another round, up to RAISE_ROUNDS in all."""
+        """Each process's windows directly below the window before (front to back), one at a time: each waits for the one before to be done (its "raised"), up to RAISE_WAIT s. Then the stack is read again: a slow window (one that missed its RAISE_WAIT, so the next went below it while it was still behind another app's) or the activated window coming forward late is put right by another round, up to RAISE_ROUNDS in all."""
         for _ in range(RAISE_ROUNDS):
             prev = below
             for pid, n in rest:
@@ -363,16 +318,14 @@ class Session:
         return {"ok": True}
 
     def wants(self, what):
-        """Whether a connected widget wants what ("orders", "account", "watchlists"); the orders
-        also while an auto mid order works (its fills come with them) or an order's outcome is unknown."""
+        """Whether a connected widget wants what ("orders", "account", "watchlists"); the orders also while an auto mid order works (its fills come with them) or an order's outcome is unknown."""
         with self.lock:
             if any(what in w.want and w.conn for w in self.widgets.values()):
                 return True
             return what == "orders" and (bool(self.unsure) or any(a.working() for a in self.auto.values()))
 
     def push(self, what, msg):
-        """Send msg to every widget that wants what (outside the lock: a widget that doesn't read
-        must not hold the session up)."""
+        """Send msg to every widget that wants what (outside the lock: a widget that doesn't read must not hold the session up)."""
         with self.lock:
             conns = [w.conn for w in self.widgets.values() if what in w.want and w.conn]
         for c in conns:
@@ -389,8 +342,7 @@ class Session:
 
     # ---- quotes ----
     def watch_quote(self, wid, symbol):
-        """Op quote: push symbol's bid / ask to widget wid ({"op": "quote", ...}) until it asks
-        for another (symbol None: none) or disconnects."""
+        """Op quote: push symbol's bid / ask to widget wid ({"op": "quote", ...}) until it asks for another (symbol None: none) or disconnects."""
         with self.lock:
             w = self.widgets.get(wid)
             if not w:
@@ -401,9 +353,7 @@ class Session:
             threading.Thread(target=self.push_quotes, args=(wid, gen, symbol), daemon=True).start()
 
     def push_quotes(self, wid, gen, symbol):
-        """Send {"op": "quote", "symbol", "bid", "ask", "bid_size", "ask_size"} after every read of
-        it (self.books: once a second, with every other window's quotes; a quiet book is sent
-        again too: it isn't an old one); {"error": ...} when there is none."""
+        """Send {"op": "quote", "symbol", "bid", "ask", "bid_size", "ask_size"} after every read of it (self.books: once a second, with every other window's quotes; a quiet book is sent again too: it isn't an old one); {"error": ...} when there is none."""
         def conn():
             with self.lock:
                 w = self.widgets.get(wid)
@@ -438,10 +388,7 @@ class Session:
             self.books.unwatch(inst)
 
     def want_quotes(self, conn, by_kind):
-        """Op quotes: the symbols a window shows now ({QUOTE_KIND value: [symbols]}, in place of
-        its last ones). It gets {"op": "quotes", "items": {symbol: quote}} after every read
-        (quotes.Snapshots.shown) until it disconnects, on a thread of its own, so a window that
-        doesn't read holds up no other."""
+        """Op quotes: the symbols a window shows now ({QUOTE_KIND value: [symbols]}, in place of its last ones). It gets {"op": "quotes", "items": {symbol: quote}} after every read (quotes.Snapshots.shown) until it disconnects, on a thread of its own, so a window that doesn't read holds up no other."""
         snap = self.books.rest
         first = conn not in snap.lists
         snap.want(conn, by_kind)
@@ -461,20 +408,9 @@ class Session:
 
     # ---- orders ----
     def order(self, msg):
-        """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES,
-        /MESZ6), side (buy|sell),
-        quantity, type, tif, price, stop; a condition (optional): if_symbol (AAPL, /ES, VIX, an
-        option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel).
-        type=Bracket: an OCO closing a position on two conditions of if_symbol, if_gte and
-        if_lte (its last ≥ / ≤): the side the position gains on (orders.gain_side) a limit at
-        price, the side it loses on a stop market at stop (orders.build_bracket, as tastytrade
-        requires one of each); refused when the gain side can't be told (if_symbol isn't the
-        position or its underlying). Returns the API reply (order or complex-order,
-        buying-power-effect, fee-calculation, order-costs, warnings).
-        after (optional, ET: "09:45", "12/11 09:45"): tastytrade sends the order only from then on
-        (route-after; verified on a real order; a bracket's sides both take it, unverified live);
-        not for auto mid; a time already past is refused. until (cancel-at) was removed: refused,
-        not ignored, so no order is thought to cancel itself."""
+        """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES, /MESZ6), side (buy|sell),
+        quantity, type, tif, price, stop; a condition (optional): if_symbol (AAPL, /ES, VIX, an option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel). type=Bracket: an OCO closing a position on two conditions of if_symbol, if_gte and if_lte (its last ≥ / ≤): the side the position gains on (orders.gain_side) a limit at price, the side it loses on a stop market at stop (orders.build_bracket, as tastytrade requires one of each); refused when the gain side can't be told (if_symbol isn't the position or its underlying). Returns the API reply (order or complex-order, buying-power-effect, fee-calculation, order-costs, warnings).
+        after (optional, ET: "09:45", "12/11 09:45"): tastytrade sends the order only from then on (route-after; verified on a real order; a bracket's sides both take it, unverified live); not for auto mid; a time already past is refused. until (cancel-at) was removed: refused, not ignored, so no order is thought to cancel itself."""
         if msg.get("until"):
             raise ValueError("until: no longer supported (cancel the order yourself)")
         asked = time.time()
@@ -548,8 +484,7 @@ class Session:
 
     @staticmethod
     def condition(symbol, cmp, price, action):
-        """A checked condition: refused when its trigger has no last price, or when it is already
-        met (tastytrade would act at once: most likely ≥ / ≤ mixed up)."""
+        """A checked condition: refused when its trigger has no last price, or when it is already met (tastytrade would act at once: most likely ≥ / ≤ mixed up)."""
         try:
             cond = orders.condition(symbol, cmp, price, action)
         except LookupError as e:
@@ -563,9 +498,7 @@ class Session:
         return cond
 
     def tracked(self, send, find, what):
-        """Send an order or a cancel, once, and return its outcome (orders.follow), however long that
-        takes. Once it is late, an error on the board until it is known or the user dismisses it;
-        the orders are read every second meanwhile."""
+        """Send an order or a cancel, once, and return its outcome (orders.follow), however long that takes. Once it is late, an error on the board until it is known or the user dismisses it; the orders are read every second meanwhile."""
         with self.lock:
             self.unsure_n += 1
             key = f"unsure{self.unsure_n}"
@@ -608,10 +541,7 @@ class Session:
         return {"ok": True, "auto": a.summary()}
 
     def merge_auto(self, items):
-        """Show each auto-mid run as one row in place of the API orders it placed (rejected or
-        not, answered or not: by the tags it sent them with). A run that stopped with an order still working at the broker
-        keeps showing that order in its row (AutoMid._watch_stray), so nothing it placed is ever
-        hidden while it can still fill."""
+        """Show each auto-mid run as one row in place of the API orders it placed (rejected or not, answered or not: by the tags it sent them with). A run that stopped with an order still working at the broker keeps showing that order in its row (AutoMid._watch_stray), so nothing it placed is ever hidden while it can still fill."""
         with self.lock:
             autos = list(self.auto.values())
         tags = {t for a in autos for t in list(a.tags)}
@@ -708,9 +638,7 @@ class Session:
         return None
 
     def fetch(self, method, path, body=None):
-        """A window's request to tastytrade (api.request there): a GET from the answers kept here
-        (api.reads) or, for what isn't kept, sent now; else only a dry run or a watchlist edit
-        (orders go through op order)."""
+        """A window's request to tastytrade (api.request there): a GET from the answers kept here (api.reads) or, for what isn't kept, sent now; else only a dry run or a watchlist edit (orders go through op order)."""
         if method == "GET" and api.keep_for(path):
             raw, at = api.reads.raw(path)
             return {"ok": True, "at": at, "raw": raw}
@@ -839,10 +767,7 @@ class Session:
 
     # ---- health ----
     def problems(self, now=None):
-        """Active problems as copy-ready lines, oldest first: what widgets report (stale data,
-        feed errors), widgets not starting or not responding, the account's data or the quotes
-        not coming, orders whose outcome isn't known. Each is only a problem once something is
-        LATE s late, so it shows at once, and goes away when it clears."""
+        """Active problems as copy-ready lines, oldest first: what widgets report (stale data, feed errors), widgets not starting or not responding, the account's data or the quotes not coming, orders whose outcome isn't known. Each is only a problem once something is LATE s late, so it shows at once, and goes away when it clears."""
         now = time.time() if now is None else now
         found, quotes = {}, self.books.rest.late()
         with self.lock:
@@ -895,8 +820,7 @@ class Session:
                 self.open(w["kind"], **w.get("state", {}))
 
     def shutdown(self, wait=3.0):
-        """Save the layout, then close every widget and stop services. Auto-mid orders stop
-        (their live order is cancelled)."""
+        """Save the layout, then close every widget and stop services. Auto-mid orders stop (their live order is cancelled)."""
         self.save()
         for a in list(self.auto.values()):
             a.cancel()
@@ -916,9 +840,7 @@ class Session:
 
 
 class GridBackdrop:
-    """The snapping grid (ui.GRID_CELLS x GRID_CELLS over the usable screen, cells numbered
-    (x,y) from (1,1)) drawn on the desktop: a borderless, see-through, click-through window
-    behind every app window. Shown while the layout is unlocked."""
+    """The snapping grid (ui.GRID_CELLS x GRID_CELLS over the usable screen, cells numbered (x,y) from (1,1)) drawn on the desktop: a borderless, see-through, click-through window behind every app window. Shown while the layout is unlocked."""
     TITLE = "kurumi grid"
 
     def __init__(self, root):
@@ -957,12 +879,7 @@ class GridBackdrop:
 
 
 class AdderWindow:
-    """The session's only window: the add-widget box ("widget", ▾; as wide as a symbol box)
-    at the left, lock and refresh (restart every widget on fresh data) at the right, and the
-    problems board under them. Resizable, snapping to the grid like the widgets; the content
-    never changes its size: the widget kinds drop down over the board (as few rows as fit, the
-    trackpad scrolls them), and the board scrolls when there are more problems than fit.
-    New: ADDER_CELLS grid cells (wider if the top row needs it)."""
+    """The session's only window: the add-widget box ("widget", ▾; as wide as a symbol box) at the left, lock and refresh (restart every widget on fresh data) at the right, and the problems board under them. Resizable, snapping to the grid like the widgets; the content never changes its size: the widget kinds drop down over the board (as few rows as fit, the trackpad scrolls them), and the board scrolls when there are more problems than fit. New: ADDER_CELLS grid cells (wider if the top row needs it)."""
 
     def __init__(self, root, session):
         self.root, self.s = root, session
@@ -995,20 +912,18 @@ class AdderWindow:
                                              ("refresh", self.refresh, None)]])
         self.row.pack(side="right")
         self.lockb, self.refreshb = self.row.buttons["lock"], self.row.buttons["refresh"]
-        # the add box: what a new (ADDER_CELLS) controller's top row leaves next to lock / refresh,
-        # (symbolbox.list_px: every list box's width)
+        # the add box: every list box's width (symbolbox.list_px: LIST_CHARS and the arrow)
         bw = list_px(root, font)
         e.box.configure(width=bw)
         lead = bw  # the add box; the buttons' outline BOX_GAP from it (2 chars, cramped 1)
-        top.bind("<Configure>", lambda ev: self.row.fit(ev.width - lead, box=True), add="+")
+        ui.on_width(top, lambda w: self.row.fit(w - lead, box=True))
         self.top = top
         self.list = None  # the widget kinds (ui.drop_list), while open; over the board
         self.font = font
-        # problems board: active problems only, as plain text lines (select + Cmd-C); fills the
-        # window under the top row and scrolls (trackpad) when they don't fit
+        # problems board: active problems only, as plain text lines (select + Cmd-C); fills the window under the top row and scrolls (trackpad) when they don't fit
         self.board = tk.Frame(root, bg=ui.BG)
         self.board.pack(fill="both", expand=True, padx=ui.MARGIN, pady=(4, ui.MARGIN))
-        self.text = tk.Text(self.board, font=font, bg=ui.BG, fg=ui.DN, wrap="word", width=1, height=1,
+        self.text = tk.Text(self.board, font=font, bg=ui.BG, fg=ui.DN, wrap="word", width=1, height=ui.MSG_ROWS,
                             spacing1=2,  # a little air between problems
                             relief="flat", bd=0, highlightthickness=0, padx=0, pady=0, insertwidth=0,
                             selectbackground=ui.SEL_BG, selectforeground=ui.HI,
@@ -1029,11 +944,10 @@ class AdderWindow:
         e.bind("<Up>", lambda ev: self.list and self.list.move(-1))
         e.bind("<Escape>", lambda ev: self.done())
         e.bind("<FocusOut>", lambda ev: root.after(200, lambda: root.focus_get() is e or self.hide()), add="+")
-        # least size: the top row in full (box, lock, refresh) over one line of the board. A new
-        # controller (or one saved smaller, as the old auto-sized one) is ADDER_CELLS
+        # least size: the top row in full (box, lock, refresh; it can't be compressed) over MSG_ROWS lines of the board. A new controller (or one saved smaller, as the old auto-sized one) is ADDER_CELLS
         root.update_idletasks()
         least = (max(lead + BOX_GAP[1] * cw + self.row.least + 2 * ui.MARGIN, ui.min_width(root, ADDER_CELLS[0])),  # never narrower than new
-                 ui.min_height(root))  # MIN_ROWS grid cells: the top row over a few lines of the board
+                 ui.least_height(root, ui.packed_height(root)))
         root.minsize(*least)
         size = (session.adder_geometry or "").split("+")[0]
         try:
@@ -1087,8 +1001,7 @@ class AdderWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def show_lock(self, locked):
-        """Locked: the lock button inverted, the search box disabled (nothing can be added), the
-        desktop grid hidden."""
+        """Locked: the lock button inverted, the search box disabled (nothing can be added), the desktop grid hidden."""
         self.lockb._set(selected=locked)
         self.grid.show(not locked)
         if locked:
@@ -1097,9 +1010,7 @@ class AdderWindow:
         self.arrow.configure(fg=ui.DIM if locked else ui.FG)  # as a disabled ui.Dropdown
 
     def filter(self):
-        """The widget kinds matching the box, dropped down over the board (ui.drop_list, as
-        every dropdown): a new list when the matches change; anything else (focus in, a key that
-        doesn't change the text) leaves the open list and its scroll position alone."""
+        """The widget kinds matching the box, dropped down over the board (ui.drop_list, as every dropdown): a new list when the matches change; anything else (focus in, a key that doesn't change the text) leaves the open list and its scroll position alone."""
         q = self.var.get().strip().lower()
         matches = ([k for k in WIDGETS if k.startswith(q)] +
                    [k for k in WIDGETS if q in k and not k.startswith(q)])
@@ -1123,8 +1034,7 @@ class AdderWindow:
         self.arrow.set_open(False)
 
     def toggle(self):
-        """The arrow: open the widget list, or close it if it is open (nothing while locked:
-        no widget can be added)."""
+        """The arrow: open the widget list, or close it if it is open (nothing while locked: no widget can be added)."""
         if self.s.locked:
             return
         if self.list:
@@ -1147,15 +1057,13 @@ class AdderWindow:
         return "break"
 
     def activated(self):
-        """The session app was activated: the widgets below its key window (a dock click can
-        come before any window is key: the controller's)."""
+        """The session app was activated: the widgets below its key window (a dock click can come before any window is key: the controller's)."""
         n = ui.key_window_number() or ui.window_number()
         if n:
             self.s.raise_all(None, n)
 
     def show(self):
-        """Dock icon clicked: the controller and every widget forward. Its activation raises
-        them too, but a click while the session is already active activates nothing."""
+        """Dock icon clicked: the controller and every widget forward. Its activation raises them too, but a click while the session is already active activates nothing."""
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -1184,8 +1092,7 @@ class AdderWindow:
         self.root.after(200, self.poll)
 
     def show_problems(self, lines):
-        """The board shows exactly the active problems ("no errors", dim, when there are none);
-        the window keeps its size: more than fit scroll. The view stays where the user scrolled it."""
+        """The board shows exactly the active problems ("no errors", dim, when there are none); the window keeps its size: more than fit scroll. The view stays where the user scrolled it."""
         if lines == self.lines:
             return
         self.lines = lines

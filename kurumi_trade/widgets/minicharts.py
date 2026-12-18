@@ -1,33 +1,11 @@
 """Mini charts widget: a block for every symbol of one of the account's tastytrade watchlists.
 
-- Top bar: link-group chip and the list (dropdown of the account's watchlists, as the
-  watchlist widget's, without its edits).
-- Block per symbol, in the list's own order, laid out left to right, top to bottom (as many
-  per row as fit, BLOCK_MIN_PX of chart at least, widened to fill the row; the canvas
-  scrolls vertically, a row of blocks at a time): a line chart of the symbol's 5m bars over
-  the last WINDOW_S of clock time (no grid, no labels), and on its left the symbol, last and
-  % change as in the watchlist (same quotes, same rules: futures roots follow their front
-  contract, shown /NNQ with the month dim; "-" when unknown; "halted" in red).
-- The line: each bar from its open at its start to its close at its end, the current bar to now
-  (consecutive bars join close to close). Intervals without a bar inside a session are flat (the
-  last close);
-  across closed hours, or a session that can't be told (unknown futures hours), the line
-  breaks (a gap). While the feed is live and the session open, the last close extends to
-  the feed's last message (as the chart's fill bars); it never goes past that message. Scaled to the window's own high / low
-  of the line. Green when the last is above the previous close, red below, gray equal or
-  unknown; dim while the candle feed isn't live.
-- Band: two dim lines at P0 x e^(+-sigma_6h), P0 the line's first price (the chart's left edge):
-  the typical size of a move over the window. sigma_6h = sigma_5m x sqrt(n): sigma_5m the
-  standard deviation of the symbol's 5m log returns (close to close) over the last HV_DAYS
-  trading days, only within sessions (returns across closed hours left out; a 5m interval
-  without a trade inside a session a zero return, the close carried); n the window's 5m
-  intervals inside a session (72 while open all 6 h). Fewer than HV_MIN returns: no band. The
-  chart's scale takes the band in.
-- Bars: the main session streams each symbol's 5m bars once (candles.py: for the line and the
-  band, from candles.MINI_DAYS ago) and sends them here.
-- A block acts as a watchlist row: hover highlight, a click gives its symbol (a futures root:
-  its contract) to the group and every ungrouped trade window (none: nothing
-  opens); dragged onto a chart, options or trade window, that window takes it.
+- Top bar: link-group chip and the list (dropdown of the account's watchlists, as the watchlist widget's, without its edits).
+- Block per symbol, in the list's own order, laid out left to right, top to bottom (as many per row as fit, BLOCK_MIN_PX of chart at least, widened to fill the row; the canvas scrolls vertically, a row of blocks at a time): a line chart of the symbol's 5m bars over the last WINDOW_S of clock time (no grid, no labels), and on its left the symbol, last and % change as in the watchlist (same quotes, same rules: futures roots follow their front contract, shown /NNQ with the month dim; "-" when unknown; "halted" in red).
+- The line: each bar from its open at its start to its close at its end, the current bar to now (consecutive bars join close to close). Intervals without a bar inside its trading hours (market.HOURS, as the chart's) are flat (the last close); across closed hours the line breaks (a gap). While the feed is live and the session open, the last close extends to the feed's last message (as the chart's fill bars); it never goes past that message. Scaled to the window's own high / low of the line. Green when the last is above the previous close, red below, gray equal or unknown; dim while the candle feed isn't live.
+- Band: the typical size of the move from P0 by each moment of the window, as a cone: two dim lines at P0 x e^(+-sqrt(v(t))) from the window's start to now, P0 the price at the start (in closed hours the last close). v(t) = n(t) sigma5^2 + each gap's variance at its open: n(t) the 5m intervals of trading hours since the start; flat while closed, a step at each open. sigma5: 5m log returns over the last HV_DAYS trading days, previous-tick inside the trading hours (an interval without a trade a zero return); A gap's variance: sigma_open^2 + n_closed x sigma_closed^2 (Vol.gap_var), fit per symbol from its jumps (a close to the next open) against their closed intervals (fit_gaps), GAP_MIN of them at least. Fewer than HV_MIN returns: no band. The chart's scale takes the band in.
+- Bars: the main session streams each symbol's 5m bars once (candles.py: for the line and the band, from candles.MINI_DAYS ago) and sends them here.
+- A block acts as a watchlist row: hover highlight, a click gives its symbol (a futures root: its contract) to the group and every ungrouped trade window (none: nothing opens); dragged onto a chart, options or trade window, that window takes it.
 """
 import math
 import statistics
@@ -35,12 +13,12 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .. import candles, orders, ui
 from ..api import access_token, why
 from ..timing import LATE, PACE, Trouble, age
-from ..market import NY, Calendar, future_hours, index_hours, load_holidays
+from ..market import NY, Calendar, hours_of, load_holidays
 from ..ui import clip
 from .base import Link, need_session, parse_args, setup_window
 from .symbolbox import list_px
@@ -54,9 +32,12 @@ BLOCK_MIN_PX = 100      # least chart width
 CHART_GAP = 2           # chars between the text and its chart
 BLOCK_GAP = 3           # chars between blocks side by side
 PAD, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 10.0
-EMPTY_S = 10            # subscribed this long, feed live, no bar: "no trades"
 HV_DAYS = 20            # the band: 5m returns over the last 20 trading days
 HV_MIN = 100            # fewer 5m returns than this: no band
+P0_BACK_MS = 5 * 86400_000  # how far back P0 (the window's start price) is looked for: a long weekend
+GAP_MIN = 3             # fewer gaps than this in the history: no gap variance
+GAP_SPREAD = 1.5        # gaps whose longest is under this x the shortest: one length (a stock's weekends), no per-interval part
+GAP_BACK_MS = 5 * 86400_000  # how far back the close before a gap the window starts in is looked for: a long weekend
 DEFAULT_CELLS = (14, 15)
 link = None
 
@@ -81,88 +62,168 @@ def streamer(e, fronts, insts):
     return s
 
 
+KINDS = {"Index": "index", "Cryptocurrency": "crypto", "Future": "future", "Future Option": "future",
+         "Equity Option": "option"}
+
+
 def calendar(e, feed_sym, insts, holidays):
-    """The sessions the line follows for an entry (gaps across closed hours)."""
-    kind = e["instrument-type"]
-    if kind == "Index":
-        return Calendar("index", holidays, index_hours(feed_sym))
-    if kind == "Cryptocurrency":
-        return Calendar("crypto", holidays)
-    if kind == "Future":
-        return Calendar("future", holidays, future_hours(feed_sym))
-    if kind == "Future Option":
+    """The trading hours the line follows for an entry (gaps outside them): its row of market.HOURS, as the chart's. Network: on the fetch thread."""
+    kind = KINDS.get(e["instrument-type"], "equity")
+    opt = None
+    if e["instrument-type"] in ("Equity Option", "Future Option"):
         try:
-            return Calendar("future", holidays, future_hours(orders.typed(kind, e["symbol"]).underlying))
-        except (LookupError, AttributeError):
-            return Calendar("future", holidays)  # hours unknown: only consecutive minutes join
-    if kind == "Equity Option":
-        return Calendar("option", holidays)
-    return Calendar("equity", holidays)
+            opt = orders.option_instrument(e["symbol"])
+        except LookupError:  # not listed (expired): the kind's default hours
+            return Calendar(kind, holidays)
+    try:
+        hours, stop = hours_of(feed_sym, kind, access_token(), opt)
+    except LookupError:
+        hours, stop = None, None
+    return Calendar(kind, holidays, hours, stop)
 
 
 def line_points(bars, cal, start, now, live_ms=None):
-    """bars: sorted [(t, open, close)] -> segments [[(t_ms, price), ...]] of the line from start
-    to now (the feed's last message at most). A bar: (t, open) -> (end, close), the one across
-    start cut there (its price then on the way from open to close); a gap inside one session: flat at the last close;
-    across a closed span (or hours unknown): a new segment. live_ms: the feed's last message
-    while live: the last close extends there if its session is still open."""
-    segs, prev = [], None
+    """bars: sorted [(t, open, close)] -> segments [[(t_ms, price), ...]] of the line from start to now (the feed's last message at most), filled as the chart's bars (chart.Series._fill): a bar is (t, open) -> (end, close), the one across start cut there (its price then on the way from open to close), the next one close to close; between trades the last close, flat, through every stretch of trading hours (runs: across a closed span the line breaks and goes on flat from the reopening until the first trade), also from start when the last close is from before the window (bars back to P0_BACK_MS: a thin contract's last trade can be hours back, the band's P0 is that close). live_ms: the feed's last message while live: the last close extends there (nothing past it says there were no trades)."""
+    segs, prev = [], None  # prev: (end, close) of the last bar, drawn or from before the window
+
+    def flat(a, b, c):  # flat at c from a to b inside the trading hours
+        for st, en in runs(cal, a, b):
+            x0, x1 = max(st, a), min(en, b)
+            if x1 <= x0:
+                continue
+            if segs and segs[-1][-1][0] == x0:
+                segs[-1].append((x1, c))
+            else:
+                segs.append([(x0, c), (x1, c)])
     for t, o, c in bars:
-        if t + BAR_MS <= start or t > now:
+        if cal.kind == "index" and not cal.keeps(t, 5):  # the close the feed re-sends after hours
             continue
-        if cal.kind == "index" and not cal.in_session(t, 1):  # the close the feed re-sends after hours
-            continue
+        if t > now:
+            break
         end = min(t + BAR_MS, now)
-        if prev is not None and prev[0] == t:  # the next bar: close to close
+        if end <= start:
+            prev = (end, c)
+            continue
+        if prev is not None and max(prev[0], start) < t:  # no trades in between
+            flat(max(prev[0], start), t, prev[1])
+        if segs and segs[-1][-1][0] == t:  # close to close
             segs[-1].append((end, c))
-        elif prev is not None and (s := cal.session_at(t)) is not None and s == cal.session_at(prev[0] - 1):
-            segs[-1] += [(t, prev[1]), (end, c)]  # no trades in between, same session: flat
         else:
             if t < start:
                 t, o = start, o + (c - o) * (start - t) / (end - t)
             segs.append([(t, o), (end, c)])
         prev = (end, c)
-    if segs and live_ms and prev and live_ms > prev[0]:
-        s = cal.session_at(min(live_ms, now) - 1)
-        if s is not None and s == cal.session_at(prev[0] - 1):
-            segs[-1].append((min(live_ms, now), prev[1]))
+    if live_ms and prev is not None and min(live_ms, now) > max(prev[0], start):
+        flat(max(prev[0], start), min(live_ms, now), prev[1])
     return segs
 
 
-def five_min_vol(bars, cal, days=HV_DAYS):
-    """sigma of 5m log returns, close to close, within sessions over the last `days` trading
-    days (the trade date a session ends on). bars: sorted [(t, close)]. A 5m interval without a
-    trade inside a session is a zero return (the close carried); returns across closed hours are
-    left out. None with fewer than HV_MIN returns."""
-    rets, prev = [], None  # (session, return)
-    for t, c in bars:
-        ses = cal.session_at(t)
-        if ses is None or not c > 0:
+def runs(cal, a, b):
+    """[(start, end)] ms of the trading hours overlapping [a, b): the calendar's blocks, those that touch joined (a stock's weekdays are one run), cut at the contract's stop. Between two runs the market is closed: a gap."""
+    d0 = datetime.fromtimestamp(a / 1000, NY).date() - timedelta(days=2)
+    blocks = sorted(x for k in range((datetime.fromtimestamp(b / 1000, NY).date() - d0).days + 3)
+                    for x in cal.sessions(d0 + timedelta(days=k)))
+    out = []
+    for st, en in blocks:
+        if cal.stop is not None:
+            en = min(en, cal.stop)
+        if en <= st:
             continue
-        if prev and prev[0] == ses:
-            rets.append((ses, math.log(c / prev[2])))
-            rets += [(ses, 0.0)] * max(0, round((t - prev[1]) / BAR_MS) - 1)
-        prev = (ses, t, c)
-    dates = sorted({datetime.fromtimestamp((ses[1] - 1) / 1000, NY).date() for ses, _ in rets})[-days:]
-    keep = set(dates)
-    r = [x for ses, x in rets if datetime.fromtimestamp((ses[1] - 1) / 1000, NY).date() in keep]
-    return statistics.stdev(r) if len(r) >= HV_MIN else None
+        if out and st <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], en))
+        else:
+            out.append((st, en))
+    return [(st, en) for st, en in out if en > a and st < b]
 
 
-def session_intervals(cal, start, now):
-    """5m intervals of [start, now) inside a session (72 for a 6 h window open throughout)."""
-    return sum(1 for t in range(int(start), int(now), BAR_MS) if cal.session_at(t + BAR_MS // 2) is not None)
+class Vol:
+    """sigma5: the standard deviation of 5m log returns inside the trading hours. A gap's jump variance (gap_var): open2 + n x closed2, n its closed 5m intervals: open2 what every reopening carries however short the gap (the opening auction), closed2 what each closed interval adds."""
+
+    def __init__(self, sigma5, open2=0.0, closed2=0.0):
+        self.sigma5, self.open2, self.closed2 = sigma5, open2, closed2
+
+    def gap_var(self, n):
+        return self.open2 + n * self.closed2
 
 
-def band(segs, sigma, cal, start, now):
-    """(low, high) of the band, or None: P0 x e^(-+sigma_5m x sqrt(n))."""
-    if not segs or not sigma:
+def fit_gaps(gaps):
+    """(open2, closed2) from [(n closed intervals, jump)]: least squares of jump^2 on n, both kept >= 0; gaps all about one length (the longest under GAP_SPREAD x the shortest: a stock's weekends) can't tell them apart: (mean jump^2, 0). Fewer than GAP_MIN gaps: (0, 0)."""
+    if len(gaps) < GAP_MIN:
+        return 0.0, 0.0
+    xs, ys = [n for n, _ in gaps], [j * j for _, j in gaps]
+    my = sum(ys) / len(ys)
+    if max(xs) < GAP_SPREAD * min(xs):
+        return my, 0.0
+    mx = sum(xs) / len(xs)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    a = my - b * mx
+    if b < 0:
+        return my, 0.0
+    if a < 0:
+        return 0.0, sum(x * y for x, y in zip(xs, ys)) / sum(x * x for x in xs)
+    return a, b
+
+
+def five_min_vol(bars, cal, now=None, days=HV_DAYS):
+    """The band's volatility from bars (sorted [(t, open, close)]) over the last `days` trading days (the date a run of trading hours ends on), or None with fewer than HV_MIN returns. Inside the hours the price is the last trade's (previous-tick): every 5m interval is a return, a zero one without a trade, before a run's first trade and after its last too; a trade in a run's first interval counts from its open, and the jump from the close before to that open is the gap's; without one the jump is zero, and the move counts in the interval of the first trade. The gaps' jumps against their closed intervals give open2 and closed2 (fit_gaps). Complete intervals up to now only."""
+    if not bars:
         return None
-    n = session_intervals(cal, start, now)
-    if not n:
+    now = int(now if now is not None else bars[-1][0] + BAR_MS)
+    at = {t: (o, c) for t, o, c in bars}
+    rets, gaps, last, prev_end = [], [], None, None  # (date, r), (date, n closed, jump), the last close, the run before's end
+    for st, en in runs(cal, bars[0][0], now):
+        day = datetime.fromtimestamp((en - 1) / 1000, NY).date()
+        opening = True  # the run's first interval: a trade there opens the run, its open the gap's end
+        for x in range(st - st % BAR_MS, min(en, now), BAR_MS):
+            if not (st <= x + BAR_MS // 2 < en) or x + BAR_MS > now:
+                continue
+            got = at.get(x)
+            if opening and last is not None and prev_end is not None:  # no trade at the open: the price there is the close before
+                gaps.append((day, (st - prev_end) / BAR_MS, math.log(got[0] / last) if got and got[0] > 0 else 0.0))
+            if got and got[0] > 0 and got[1] > 0:
+                o, c = got
+                rets.append((day, math.log(c / (o if opening or last is None else last))))
+                last = c
+            elif last is not None:
+                rets.append((day, 0.0))
+            opening = False
+        prev_end = en
+    keep = set(sorted({d for d, _ in rets})[-days:])
+    r = [x for d, x in rets if d in keep]
+    if len(r) < HV_MIN:
         return None
-    s, p0 = sigma * math.sqrt(n), segs[0][0][1]
-    return p0 * math.exp(-s), p0 * math.exp(s)
+    return Vol(statistics.stdev(r), *fit_gaps([(n, j) for d, n, j in gaps if d in keep]))
+
+
+def cone(vol, cal, p0, start, now):
+    """The band: [(t, low, high)] from start to now, P0 x e^(-+sqrt(v(t))): v(t) the variance of the move from start to t, sigma5^2 per 5m of trading hours so far plus each gap's variance (Vol.gap_var of its closed intervals) at its open, where the line jumps; flat while closed. None without a vol or P0."""
+    if vol is None or not p0:
+        return None
+    start, now = int(start), int(now)
+    pts, v = [(start, 0.0)], 0.0
+    rs = runs(cal, start - GAP_BACK_MS, now)  # (the run before the window: where a gap it starts in began)
+    for i, (st, en) in enumerate(rs):
+        if en <= start:
+            continue
+        if st > start and i:  # a gap opened: its whole jump at the open
+            pts.append((st, v))
+            v += vol.gap_var((st - rs[i - 1][1]) / BAR_MS)
+        a, b = max(st, start), min(en, now)
+        for t in list(range(a, b, BAR_MS)) + [b]:
+            pts.append((t, v + vol.sigma5 ** 2 * (t - a) / BAR_MS))
+        v = pts[-1][1]
+    pts.append((now, v))
+    return [(t, p0 * math.exp(-math.sqrt(x)), p0 * math.exp(math.sqrt(x))) for t, x in pts]
+
+
+def price_at(bars, start):
+    """The price at start: inside a bar, on its way from open to close; else the last close before it (closed hours); None without one. bars: sorted [(t, open, close)]."""
+    p = None
+    for t, o, c in bars:
+        if t >= start:
+            break
+        p = c if t + BAR_MS <= start else o + (c - o) * (start - t) / BAR_MS
+    return p
 
 
 class Feed:
@@ -177,6 +238,7 @@ class Feed:
         self.since = {}     # symbol -> time.time() it was asked for
         self.seen = {}      # symbol -> up to when its bars are complete (ms)
         self.errors = {}    # symbol -> why there is no more, or None
+        self.complete = set()  # symbols whose history has all come since they were asked for (candles.py)
 
     def set_symbols(self, syms):
         syms = set(syms)
@@ -188,6 +250,7 @@ class Feed:
             for d in (self.bars, self.seen, self.errors):
                 for s in d.keys() - syms:
                     del d[s]
+            self.complete &= syms
         link.want_candles([(s, candles.MINI) for s in syms])
 
     def take(self, m):
@@ -201,12 +264,13 @@ class Feed:
                 b.update({t: (o, c) for t, o, _, _, c, _ in m["bars"]})
                 self.bars[s] = b
             else:
-                was = {s: self._live(s) for s in self.want}
+                was = ({s: self._live(s) for s in self.want}, set(self.complete))
                 for k, f in m["series"].items():
                     s = k.partition("{")[0]
                     if s in self.want:
                         self.seen[s], self.errors[s] = f["seen"], f["error"]
-                if was == {s: self._live(s) for s in self.want}:
+                        (self.complete.add if f.get("complete") else self.complete.discard)(s)
+                if was == ({s: self._live(s) for s in self.want}, self.complete):
                     return
         self.on_data()
 
@@ -226,8 +290,7 @@ class Feed:
                     return self.errors.get(s) or f"no answer for {LATE:g} s"
 
     def series(self, sym, start=0):
-        """[(t, open, close)] of sym from start - 1 bar, sorted (bars older than candles.MINI_DAYS
-        dropped)."""
+        """[(t, open, close)] of sym from start - 1 bar, sorted (bars older than candles.MINI_DAYS dropped)."""
         with self.lock:
             b = self.bars.get(sym) or {}
             old = (time.time() - candles.MINI_DAYS * 86400) * 1000
@@ -274,7 +337,7 @@ class MiniCharts:
         self.ents, self.shown = [], None  # the entries of list `shown` (the fetch thread's last pass)
         self.quotes, self.insts, self.fronts = {}, {}, {}
         self.feeds = {}             # symbol -> (streamer symbol, Calendar)
-        self.hv = {}                # streamer symbol -> (Feed.key, sigma_5m or None): the band
+        self.hv = {}                # streamer symbol -> (Feed.key, Vol or None): the band
         self.ok_at, self.err = None, Trouble()
         self.holidays = None
         self.wake = threading.Event()
@@ -312,7 +375,7 @@ class MiniCharts:
                 for s, cal in feeds.values():  # the band's sigma, again with every new 5m bar
                     key = self.feed.key(s)
                     if self.hv.get(s, (None,))[0] != key:
-                        self.hv[s] = (key, five_min_vol([(t, c) for t, _, c in self.feed.series(s)], cal))
+                        self.hv[s] = (key, five_min_vol(self.feed.series(s), cal, time.time() * 1000))
                 self.err.set(None)
             except Exception as e:  # network / API: keep the last values, show the failure
                 self.err.set(why(e))
@@ -398,23 +461,25 @@ class MiniCharts:
         s, cal = fd
         live = self.feed.live(s)
         seen = self.feed.seen.get(s) or now  # (a feed that stopped: no line past its last sign of life)
-        segs = line_points(self.feed.series(s, start), cal, start, min(now, seen), seen if live else None)
+        segs = line_points(self.feed.series(s, start - P0_BACK_MS), cal, start, min(now, seen), seen if live else None)
         if not segs:
-            since = self.feed.since.get(s)
-            empty = live and since is not None and age(since) > EMPTY_S
+            empty = live and s in self.feed.complete  # its history has all come: no trade in the window
             cv.create_text(x + cw / 2, mid, text="no trades" if empty else "loading", font=self.font,
                            fill=ui.DIM, tags=tag)
             return
         ps = [p for seg in segs for _, p in seg]
-        bd = band(segs, self.hv.get(s, (None, None))[1], cal, start, now)
-        lo, hi = min(ps + list(bd or ())), max(ps + list(bd or ()))  # the scale takes the band in
+        vol = self.hv.get(s, (None, None))[1]
+        bd = cone(vol, cal, price_at(self.feed.series(s, start - P0_BACK_MS), start), start, now) if vol else None
+        ends = [p for _, a, b in bd for p in (a, b)] if bd else []
+        lo, hi = min(ps + ends), max(ps + ends)  # the scale takes the band in
         top, bot = y + 2, y + self.block_h - 2
 
         def py(p):
             return mid if hi == lo else bot - (p - lo) / (hi - lo) * (bot - top)
         span = now - start
-        for p in bd or ():  # under the line
-            cv.create_line(x, py(p), x + cw, py(p), fill=ui.DIM, width=1, tags=tag)
+        for i in (1, 2) if bd else ():  # under the line
+            cv.create_line(*[v for b in bd for v in (x + (b[0] - start) / span * cw, py(b[i]))],
+                           fill=ui.DIM, width=1, tags=tag)
         fill = color if live else ui.DIM
         for seg in segs:
             pts = [v for t, p in seg for v in (x + (t - start) / span * cw, py(p))]
@@ -427,8 +492,7 @@ class MiniCharts:
         self.root.after(5000, self.redraw_every)
 
     def select(self, sym):
-        """A block click, as a watchlist row's: the group takes the symbol, and every ungrouped
-        trade window (none: nothing opens)."""
+        """A block click, as a watchlist row's: the group takes the symbol, and every ungrouped trade window (none: nothing opens)."""
         f = self.fronts.get(sym)
         link.request({"op": "link_symbol", "symbol": f.symbol if f else sym, "trade": True, "free": True},
                      lambda r: r.get("ok") or self.flash(r.get("error", "failed")))

@@ -33,9 +33,7 @@ async def wait_for(ws, pred):
 
 @asynccontextmanager
 async def connect(fields):
-    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}. The
-    server closes it when no KEEPALIVE of ours comes for CHECK s (keepalive()); whether it is alive
-    is told by websocket pings (timing.Pulse: the server's own KEEPALIVEs come every CHECK / 2 s)."""
+    """Open an authorized FEED channel (channel 1). fields: {"Candle": [field, ...], ...}. The server closes it when no KEEPALIVE of ours comes for CHECK s (keepalive()); whether it is alive is told by websocket pings (timing.Pulse: the server's own KEEPALIVEs come every CHECK / 2 s)."""
     qt = (await asyncio.to_thread(lambda: request("GET", TOKEN, access_token())))["data"]
     async with websockets.connect(qt["dxlink-url"], max_size=None, ping_interval=None, open_timeout=LATE,
                                   close_timeout=LATE) as ws:

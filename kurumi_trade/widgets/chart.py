@@ -1,11 +1,7 @@
 """Chart widget: live candles from the tastytrade DXLink stream, drawn on a Tk canvas.
 
-- Bars: the main session streams every series once, whichever windows show it, and sends this one
-  its history (the server's max, ~8000 bars) and then each change (candles.py).
-- Toolbar: link group, symbol box (search suggestions), bar size, trade (ungrouped trade
-  windows take this symbol) and zoom at the right. A new chart is START_CELLS grid cells, where
-  every button shows in full (1 char apart; the symbol box is symbolbox.symbol_px, sized for
-  it); narrower, they shrink (as other widgets' columns).
+- Bars: the main session streams every series once, whichever windows show it, and sends this one its history (the server's max, ~8000 bars) and then each change (candles.py).
+- Toolbar: link group, symbol box (search suggestions), bar size, trade (ungrouped trade windows take this symbol) and zoom at the right. A new chart is START_CELLS grid cells, where every button shows in full (1 char apart; the symbol box is symbolbox.symbol_px, sized for it); narrower, they shrink (as other widgets' columns).
 - Trackpad scrolling pans through history.
 
 Standalone (development): python3 -m kurumi_trade.widgets.chart [SYMBOL] [PERIOD] [VISIBLE_BARS]
@@ -27,7 +23,7 @@ from decimal import Decimal
 
 from .. import candles, orders, ui
 from ..api import ApiError, access_token, why
-from ..market import (NY, Calendar, future_hours, index_hours, load_holidays, price_decimals, resolve_symbol, symbol_kind,
+from ..market import (NY, Calendar, hours_of, load_holidays, price_decimals, resolve_symbol, symbol_kind,
                       tick_size)
 from ..timing import LATE, PACE, Trouble, age
 from .base import Link, parse_args, setup_window, until_answered
@@ -49,44 +45,27 @@ PERIOD0, VIEW0 = "1m", None
 cur = None  # Series being shown
 link = None  # Link to the main session
 
-# Zoom levels = slot width per bar in points. Tk snaps shapes to whole points, so whole-point
-# slots give identical spacing for every bar; fractions below 1 show long history (no merging).
-# bar slots (points per bar), most zoomed in first: 12 (9pt candles) is the closest zoom, three
-# steps in from the start (4: the smallest slot whose candles have a body)
+# Zoom levels = slot width per bar in points. Tk snaps shapes to whole points, so whole-point slots give identical spacing for every bar; fractions below 1 show long history (no merging). bar slots (points per bar), most zoomed in first: 12 (9pt candles) is the closest zoom, three steps in from the start (4: the smallest slot whose candles have a body)
 LEVELS = [12, 8, 6, 4, 2, 1] + [2.0 ** -k for k in range(1, 8)]
 
 
 def body_width(slot):
     """Body width for a slot: odd (so the 1pt stick has a true center column), at most
-    slot - 1 (always >= 1pt of space between bodies), closest to 70% of the slot.
-    Slots under 4pt can't fit a 3pt body plus a gap, so bars are plain 1pt sticks."""
+    slot - 1 (always >= 1pt of space between bodies), closest to 70% of the slot. Slots under 4pt can't fit a 3pt body plus a gap, so bars are plain 1pt sticks."""
     if slot < 4:
         return 1
     return min(range(1, int(slot), 2), key=lambda w: abs(w - 0.7 * slot))
 
 
-# Tk 8.6 on macOS reports scroll in Cocoa "lines" (deltaX/deltaY), which already carry the
-# system scrolling speed + acceleration; Cocoa scrolls 10 pt per line, so this matches native apps.
+# Tk 8.6 on macOS reports scroll in Cocoa "lines" (deltaX/deltaY), which already carry the system scrolling speed + acceleration; Cocoa scrolls 10 pt per line, so this matches native apps.
 SCROLL_PT = 10.0  # chart points moved per unit of scroll delta
 
 lock = threading.Lock()
 state = {"dirty": True, "opening": 0, "busy": False}  # opening: symbols opened so far; busy: one is being looked up
 view = {"lvl": None,  # index into LEVELS; None = pick the level nearest VIEW0 bars
         "end": None}  # time of the right-most visible bar; None = follow the live edge
-# the series shown: when it was asked for (s), up to when its bars are complete (ms: the feed's last
-# sign of life), why there is no more
-net = {"asked": 0.0, "seen": 0, "error": None}
-# halts of the symbol seen live (the feed's Profile tradingStatus HALTED): since: start (ms) of
-# the one going on; spans: [(start, end)] ms, never filled (a halt isn't "no trades")
-halt = {"since": None, "spans": []}
-
-
-def halted(t, step):
-    """The period [t, t + step) overlaps a halt seen live."""
-    return any(a < t + step and t < b for a, b in halt["spans"]) or (
-        halt["since"] is not None and t + step > halt["since"])
-
-
+# the series shown: when it was asked for (s), up to when its bars are complete (ms: the feed's last sign of life), why there is no more, whether its history has all come (none and complete: it has never traded)
+net = {"asked": 0.0, "seen": 0, "error": None, "complete": False}
 def live():
     """Whether the bars are current: the feed was heard from within LATE s."""
     return age(net["seen"] / 1000) <= LATE
@@ -126,44 +105,37 @@ class Series:
             self._fill(self.times[j - 1], self.times[j])
 
     def _fill(self, a, b):
-        """Flat bars (O=H=L=C = previous close, volume 0) for missing periods between a and b
-        that fall inside a trading session; closed hours, weekends and holidays stay gaps."""
+        """Flat bars (O=H=L=C = previous close, volume 0) for missing periods between a and b that fall inside the symbol's trading hours (market.HOURS); outside them gaps."""
         if b - a <= self.step:
             return
         c, pmin = self.bars[a][3], PMIN[self.period]
         for x in range(a + self.step, b, self.step):
-            if x not in self.bars and not halted(x, self.step) and CAL.in_session(x, pmin):
+            if x not in self.bars and CAL.in_session(x, pmin):
                 bisect.insort(self.times, x)
                 self.filled.add(x)
                 self.bars[x] = (c, c, c, c, 0.0)
 
     def fill_to(self, now):
-        """Flat bars from the last bar up to the period of `now` (ms: the feed's last message,
-        whose data covers everything before it) when the session is open and the symbol has
-        traded since it opened; a trade arriving later replaces them. True if bars were added."""
+        """Flat bars from the last bar up to the period of `now` (ms: the feed's last message, whose data covers everything before it) inside the symbol's trading hours; a trade arriving later replaces them. True if bars were added."""
         if not self.step or not self.times:
             return False
         cur = now - now % self.step
-        span = CAL.session_at(now)
-        if cur <= self.times[-1] or not span:
-            return False
-        real = next((t for t in reversed(self.times) if t not in self.filled), None)
-        if real is None or real < span[0]:  # no trade yet this session
+        if cur <= self.times[-1]:
             return False
         n = len(self.times)
         self._fill(self.times[-1], cur + self.step)
         return len(self.times) != n
 
     def update(self, t, bar):
-        # cash indices: drop the closing value the feed re-sends after hours (flat, no volume)
-        if CAL.kind == "index" and self.step and not CAL.in_session(t, PMIN[self.period]):
+        # cash indices: drop the closing value the feed re-sends after hours (flat, no volume); the bar starting at a block's end holds the closing value, kept
+        if CAL.kind == "index" and self.step and not CAL.keeps(t, PMIN[self.period]):
             return
         self._put(t, bar)
 
 
 def show():
     """Have the current series streamed (and no other)."""
-    net.update(asked=time.time(), seen=0, error=None)
+    net.update(asked=time.time(), seen=0, error=None, complete=False)
     link.want_candles([(SYMBOL, cur.period)])
 
 
@@ -176,8 +148,9 @@ def on_bars(m):
                     cur.update(t, tuple(bar))
                 state["dirty"] = True
         elif (f := m["series"].get(cur.key)):
-            net["seen"], net["error"] = f["seen"], f["error"]
-            halt["since"], halt["spans"] = f["halt"][0], [tuple(x) for x in f["halt"][1]]
+            if net["complete"] != f.get("complete", False):  # (no bar may come with it: redraw for the word)
+                state["dirty"] = True
+            net["seen"], net["error"], net["complete"] = f["seen"], f["error"], f.get("complete", False)
 
 
 def switch(period):
@@ -199,9 +172,7 @@ def to_tick(p):
 
 
 def instrument(raw, current=None):
-    """Typed symbol -> (streamer symbol, Calendar, tick decimals, tick size, link symbol); Nones
-    if it resolves to `current`. The link symbol is what the window shows and the group shares
-    (options: orders.Instrument.link). Raises LookupError for unknown symbols. Blocking."""
+    """Typed symbol -> (streamer symbol, Calendar, tick decimals, tick size, link symbol); Nones if it resolves to `current`. The link symbol is what the window shows and the group shares (options: orders.Instrument.link). Raises LookupError for unknown symbols. Blocking."""
     access = access_token()
     raw = raw.strip().upper()  # feed symbols are case-sensitive (upper case)
     opt = orders.option_instrument(raw)
@@ -210,22 +181,21 @@ def instrument(raw, current=None):
         tick = min(step for _, step in opt.ticks) if opt.ticks else Decimal("0.01")
         kind = "future" if opt.type == "Future Option" else "option"
         dec = max(2, -tick.normalize().as_tuple().exponent)
-        # trading beyond the regular session (XSP overnight); futures options: the product's hours
-        hours = future_hours(opt.underlying) if kind == "future" else orders.session_hours(opt)
+        hours, stop = hours_of(sym, kind, access, opt)
     else:
         sym = name = resolve_symbol(raw, access)
         kind = symbol_kind(sym, access)
         tick = tick_size(sym, kind, access)
         dec = None if tick is None else max(0, -tick.normalize().as_tuple().exponent)
-        hours = future_hours(sym) if kind == "future" else index_hours(sym) if kind == "index" else None
     if sym == current:
         return None, None, None, None, None
-    return sym, Calendar(kind, load_holidays(access), hours), dec, tick, name
+    if opt is None:
+        hours, stop = hours_of(sym, kind, access)
+    return sym, Calendar(kind, load_holidays(access), hours, stop), dec, tick, name
 
 
 def open_symbol(raw):
-    """Look up a typed / picked symbol (on a thread of its own), then show it; the last one asked
-    for counts."""
+    """Look up a typed / picked symbol (on a thread of its own), then show it; the last one asked for counts."""
     state["opening"] = gen = state["opening"] + 1
     state["busy"] = state["dirty"] = True
 
@@ -247,7 +217,6 @@ def open_symbol(raw):
                 return
             print(f"symbol {SYMBOL} -> {got[0]} ({got[1].kind})", flush=True)
             SYMBOL, CAL, DEC, TICK, NAME = got
-            halt["since"], halt["spans"] = None, []
             cur = Series(cur.period)
             view["lvl"], view["end"] = None, None
             show()
@@ -296,9 +265,7 @@ def unit_text(u, key, tm):
 
 @lru_cache(maxsize=65536)
 def is_extended(t_ms, pmin):
-    """True if an intraday bar lies entirely outside the US regular session of its date
-    (9:30-16:00 ET, 13:00 on half days, none on weekends/holidays). A bar that overlaps the
-    session at all (e.g. a 9:00 hourly bar) counts as regular."""
+    """True if an intraday bar lies entirely outside the US regular session of its date (9:30-16:00 ET, 13:00 on half days, none on weekends/holidays). A bar that overlaps the session at all (e.g. a 9:00 hourly bar) counts as regular."""
     reg = CAL.regular(datetime.fromtimestamp(t_ms / 1000, NY).date())
     return reg is None or not (t_ms < reg[1] and t_ms + pmin * 60_000 > reg[0])
 
@@ -326,8 +293,7 @@ class Chart:
     VFLAT = ui.blend(FLAT, BG, VOL_ALPHA)
 
     def bar_color(self, o, c, volume=False):
-        """Candle convention: green when the close is above the open, red below, neutral gray
-        when equal. The live bar's close is the current price (the price line follows it)."""
+        """Candle convention: green when the close is above the open, red below, neutral gray when equal. The live bar's close is the current price (the price line follows it)."""
         if c > o:
             return self.VUP if volume else self.UP
         if c < o:
@@ -353,8 +319,7 @@ class Chart:
         # the price axis: 4 px, AXIS_CHARS, and the labels' right end ui.TEXT_INSET from the window edge
         self.set_axis(AXIS_CHARS)
         self.bar = bar
-        # at the right: bar sizes | trade (a trade window takes this chart's symbol: the group's,
-        # else the ungrouped ones; none: nothing opens) | zoom
+        # at the right: bar sizes | trade (a trade window takes this chart's symbol: the group's, else the ungrouped ones; none: nothing opens) | zoom
         self.row = ui.ButtonRow(bar, self.font, [
             [(p, lambda p=p: (self.pvar.set(p), self.on_period()), None) for p in PERIODS],
             [("trade", self.trade, BAR_MIN)],
@@ -362,7 +327,7 @@ class Chart:
         self.row.pack(side="right")
         self.pbtns = {p: self.row.buttons[p] for p in PERIODS}
         self.tbtn, self.zout, self.zin = self.row.buttons["trade"], self.row.buttons["-"], self.row.buttons["+"]
-        bar.bind("<Configure>", lambda e: self.fit_bar(), add="+")
+        ui.on_width(bar, lambda w: self.fit_bar())
         tk.Frame(root, bg=self.GRID, height=1).pack(fill="x", padx=self.MARGIN, pady=(4, 0))  # rule under toolbar
         self.cv = tk.Canvas(root, width=1000, height=520, bg=self.BG, highlightthickness=0)
         self.cv.pack(fill="both", expand=True, padx=self.MARGIN, pady=(0, self.MARGIN))
@@ -370,8 +335,7 @@ class Chart:
         self.cv.bind("<Motion>", self.on_move)
         self.cv.bind("<Leave>", self.on_leave)
         self.cv.bind("<Button-1>", self.on_click)  # the → button
-        # trackpad two-finger scroll pans through history (Tk on macOS: vertical -> <MouseWheel>,
-        # horizontal -> <Shift-MouseWheel>; delta follows the system scroll direction)
+        # trackpad two-finger scroll pans through history (Tk on macOS: vertical -> <MouseWheel>, horizontal -> <Shift-MouseWheel>; delta follows the system scroll direction)
         self.cv.bind("<MouseWheel>", self.on_scroll)
         self.cv.bind("<Shift-MouseWheel>", self.on_scroll)
         self.scroll_acc = 0.0  # scroll distance (pt) not yet turned into whole bars
@@ -381,18 +345,13 @@ class Chart:
         root.after(100, self.tick)
 
     def set_axis(self, n):
-        """The price axis n chars wide: 4 px, n chars, and the labels' right end ui.TEXT_INSET
-        from the window edge."""
+        """The price axis n chars wide: 4 px, n chars, and the labels' right end ui.TEXT_INSET from the window edge."""
         self.axis_chars = n
         self.PAD_R = 4 + n * self.cw + ui.TEXT_INSET - self.MARGIN
 
     # ---- toolbar sizing ----
     def fit_bar(self):
-        """The buttons (ui.ButtonRow) take the room right of the symbol box: the button texts
-        2 chars apart in a cluster and 3 between clusters, the first button's outline 2 chars from
-        the box, when there is room, else 1, 2 and 1 (cramped; BOX_GAP). The symbol box widens
-        into what the buttons leave at their wanted spacing. The window's least width is the row
-        at its narrowest."""
+        """The buttons (ui.ButtonRow) take the room right of the symbol box: the button texts 2 chars apart in a cluster and 3 between clusters, the first button's outline 2 chars from the box, when there is room, else 1, 2 and 1 (cramped; BOX_GAP). The symbol box widens into what the buttons leave at their wanted spacing. The window's least width is the row at its narrowest."""
         row, cw = self.row, self.cw
         bw = self.bar.winfo_width()
         full = [len(b.label) for b in row.all()]
@@ -406,9 +365,7 @@ class Chart:
             self.set_axis(axis)
             state["dirty"] = True  # redrawn at the next tick (once there are bars)
         row.fit(bw - chip - self.box.entry.box.winfo_reqwidth(), box=True)
-        # only when it changes: setting minsize makes Tk (macOS) set the window's frame again from
-        # its origin before the drag, so doing it on every Configure of a left-edge drag sent the
-        # right edge running
+        # only when it changes: setting minsize makes Tk (macOS) set the window's frame again from its origin before the drag, so doing it on every Configure of a left-edge drag sent the right edge running
         least = (max(least0 + BOX_GAP[1] * cw + row.least + 2 * self.MARGIN, ui.min_width(self.root, START_CELLS[0])),
                  MIN_H)  # never narrower than a new chart
         if least != getattr(self, "least", None):
@@ -416,11 +373,10 @@ class Chart:
             self.root.minsize(*least)
 
     def ohlcv(self, fields, w):
-        """The OHLCV row for a canvas w wide: each field at full width, or shrunk in proportion
-        down to OHLCV_MIN chars with "…", as the orders widget's columns."""
+        """The OHLCV row's fields for a canvas w wide, 2 chars apart: each at full width, or shrunk in proportion down to OHLCV_MIN chars with "…", as the orders widget's columns."""
         avail = (w - 2 * self.PAD_L) // self.cw - 2 * (len(fields) - 1)
         widths = ui.fit([len(f) for f in fields], [OHLCV_MIN] * len(fields), avail)
-        return "  ".join(ui.clip(f, n).ljust(n) for f, n in zip(fields, widths)).rstrip()
+        return [ui.clip(f, n).ljust(n) for f, n in zip(fields, widths)]
 
     def pick_symbol(self, sym):
         open_symbol(sym)
@@ -562,15 +518,11 @@ class Chart:
         elif state.get("error"):  # unknown symbol: the reason under the box
             reason, state["error"] = state["error"], None
             self.box.failed(reason)
-        # minutes passing without trades: flat bars up to now, only while the feed is live (a
-        # dropped or stalled feed isn't "no trades")
-        # (up to the feed's last message, not the clock: past it nothing says there were no trades;
-        # a halted symbol isn't trading, so its minutes stay gaps)
+        # minutes passing without trades: flat bars up to now, only while the feed is live (a dropped or stalled feed isn't "no trades") (up to the feed's last message, not the clock: past it nothing says there were no trades)
         if on:
             with lock:
                 if cur.fill_to(net["seen"]):
                     state["dirty"] = True
-        link.health("hours", None if CAL.known else f"{NAME}: trading hours unknown, no fill bars")
         if state["dirty"]:
             state["dirty"] = False
             self.draw()
@@ -588,10 +540,7 @@ class Chart:
 
     # ---- → button: at the right end of the time axis, back to the latest bars ----
     def draw_end_button(self, w, h):
-        """At the right end of the time axis, just left of the price axis (the time labels stop
-        short of it; the lowest price label reaches into the corner below the price axis). The top
-        buttons' color; grayed out (does nothing) while the view follows the live edge, as the
-        zoom buttons at their limit."""
+        """At the right end of the time axis, just left of the price axis (the time labels stop short of it; the lowest price label reaches into the corner below the price axis). The top buttons' color; grayed out (does nothing) while the view follows the live edge, as the zoom buttons at their limit."""
         x1, y0 = w - self.PAD_R, h - self.PAD_B
         self.end_rect = (x1 - self.END_W, y0 + 2, x1, h - 2)
         self.cv.create_rectangle(*self.end_rect, fill=self.BG, outline="", tags="endbox")
@@ -641,14 +590,13 @@ class Chart:
             sl = [(t, s.bars[t]) for t in s.times[idx0:idx1]]
             last = (s.times[-1], s.bars[s.times[-1]]) if nall else None
             period = s.period
-        # progress as a word; the details are on the board
+        # no bars: a placeholder where they will be (progress or empty; details on the board); bars shown: no words (old ones dim)
         on = live()
-        word = ("opening" if state["busy"] else "reconnecting" if sl and not on else "" if sl else
-                "connecting" if not on and age(net["asked"]) > LATE else "loading")
-        status = f"   [{word}]" if word else ""
         if not sl:
+            word = ("opening" if state["busy"] else "connecting" if not on and age(net["asked"]) > LATE else
+                    "no trades" if on and net["complete"] and not nall else "loading")
             self.geo = None
-            self.text(self.PAD_L, 8, anchor="nw", fill=self.FG, text=status.strip())
+            self.text(self.PAD_L, 8, anchor="nw", fill=ui.DIM, text=word)
             return
 
         cands = [[t, *bar] for t, bar in sl]  # every bar, no subsampling
@@ -690,8 +638,7 @@ class Chart:
             cv.create_line(self.PAD_L, y(p), w - self.PAD_R, y(p), fill=self.GRID, dash=(1, 3))
             self.text(w - self.PAD_R + 4, y(p), anchor="w", text=ui.clip(fp(p), self.axis_chars), fill=self.FG, tags="axis")
 
-        # volume bars: over the grid, under the candles; colors pre-blended
-        # with the background to look semi-transparent (Tk canvas has no alpha)
+        # volume bars: over the grid, under the candles; colors pre-blended with the background to look semi-transparent (Tk canvas has no alpha)
         vmax = max(cd[5] for cd in cands) or 1
         vh = ph * VOL_FRAC
         base = round(self.PAD_T + ph)
@@ -713,8 +660,7 @@ class Chart:
         _, (o, hh, ll, c, v) = last  # live last bar, even when paged back
         col = self.bar_color(o, c) if on else self.DIM  # feed down / silent: the price isn't current
         fields = [f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"]
-        self.text(self.PAD_L, 8, anchor="nw", fill=col,
-                  text=self.ohlcv(fields + ([status.strip()] if status else []), w))
+        self.text(self.PAD_L, 8, anchor="nw", fill=col, text="  ".join(self.ohlcv(fields, w)).rstrip())
         if lo <= c <= hi:  # last-price line only when it falls inside the visible range
             cv.create_line(self.PAD_L, y(c), w - self.PAD_R, y(c), fill=col, dash=(2, 3))
             cv.create_rectangle(w - self.PAD_R, y(c) - 9, w, y(c) + 9, fill=col, outline=col)
@@ -794,7 +740,7 @@ class Chart:
         col = self.bar_color(o, c)
         cv.create_rectangle(0, 0, w - self.PAD_R, self.PAD_T - 2, fill=self.BG, outline=self.BG, tags="xh")
         self.text(self.PAD_L, 8, anchor="nw", fill=col, tags="xh",
-                  text=self.ohlcv([f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"], w))
+                  text="  ".join(self.ohlcv([f"O {fp(o)}", f"H {fp(hh)}", f"L {fp(ll)}", f"C {fp(c)}", f"V {v:.0f}"], w)).rstrip())
 
 
 def main():

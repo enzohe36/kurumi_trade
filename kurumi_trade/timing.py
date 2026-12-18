@@ -1,19 +1,13 @@
-"""The app's time limits, each defined once. Ages and waits go by the wall clock (time.time()):
-it goes on while the Mac sleeps, so what was read before a sleep is old after it
-(time.monotonic() stops)."""
+"""The app's time limits, each defined once. Ages and waits go by the wall clock (time.time()): it goes on while the Mac sleeps, so what was read before a sleep is old after it (time.monotonic() stops)."""
 import errno
 import random
 import socket
 import time
 
-PACE = 1.0     # s: live data (quotes; the account while its stream is down) is read this often;
-               # also how often anything needed and missing is asked for again
-LATE = 2.0     # s: something expected hasn't come: a read counts as unanswered, a silent stream as
-               # dropped, data as old (dim, not usable for an order), an order's outcome as unknown
-CHECK = 60.0   # s: the account is read this often though it is streamed, the watchlists too; the
-               # longest wait between tries
-KEEP = 600.0   # s: everything else (option chains, contracts, hours, symbol details, earnings, holidays,
-               # tokens) is used this long before it is asked for again
+PACE = 1.0     # s: live data (quotes; the account while its stream is down) is read this often; also how often anything needed and missing is asked for again
+LATE = 2.0     # s: something expected hasn't come: a read counts as unanswered, a silent stream as dropped, data as old (dim, not usable for an order), an order's outcome as unknown
+CHECK = 60.0   # s: the account is read this often though it is streamed, the watchlists too; the longest wait between tries
+KEEP = 600.0   # s: everything else (option chains, contracts, hours, symbol details, earnings, holidays, tokens) is used this long before it is asked for again
 
 
 def age(at, now=None):
@@ -36,9 +30,7 @@ def offline(e):
 
 
 class Backoff:
-    """When something unanswered may be asked for again: PACE s later, doubling up to CHECK, a little
-    random (tastytrade's rate-limit guide); the first answer resets it. Offline, every PACE s:
-    nothing reaches tastytrade then."""
+    """When something unanswered may be asked for again: PACE s later, doubling up to CHECK, a little random (tastytrade's rate-limit guide); the first answer resets it. Offline, every PACE s: nothing reaches tastytrade then."""
 
     def __init__(self):
         self.fails, self.until, self.error = 0, 0.0, None
@@ -77,8 +69,7 @@ class Trouble:
 
 
 class Pulse:
-    """Whether a websocket is alive: pinged every PACE s; nothing heard on it, the answers included,
-    for LATE s: it is dead (check() raises). seen: when it was last heard from."""
+    """Whether a websocket is alive: pinged every PACE s; nothing heard on it, the answers included, for LATE s: it is dead (check() raises). seen: when it was last heard from."""
 
     def __init__(self, ws):
         self.ws, self.seen, self.sent, self.answer = ws, time.time(), 0.0, None

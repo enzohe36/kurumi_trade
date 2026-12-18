@@ -1,91 +1,18 @@
-"""Trade widget: place a stock, futures or option order. A vertical form: names left, value
-boxes right.
+"""Trade widget: place a stock, futures or option order. A vertical form: names left, value boxes right.
 
-- Toolbar: link group, symbol box (as the chart's); reset at the right: every box cleared, the
-  type mid (qty empty, day, the session now; the side stays).
-- type first: a button per type, abbreviated as the orders list (mid mkt lmt stp stl,
-  orders.TYPE_CODE), the chosen one selected (as the chart's bar size).
-- bid, mid, ask (8 chars each in a new window, QUOTE_CHARS; a wider window widens the value column 3 chars at a time, a char each, up to QUOTE_MAX, step_width; centered in three buttons filling the value column; pushed by the session every second, as auto mid prices from (quotes.Books); mid: the plain mid (Instrument.mid, auto mid's) on the nearest tick), then the price box (named price); clicking one puts it
-  in the price box (the stop box for stop orders), and turns an auto mid or market order into a
-  limit order.
-- Boxes the type doesn't use are grayed out and not sent (price: lmt, stl, bracket only; stop:
-  stp, stl, bracket only; after, last: not under mid). Dim text in an empty box is what
-  the order would go out with as it is (show_hints): price (price_now, sent when nothing is
-  typed) lmt the mid now, exact (11.705 between ticks; sent rounded toward the fill side, side_price), while the quote is under LATE s old; stl the stop
-  (a limit at the stop); a bracket none; after the time now (ET); nothing where there is no such
-  value (an empty one the order needs is refused). - + on an empty price steps from its dim
-  value. A type picked is taken as meant: the boxes it grays out are emptied (set_type); what
-  was emptied comes back when a later type uses that box again (a misclick undoes), forgotten
-  with the form (new symbol, reset, an orders row). The placing line names the prices sent and
-  where an implied one came from: "limit 4.05 (mid)", "stop limit 3.90 / 3.90 (limit = stop)". Defaults: qty empty (dim: the position while long, else avail; sent as shown), day, the session now (dim; empty when none), the
-  rest empty. The type is the user's: the form switches it only on a bid / mid / ask click (mid /
-  mkt -> lmt) and an if symbol confirmed under mid (-> mkt).
-- pos (shares / contracts held) and avail (shares the buying power pays for at the
-  entered price, the ask for market orders; futures: contracts the derivative buying power
-  covers at one contract's margin, from a dry run; none from an old quote), then the qty box (named qty); clicking one puts it in qty. An empty qty goes out with its dim
-  value (qty_now): pos while long (pos > 0), else avail; none while pos isn't loaded or avail is 0.
-- Futures (/MES, /MESZ6) and futures options: prices step by the contract's tick; no session
-  menu (day / good till canceled only; CME trades nearly around the clock).
-- Options (.SPY261218C600, ./ESZ6 EW2Z6 261211C6040; usually from the options widget): prices
-  step by the chain's tick tiers; avail: contracts the derivative buying power covers. Equity
-  options: premium x 100 and fees (OPTION_FEE) each, worked out here; futures options: one
-  contract's dry run at the mid (tastytrade adds margin to the premium), scaled to the order's
-  price. Futures' and futures options' dry run goes out as soon as the first quote is in.
-- time (in force), sess (session). Sessions the symbol isn't traded in on tastytrade are dim in the
-  session list and can't be picked (orders.sessions: stocks' overnight permission, the option
-  underlying's session rules: XSP / SPX overnight, AAPL extended, most regular only). Not
-  picked, the box shows dim the session open now (session_now, orders.session_at: tastytrade's
-  times), following the clock, when the symbol trades in it and the type can use it
-  (tastytrade takes only limit and stop limit outside regular hours, options only limit: for
-  the rest every other session is dim too, sessions_off); else empty, and an empty session is
-  refused ("session: none"). The session now is the one open when the order goes out: now, or
-  at the after time typed (send_at). Types tastytrade takes in regular hours only (market, stop; options
-  stop limit too: regular_only): only regular can be picked (the rest dim in the list), the
-  box showing it dim while open, empty while closed; one placed while the regular session isn't
-  open then is refused, picked or not (tastytrade would hold it and fill it
-  at the open, wherever that is). A session picked stays until reset / a new symbol. Every row always
-  shows; the ones the order doesn't use (session for futures) are
-  grayed out with their name and not sent.
-  Defaults: auto mid, day, the session now. auto mid (orders.AutoMid, run by the main
-  session) buys / sells qty with a limit order at the plain mid (on the tick, toward the fill
-  side); kept while it is the best price on its side, outbid: cancelled and placed again at the
-  mid of the quote that outbid it, until filled or cancelled; the orders widget shows it as one
-  order.
-- The window keeps its size (resizable); it never grows by itself. Boxes and value buttons
-  shrink with it; a price that doesn't fit is cut with "…" (the button still uses the whole
-  price). Past their full width a wider window leaves space at the right.
-- after (ET, "09:45" or "12/11 09:45"; empty: now): tastytrade holds the order until then and
-  sends it (rules route-after); grayed under auto mid (it can't wait); a bracket's sides both
-  take it; reset with the form. No cancel time (until was removed: a day order's own end
-  depends on its session, so the two could disagree unseen).
-- if (a symbol box, empty: none) and last: two boxes, ≥ and ≤ fixed in them, a price each
-  (orders.condition: the order waits at tastytrade, Contingent, until that symbol's last trade
-  crosses the price, then is sent). One filled: a conditional order of the type picked. Both
-  filled: a bracket (kind()), tastytrade's OCO closing the position (orders.build_bracket): it
-  needs one limit and one stop, so the side the position gains on (orders.gain_side: the if
-  symbol is the position or its underlying; long rises, a put by its underlying falling) is a
-  limit at price, the side it loses on a stop market at stop; the type buttons are
-  grayed; its session is regular (shown dim; sent Day / GTC: a resting closing order, accepted
-  while closed). Refused when the gain side can't be told (an unrelated if symbol,
-  no position). Only closing (tastytrade allows one closing order per stock / option position,
-  contingent ones included). The if box is always usable (emptying it and confirming, Enter or a click outside, clears it, with its prices); an
-  if symbol confirmed under auto mid makes the order market (auto mid can't wait on a
-  condition; the last row is grayed under it); the type buttons are off in a bracket. Reset with the form. Its two orders are
-  followed in the status section; an orders row of either side fills the bracket in.
-- Under buy / sell, in the button: the buying power effect of buying and of selling this order, from a
-  tastytrade dry run each (nothing placed; fees included; opening vs closing by the position),
-  signed (-: buying power used). Priced at: auto mid the mid at that moment rounded toward the fill side (buy up, sell down, as it goes out), limit / stop limit
-  the limit, stop the stop, market the far side at that moment (buying the ask, selling the bid). Dry run only for a new trade (a symbol typed, a row / block / chain / chart
-  trade click) or a changed form value, DRY_WAIT after the last change; prices moving
-  afterwards don't change it. Faded while a change hasn't been dry run yet; "-" for none (a
-  price that isn't a number, selling more than held); a failed dry run goes to the board.
-- buy / sell place the order at once, through the main session (op "order"). Below a rule, the
-  status section lists that order's messages, as the controller's problem board ("HH:MM:SS text"):
-  placing, then one per change (routed, live, fills, filled / cancelled / rejected), warnings and
-  a rejection's reason on their own lines; "no order status" (dim) before the first order. The
-  session refreshes the orders before replying, so a push that came first (filled at once) is
-  checked again once the reply names the order. Selling a long position closes it, selling with none opens a
-  short; buying likewise closes a short.
+- Toolbar: link group, symbol box (as the chart's); reset at the right: every box cleared, the type mid (qty empty, day, the session now; the side stays).
+- type first: a button per type, abbreviated as the orders list (mid mkt lmt stp stl, orders.TYPE_CODE), the chosen one selected (as the chart's bar size).
+- bid, mid, ask (8 chars each in a new window, QUOTE_CHARS; a wider window widens the value column 3 chars at a time, a char each, up to QUOTE_MAX, step_width; centered in three buttons filling the value column; pushed by the session every second, as auto mid prices from (quotes.Books); mid: the plain mid (Instrument.mid, auto mid's) on the nearest tick), then the price box (named price); clicking one puts it in the price box (the stop box for stop orders), and turns an auto mid or market order into a limit order.
+- Boxes the type doesn't use are grayed out and not sent (price: lmt, stl, bracket only; stop: stp, stl, bracket only; after, last: not under mid). Dim text in an empty box is what the order would go out with as it is (show_hints): price (price_now, sent when nothing is typed) lmt the mid now, exact (11.705 between ticks; sent rounded toward the fill side, side_price), while the quote is under LATE s old; stl the stop (a limit at the stop); a bracket none; after the time now (ET); nothing where there is no such value (an empty one the order needs is refused). - + on an empty price steps from its dim value. A type picked is taken as meant: the boxes it grays out are emptied (set_type); what was emptied comes back when a later type uses that box again (a misclick undoes), forgotten with the form (new symbol, reset, an orders row). The placing line names the prices sent and where an implied one came from: "limit 4.05 (mid)", "stop limit 3.90 / 3.90 (limit = stop)". Defaults: qty empty (dim: the position while long, else avail; sent as shown), day, the session now (dim; empty when none), the rest empty. The type is the user's: the form switches it only on a bid / mid / ask click (mid / mkt -> lmt) and an if symbol confirmed under mid (-> mkt).
+- pos (shares / contracts held) and avail (shares the buying power pays for at the entered price, the ask for market orders; futures: contracts the derivative buying power covers at one contract's margin, from a dry run; none from an old quote), then the qty box (named qty); clicking one puts it in qty. An empty qty goes out with its dim value (qty_now): pos while long (pos > 0), else avail; none while pos isn't loaded or avail is 0.
+- Futures (/MES, /MESZ6) and futures options: prices step by the contract's tick; no session menu (day / good till canceled only; CME trades nearly around the clock).
+- Options (.SPY261218C600, ./ESZ6 EW2Z6 261211C6040; usually from the options widget): prices step by the chain's tick tiers; avail: contracts the derivative buying power covers. Equity options: premium x 100 and fees (OPTION_FEE) each, worked out here; futures options: one contract's dry run at the mid (tastytrade adds margin to the premium), scaled to the order's price. Futures' and futures options' dry run goes out as soon as the first quote is in.
+- time (in force), sess (session). Sessions the symbol isn't traded in on tastytrade are dim in the session list and can't be picked (orders.sessions: stocks' overnight permission, the option underlying's session rules: XSP / SPX overnight, AAPL extended, most regular only). Not picked, the box shows dim the session open now (session_now, orders.session_at: tastytrade's times), following the clock, when the symbol trades in it and the type can use it (tastytrade takes only limit and stop limit outside regular hours, options only limit: for the rest every other session is dim too, sessions_off); else empty, and an empty session is refused ("session: none"). The session now is the one open when the order goes out: now, or at the after time typed (send_at). Types tastytrade takes in regular hours only (market, stop; options stop limit too: regular_only): only regular can be picked (the rest dim in the list), the box showing it dim while open, empty while closed; one placed while the regular session isn't open then is refused, picked or not (tastytrade would hold it and fill it at the open, wherever that is). A session picked stays until reset / a new symbol. Every row always shows; the ones the order doesn't use (session for futures) are grayed out with their name and not sent. Defaults: auto mid, day, the session now. auto mid (orders.AutoMid, run by the main session) buys / sells qty with a limit order at the plain mid (on the tick, toward the fill side); kept while it is the best price on its side, outbid: cancelled and placed again at the mid of the quote that outbid it, until filled or cancelled; the orders widget shows it as one order.
+- The window keeps its size (resizable); it never grows by itself. Boxes and value buttons shrink with it; a price that doesn't fit is cut with "…" (the button still uses the whole price). Past their full width a wider window leaves space at the right.
+- after (ET, "09:45" or "12/11 09:45"; empty: now): tastytrade holds the order until then and sends it (rules route-after); grayed under auto mid (it can't wait); a bracket's sides both take it; reset with the form. No cancel time (until was removed: a day order's own end depends on its session, so the two could disagree unseen).
+- if (a symbol box, empty: none) and last: two boxes, ≥ and ≤ fixed in them, a price each (orders.condition: the order waits at tastytrade, Contingent, until that symbol's last trade crosses the price, then is sent). One filled: a conditional order of the type picked. Both filled: a bracket (kind()), tastytrade's OCO closing the position (orders.build_bracket): it needs one limit and one stop, so the side the position gains on (orders.gain_side: the if symbol is the position or its underlying; long rises, a put by its underlying falling) is a limit at price, the side it loses on a stop market at stop; the type buttons are grayed; its session is regular (shown dim; sent Day / GTC: a resting closing order, accepted while closed). Refused when the gain side can't be told (an unrelated if symbol, no position). Only closing (tastytrade allows one closing order per stock / option position, contingent ones included). The if box is always usable (emptying it and confirming, Enter or a click outside, clears it, with its prices); an if symbol confirmed under auto mid makes the order market (auto mid can't wait on a condition; the last row is grayed under it); the type buttons are off in a bracket. Reset with the form. Its two orders are followed in the status section; an orders row of either side fills the bracket in.
+- Under buy / sell, in the button: the buying power effect of buying and of selling this order, from a tastytrade dry run each (nothing placed; fees included; opening vs closing by the position), signed (-: buying power used). Priced at: auto mid the mid at that moment rounded toward the fill side (buy up, sell down, as it goes out), limit / stop limit the limit, stop the stop, market the far side at that moment (buying the ask, selling the bid). Dry run only for a new trade (a symbol typed, a row / block / chain / chart trade click) or a changed form value, DRY_WAIT after the last change; prices moving afterwards don't change it. Faded while a change hasn't been dry run yet; "-" for none (a price that isn't a number, selling more than held); a failed dry run goes to the board.
+- buy / sell place the order at once, through the main session (op "order"). Below a rule, the status section lists that order's messages, as the controller's problem board ("HH:MM:SS text"): placing, then one per change (routed, live, fills, filled / cancelled / rejected), warnings and a rejection's reason on their own lines; "no order status" (dim) before the first order. The session refreshes the orders before replying, so a push that came first (filled at once) is checked again once the reply names the order. Selling a long position closes it, selling with none opens a short; buying likewise closes a short.
 """
 import json
 import math
@@ -120,11 +47,10 @@ DEFAULT_TIF = ("day", None)  # (time, session picked); None: the session now (se
 NO_STATUS = "no order status"  # the status section while no order has been placed from here
 MSG_FG = {"dim": ui.DIM, "fg": ui.FG, "hi": ui.HI, "dn": ui.DN}  # message colors (Text tags)
 BUY_GAP = 4  # px between the buttons of a value row (bid / mid / ask, pos / avail, buy / sell)
-DEFAULT_COLS, DEFAULT_ROWS = 5, 15  # a new window's size in grid cells (taller if the form needs it)
+DEFAULT_COLS, DEFAULT_ROWS = 5, 16  # a new window's size in grid cells (taller if the form needs it)
 QUOTE_CHARS = 8  # bid / mid / ask: a price this long at most in a new window, cut with "…" past it;
 QUOTE_MAX = 10   # a wider window widens the value column 3 chars at a time, each a char more, up to this
-QTY_CHARS = 5  # pos / avail are sized for quantities up to 5 chars ("pos 10000"), longer ones
-               # widen them; bid / mid / ask take the width of the prices shown
+QTY_CHARS = 5  # pos / avail are sized for quantities up to 5 chars ("pos 10000"), longer ones widen them; bid / mid / ask take the width of the prices shown
 
 link = None
 net = {"sym": None, "ok_at": 0.0, "err": None}  # Instrument whose quote is kept in `quote` (session pushes)
@@ -156,11 +82,7 @@ def on_quote(m):
 
 
 def bp_prices(type, price, stop, mid, far=None, side_mid=None):
-    """The prices the buying power effect is estimated at: auto mid its mid now rounded toward
-    the fill side, as it goes out (side_mid: buying up, selling down), market the far
-    side now (far: buying the ask, selling the bid: where it fills), limit / stop limit / bracket
-    their limit (empty: limit the mid, stop limit the stop, as they would go out), stop its stop.
-    None while a quote it needs hasn't come; ValueError for a price that isn't a number."""
+    """The prices the buying power effect is estimated at: auto mid its mid now rounded toward the fill side, as it goes out (side_mid: buying up, selling down), market the far side now (far: buying the ask, selling the bid: where it fills), limit / stop limit / bracket their limit (empty: limit the mid, stop limit the stop, as they would go out), stop its stop. None while a quote it needs hasn't come; ValueError for a price that isn't a number."""
     if type == "Market":
         return None if far is None else [far]
     if type == orders.AUTO_MID:
@@ -185,8 +107,7 @@ def bp_change(d):
 
 
 def bp_text(vals):
-    """The buying power effect as shown: a dollar amount with cents ("-1234.50", "+12.00");
-    "-" for none."""
+    """The buying power effect as shown: a dollar amount with cents ("-1234.50", "+12.00"); "-" for none."""
     return f"{vals[0].quantize(Decimal('0.01'), ROUND_HALF_UP):+f}" if vals else "-"
 
 
@@ -219,8 +140,7 @@ class Trade:
         self.bpe_pos = False        # the position loaded since (tick: estimate again)
         self.bpe_done = None        # (gen, inst, effects, error) from a dry-run thread, for tick
         self.cell_text = {}
-        # the boxes' full width (px): the long box width (symbolbox.long_px), wider only if a
-        # value row needs more at its rule (a long price)
+        # the boxes' full width (px): the long box width (symbolbox.long_px), wider only if a value row needs more at its rule (a long price)
         self.full_px = long_px(root, f)
         self.quote_chars = QUOTE_CHARS  # bid / mid / ask at most (step_width)
         self.stepping = False
@@ -238,7 +158,7 @@ class Trade:
         self.top_row.pack(side="right")
         self.box.entry.set_px(default_px(root, f))  # every symbol search box's width (not the chart's)
         left = lambda: self.gbtn.winfo_reqwidth() + ui.CHIP_SPACE + self.box.entry.box.winfo_reqwidth()
-        bar.bind("<Configure>", lambda e: self.top_row.fit(max(0, e.width - left()), box=True), add="+")
+        ui.on_width(bar, lambda w: self.top_row.fit(max(0, w - left()), box=True))
         tk.Frame(root, bg=ui.GRID, height=1).pack(fill="x", padx=ui.MARGIN, pady=(4, 0))
 
         form = tk.Frame(root, bg=ui.BG)
@@ -256,8 +176,7 @@ class Trade:
             return cell
 
         def value_box(cell, var, step):
-            # - + inside the box at its right end: a button cluster (ui.ButtonRow, as the chart's
-            # zoom); packed ahead of the text so it stays when the box (width 1) shrinks
+            # - + inside the box at its right end: a button cluster (ui.ButtonRow, as the chart's zoom); packed ahead of the text so it stays when the box (width 1) shrinks
             e = ui.entry(cell, f, 1, var)
             e.pack(side="left", fill="x", expand=True, ipady=2)
             pm = ui.ButtonRow(e.box, f, [[("-", lambda: step(-1), None), ("+", lambda: step(1), None)]])
@@ -268,9 +187,7 @@ class Trade:
             return e
 
         def value_buttons(cell, items, fg=ui.FG):
-            """A row of buttons of one text each (bid / mid / ask, pos / avail): together as wide
-            as the boxes (as buy / sell), one width, BUY_GAP apart, text centered (cut by
-            fit_cells)."""
+            """A row of buttons of one text each (bid / mid / ask, pos / avail): together as wide as the boxes (as buy / sell), one width, BUY_GAP apart, text centered (cut by fit_cells)."""
             out = {}
             for i, (k, cmd) in enumerate(items):  # buttons in even columns, BUY_GAP spacers between
                 cell.columnconfigure(2 * i, weight=1, uniform="cell")
@@ -326,10 +243,7 @@ class Trade:
         self.after_e = ui.entry(row("after", "after"), f, 1, self.after)
         self.after_e.pack(fill="x", expand=True, ipady=2)
         self.after_e.bind("<Return>", lambda ev: (self.root.focus_set(), "break")[-1], add="+")
-        # condition (optional): the order waits at tastytrade (status Contingent) until another
-        # symbol's last trade crosses a price, then is sent. Empty if: no condition. (tastytrade
-        # also has "cancel when met", op order if_action=cancel; not offered here: a dry run calls
-        # that order Contingent too, so whether it works meanwhile is unverified.)
+        # condition (optional): the order waits at tastytrade (status Contingent) until another symbol's last trade crosses a price, then is sent. Empty if: no condition. (tastytrade also has "cancel when met", op order if_action=cancel; not offered here: a dry run calls that order Contingent too, so whether it works meanwhile is unverified.)
         self.cond = None           # (symbol, instrument-type) of the trigger, once resolved
         self.cond_resolved = None  # (raw, (symbol, type) or None, error) from a resolve thread
         self.cond_box = SymbolBox(row("if", "if"), f, "", self.pick_cond, root.focus_set, width=1,
@@ -337,8 +251,7 @@ class Trade:
         self.cond_box.pack(fill="x", expand=True, ipady=2)
         self.cleared = {}  # box -> the value a type switch emptied (set_type brings it back)
         self.cond_gen = 0  # if symbols picked so far: a lookup for an older pick is dropped
-        # last: the trigger's last trade ≥ / ≤ a price, a box each (fixed ≥ / ≤ inside). One
-        # filled: a conditional order (the order type's); both: a bracket (kind())
+        # last: the trigger's last trade ≥ / ≤ a price, a box each (fixed ≥ / ≤ inside). One filled: a conditional order (the order type's); both: a bracket (kind())
         cell = row("last", "last")
         cell.columnconfigure((0, 2), weight=1, uniform="cmp")
         cell.columnconfigure(1, minsize=BUY_GAP)
@@ -373,15 +286,12 @@ class Trade:
         self.sell.grid(row=0, column=1, sticky="we", padx=(BUY_GAP - BUY_GAP // 2, 0))
         self.form = form
         form.bind("<Configure>", lambda e: self.fit_cells(), add="+")
-        # the order status section: a rule under buy / sell, then the status ("no order status"
-        # dim while there is none, as the controller's "no errors")
+        # the order status section: a rule under buy / sell, then the status ("no order status" dim while there is none, as the controller's "no errors")
         tk.Frame(form, bg=ui.GRID, height=1).grid(row=len(self.rows) + 1, column=0, columnspan=2,
                                                   sticky="we", pady=(8, 0))
-        # the last order's messages, as the controller's problem board: "HH:MM:SS text" lines (a
-        # wrapped line continues under the text), select + Cmd-C; fills the window below the form
-        # and scrolls when they don't fit
+        # the last order's messages, as the controller's problem board: "HH:MM:SS text" lines (a wrapped line continues under the text), select + Cmd-C; fills the window below the form and scrolls when they don't fit
         form.pack_configure(pady=(6, 0))
-        self.status = tk.Text(root, font=f, bg=ui.BG, fg=ui.FG, wrap="word", width=1, height=1, spacing1=2,
+        self.status = tk.Text(root, font=f, bg=ui.BG, fg=ui.FG, wrap="word", width=1, height=ui.MSG_ROWS, spacing1=2,
                               relief="flat", bd=0, highlightthickness=0, padx=0, pady=0, insertwidth=0,
                               selectbackground=ui.SEL_BG, selectforeground=ui.HI,
                               inactiveselectbackground=ui.SEL_BG, state="disabled")
@@ -425,8 +335,7 @@ class Trade:
         threading.Thread(target=work, daemon=True).start()
 
     def reset_inputs(self):
-        """A new symbol starts from the defaults: qty empty (qty_now), auto mid, day, the session now
-        (a size or type chosen for the last symbol may be wrong for this one)."""
+        """A new symbol starts from the defaults: qty empty (qty_now), auto mid, day, the session now (a size or type chosen for the last symbol may be wrong for this one)."""
         self.qty.set("")
         self.tif, self.session = DEFAULT_TIF
         self.tif_dd.set(self.tif)
@@ -440,15 +349,13 @@ class Trade:
         link.report(quantity="", tif=self.api_tif(), session=self.session)
 
     def reset_form(self):
-        """Every box cleared and the type mid (reset_inputs: qty empty, day, the session now), price and stop
-        empty (their hints show the live mid / last). The side stays the user's."""
+        """Every box cleared and the type mid (reset_inputs: qty empty, day, the session now), price and stop empty (their hints show the live mid / last). The side stays the user's."""
         self.reset_inputs()
         self.price.set(""), self.stop.set("")
         self.show_rows()
 
     def apply_form(self, f):
-        """Fill the form from f (a portfolio row: quantity; an orders row: the order's quantity,
-        type, time in force, price, stop), after the symbol's reset. The side stays the user's."""
+        """Fill the form from f (a portfolio row: quantity; an orders row: the order's quantity, type, time in force, price, stop), after the symbol's reset. The side stays the user's."""
         self.cleared = {}  # (nothing of the form before comes back)
         if f.get("quantity") is not None:
             self.qty.set(f"{Decimal(str(f['quantity'])).normalize():f}")
@@ -472,8 +379,7 @@ class Trade:
         a = f.get("after")  # a send time still ahead
         if a and datetime.fromisoformat(str(a).replace("Z", "+00:00")).timestamp() > time.time():
             self.after.set(orders.time_text(a))
-        # the condition(s) into the ≥ / ≤ boxes (a bracket: both, on one if symbol; a side on
-        # another symbol than the first's can't be shown, and is left out)
+        # the condition(s) into the ≥ / ≤ boxes (a bracket: both, on one if symbol; a side on another symbol than the first's can't be shown, and is left out)
         for c in (f.get("condition"), f.get("stop_condition")):
             if not c or c.get("action", "route") != "route" or self.type == orders.AUTO_MID:
                 continue
@@ -565,8 +471,7 @@ class Trade:
             self.bp = orders.buying_power(inst, m["balances"])
 
     def load_hours(self, again=True):
-        """Keep the session hours the session now is told by current (the main session asks
-        tastytrade only once they are old); again: every PACE s."""
+        """Keep the session hours the session now is told by current (the main session asks tastytrade only once they are old); again: every PACE s."""
         inst = self.inst
         if again:
             self.root.after(int(PACE * 1000), self.load_hours)
@@ -589,10 +494,7 @@ class Trade:
         threading.Thread(target=work, daemon=True).start()
 
     def load_margin(self):
-        """Futures and futures options: the buying power one contract uses, from a dry run of one
-        at the mid (tastytrade's margin, not derivable from the price: a long /MES option used
-        22.71 for a 17.50 premium), once per symbol, as soon as the first quote is in (tick).
-        Equity options need none: premium x 100 and fees (available)."""
+        """Futures and futures options: the buying power one contract uses, from a dry run of one at the mid (tastytrade's margin, not derivable from the price: a long /MES option used 22.71 for a 17.50 premium), once per symbol, as soon as the first quote is in (tick). Equity options need none: premium x 100 and fees (available)."""
         inst = self.inst
         if (inst is None or inst.type not in ("Future", "Future Option") or self.margin is not None
                 or self.margin_busy or self.margin_wait.left()
@@ -630,14 +532,12 @@ class Trade:
         return self.instr().tick_at(p)
 
     def exact_text(self, v):
-        """A price in full: the tick's decimals at least, more when it lies between ticks (an
-        exact mid: 11.705)."""
+        """A price in full: the tick's decimals at least, more when it lies between ticks (an exact mid: 11.705)."""
         d = Decimal(str(v))
         return f"{d:.{max(self.instr().decimals(d), -d.normalize().as_tuple().exponent)}f}"
 
     def side_price(self, v, side):
-        """A limit price as it goes out: on the tick, rounded toward the fill side when it lies
-        between ticks (buying up, selling down: an exact mid, as auto mid's)."""
+        """A limit price as it goes out: on the tick, rounded toward the fill side when it lies between ticks (buying up, selling down: an exact mid, as auto mid's)."""
         d = Decimal(str(v))
         return self.instr().mid(d, d, side)
 
@@ -646,10 +546,7 @@ class Trade:
         return self.instr().to_tick(v)
 
     def use_price(self, k):
-        """bid / mid / ask clicked: the price box takes it (limit, stop limit, bracket); never the
-        stop, which is the user's own (a stop order: nothing); auto mid and market have no price:
-        they become limit orders (one of the two type switches the form makes; the other:
-        pick_cond)."""
+        """bid / mid / ask clicked: the price box takes it (limit, stop limit, bracket); never the stop, which is the user's own (a stop order: nothing); auto mid and market have no price: they become limit orders (one of the two type switches the form makes; the other: pick_cond)."""
         v = self.quote_price(k)
         if v is None or self.kind() == "Stop":
             return
@@ -658,10 +555,7 @@ class Trade:
         self.price.set(self.exact_text(v))  # the mid exact, as shown: rounded toward the fill side when sent
 
     def step_price(self, var, d):
-        """- + on the price or stop box: a tick down / up from its value; empty, from the value
-        it shows dim (the price: the mid now), so its first click already moves it; a price
-        between ticks (an exact mid) steps to the tick on that side; an empty stop (nothing
-        shown) takes the mid on the nearest tick."""
+        """- + on the price or stop box: a tick down / up from its value; empty, from the value it shows dim (the price: the mid now), so its first click already moves it; a price between ticks (an exact mid) steps to the tick on that side; an empty stop (nothing shown) takes the mid on the nearest tick."""
         try:
             p = Decimal(var.get())
         except InvalidOperation:
@@ -679,11 +573,8 @@ class Trade:
         var.set(f"{max(self.tick_size(p), p + d * self.tick_size(p)):f}")
 
     def price_now(self):
-        """The limit price the order goes out at (what an empty price box shows dim): the box, or
-        empty: limit the mid now, exact (rounded toward the fill side when sent: side_price),
-        while the quote is under LATE s old; stop
-        limit the stop (a limit at the stop: the mid now would be on the wrong side of the market
-        once it triggers); a bracket none. "": refused, "price: none entered"."""
+        """The limit price the order goes out at (what an empty price box shows dim): the box, or empty: limit the mid now, exact (rounded toward the fill side when sent: side_price), while the quote is under LATE s old; stop
+        limit the stop (a limit at the stop: the mid now would be on the wrong side of the market once it triggers); a bracket none. "": refused, "price: none entered"."""
         v = self.price.get().strip()
         if v:
             return v
@@ -697,9 +588,7 @@ class Trade:
         return "" if m is None or not fresh or self.qbtns["mid"].disabled else self.exact_text(m)
 
     def qty_now(self):
-        """The quantity the order goes out with (what an empty qty box shows dim): the box, or
-        empty: the position while long (pos > 0), else avail; "" (refused, "quantity: none
-        entered") while the position isn't loaded yet (it could be either) or avail is unknown or 0."""
+        """The quantity the order goes out with (what an empty qty box shows dim): the box, or empty: the position while long (pos > 0), else avail; "" (refused, "quantity: none entered") while the position isn't loaded yet (it could be either) or avail is unknown or 0."""
         v = self.qty.get().strip()
         if v:
             return v
@@ -718,11 +607,7 @@ class Trade:
         self.qty.set(str(max(1, q + d)))
 
     def set_type(self, t):
-        """A type picked (by the user, or the form's two switches): taken as meant, so the boxes
-        the new type doesn't use are emptied (a market order keeps no price, auto mid no
-        condition or times): nothing grayed out holds a value. What it empties is kept (cleared)
-        and comes back when a later type uses that box again, into an empty box, so a misclick
-        undoes; forgotten with the form (a new symbol, reset, an orders row)."""
+        """A type picked (by the user, or the form's two switches): taken as meant, so the boxes the new type doesn't use are emptied (a market order keeps no price, auto mid no condition or times): nothing grayed out holds a value. What it empties is kept (cleared) and comes back when a later type uses that box again, into an empty box, so a misclick undoes; forgotten with the form (a new symbol, reset, an orders row)."""
         self.type = t
         mid = t == orders.AUTO_MID
         boxes = {"price": (self.price, t not in ("Limit", "Stop Limit")),
@@ -762,27 +647,22 @@ class Trade:
         return OPTION_EXT_TYPES if self.instr().type == "Equity Option" else EXT_TYPES
 
     def fut(self):
-        """Futures and futures options: no session (day / good till canceled; CME trades nearly
-        around the clock)."""
+        """Futures and futures options: no session (day / good till canceled; CME trades nearly around the clock)."""
         return self.instr().type not in ("Equity", "Equity Option")
 
     def regular_only(self):
-        """A stock / option order tastytrade takes in regular hours only: market, stop (options
-        stop limit too), and a bracket (its losing side is a stop market). Only regular can be
-        picked; the box stays available (the order uses a session)."""
+        """A stock / option order tastytrade takes in regular hours only: market, stop (options stop limit too), and a bracket (its losing side is a stop market). Only regular can be picked; the box stays available (the order uses a session)."""
         return not self.fut() and (self.kind() == orders.BRACKET or self.type not in self.ext_types())
 
     def sessions_off(self):
-        """Sessions that can't be picked now: those the symbol doesn't trade in, and for the
-        regular-only orders every one but regular (tastytrade refuses them)."""
+        """Sessions that can't be picked now: those the symbol doesn't trade in, and for the regular-only orders every one but regular (tastytrade refuses them)."""
         off = [] if self.allowed is None else [s for s in orders.SESSIONS if s not in self.allowed]
         if self.regular_only():
             off += [s for s in orders.SESSIONS if s != "regular" and s not in off]
         return off
 
     def send_at(self):
-        """When the order goes out (epoch s): the after time typed, when it is a valid time ahead
-        (not under auto mid); else None, now. The session is the one open then."""
+        """When the order goes out (epoch s): the after time typed, when it is a valid time ahead (not under auto mid); else None, now. The session is the one open then."""
         if self.type == orders.AUTO_MID:
             return None
         try:
@@ -792,11 +672,8 @@ class Trade:
         return t.timestamp() if t else None
 
     def show_rows(self):
-        """Every row stays; the ones the order doesn't use are grayed out (name, box, - +) and
-        ignored by place(): price / stop by type; after and last under auto mid (the if
-        box stays: a symbol confirmed there makes it market);
-        session for stocks and equity options only (futures trade nearly around the clock; their
-        orders are day or good till canceled)."""
+        """Every row stays; the ones the order doesn't use are grayed out (name, box, - +) and ignored by place(): price / stop by type; after and last under auto mid (the if box stays: a symbol confirmed there makes it market);
+        session for stocks and equity options only (futures trade nearly around the clock; their orders are day or good till canceled)."""
         t, fut = self.type, self.fut()  # futures: no session
         # sessions the symbol doesn't trade in: dim, not pickable
         self.sess_dd.set_off(self.sessions_off())
@@ -833,18 +710,14 @@ class Trade:
                 b._set(selected=sel, disabled=off)
 
     def fit_window(self):
-        """Give a new window its default size (DEFAULT_COLS x DEFAULT_ROWS cells), so it no longer
-        follows its content. It never grows by itself afterwards: a price that doesn't fit is cut
-        with "…" (fit_cells; clicking it still uses the whole price), and the least size never
-        exceeds the window's own (macOS would widen it to the least)."""
+        """Give a new window its default size (DEFAULT_COLS x DEFAULT_ROWS cells), so it no longer follows its content. It never grows by itself afterwards: a price that doesn't fit is cut with "…" (fit_cells; clicking it still uses the whole price), and the least size never exceeds the window's own (macOS would widen it to the least)."""
         r = self.root
         r.update_idletasks()
         if not r.winfo_ismapped():
             r.after(50, self.fit_window)
             return
-        # the content's size (the window stops following it after its first grid snap)
-        kids = r.pack_slaves()
-        need_h = sum(c.winfo_reqheight() + ui.pad_total(c.pack_info().get("pady", 0)) for c in kids)
+        # the content's size (the window stops following it after its first grid snap): the form, which can't be compressed, and MSG_ROWS status lines
+        need_h = ui.packed_height(r)
         self.update_cells()  # the boxes' full width (self.full_px), from the value rows
         if not self.sized:  # a new window: DEFAULT_COLS x DEFAULT_ROWS cells
             w, h = ui.cells_size(r, DEFAULT_COLS, DEFAULT_ROWS)
@@ -853,19 +726,15 @@ class Trade:
             r.update_idletasks()
         least = self.width_at(self.least_px())  # the prices shown in full
         self.least_w = least
-        # never narrower than a new window (DEFAULT_COLS); the height: down to where the rows
-        # still show, but no least height above the window's own (that would grow it)
-        r.minsize(ui.min_width(r, DEFAULT_COLS), min(need_h, r.winfo_height()))
+        # never narrower than a new window (DEFAULT_COLS); the height: down to where the rows still show, but no least height above the window's own (that would grow it)
+        r.minsize(ui.min_width(r, DEFAULT_COLS), min(ui.least_height(r, need_h), r.winfo_height()))
         if not self.stepping:  # the value column follows the window's width (step_width)
             self.stepping = True
             r.bind("<Configure>", lambda e: e.widget is r and self.step_width(), add="+")
         self.step_width()
 
     def step_width(self):
-        """The value column for the window's width: its width in a least wide window, and 3
-        chars more (bid / mid / ask a char each) per 3 chars of window width past it, up to
-        QUOTE_MAX chars each; past that (and between steps) the extra is empty space at the
-        right (ui.cap_content). Never narrower than the other value rows in full (full_px)."""
+        """The value column for the window's width: its width in a least wide window, and 3 chars more (bid / mid / ask a char each) per 3 chars of window width past it, up to QUOTE_MAX chars each; past that (and between steps) the extra is empty space at the right (ui.cap_content). Never narrower than the other value rows in full (full_px)."""
         r, cw = self.root, self.cw
         base = self.width_at(0)  # the window less the value column
         col0 = ui.min_width(r, DEFAULT_COLS) - base
@@ -890,10 +759,7 @@ class Trade:
                 [len("buy"), len("sell")]]
 
     def row_width(self, space, quotes_apart=True, quotes=True):
-        """Width (px) of the widest value row when its closest texts are space chars apart (the
-        button rule: one width per row, texts centered); every other row takes this width.
-        quotes_apart False: bid / mid / ask only need each price inside its own button (fit_cells
-        doesn't keep them a char apart)."""
+        """Width (px) of the widest value row when its closest texts are space chars apart (the button rule: one width per row, texts centered); every other row takes this width. quotes_apart False: bid / mid / ask only need each price inside its own button (fit_cells doesn't keep them a char apart)."""
         def width(k, n):
             if k == 0 and not quotes_apart:
                 return len(n) * max(n) * self.cw + (len(n) - 1) * BUY_GAP
@@ -901,14 +767,11 @@ class Trade:
         return max(width(k, n) for k, n in enumerate(self.clusters()) if quotes or k)
 
     def least_px(self):
-        """The least box width: every value row's texts in full (bid / mid / ask each inside its
-        button; pos / avail and buy / sell 1 char apart)."""
+        """The least box width: every value row's texts in full (bid / mid / ask each inside its button; pos / avail and buy / sell 1 char apart)."""
         return self.row_width(1, quotes_apart=False)
 
     def show_hints(self):
-        """Dim text in an empty box: the value the order would go out with as it is, nothing where
-        there is none (a grayed box: none). Price: the mid now (price_now; none while the quote is
-        old); after: the time now (ET), as an empty after sends it now."""
+        """Dim text in an empty box: the value the order would go out with as it is, nothing where there is none (a grayed box: none). Price: the mid now (price_now; none while the quote is old); after: the time now (ET), as an empty after sends it now."""
         k = self.kind()
         self.price_e.hint(self.price_now() if k in ("Limit", "Stop Limit", orders.BRACKET) else "")
         now = datetime.now(market.NY).strftime(TIME_FMT) if k != orders.AUTO_MID else ""
@@ -916,8 +779,7 @@ class Trade:
         self.qty_e.hint("" if self.qty.get().strip() else self.qty_now())
 
     def update_cells(self):
-        """Text of the bid / mid / ask / pos / avail cells: bid, mid and ask their price (the mid
-        on the nearest tick), pos / avail with their name."""
+        """Text of the bid / mid / ask / pos / avail cells: bid, mid and ask their price (the mid on the nearest tick), pos / avail with their name."""
         vals = {k: "-" if (v := self.quote_price(k)) is None else self.exact_text(v) if k == "mid"
                 else f"{self.to_tick(v):.{self.instr().decimals(v)}f}" for k in self.qbtns}
         n = self.available()
@@ -925,8 +787,7 @@ class Trade:
         vals["avail"] = "-" if n is None else str(n)
         self.cell_text = {k: ui.clip(vals[k], self.quote_chars) for k in ("bid", "mid", "ask")}
         self.cell_text.update({"pos": f"pos {vals['pos']}", "avail": f"avail {vals['avail']}"})
-        # the other value rows' full width (pos / avail, buy / sell at 2 chars between texts;
-        # bid / mid / ask: step_width); never shrinking
+        # the other value rows' full width (pos / avail, buy / sell at 2 chars between texts; bid / mid / ask: step_width); never shrinking
         full = max(self.full_px, self.row_width(2, quotes=False))
         if full != self.full_px:
             self.full_px = full
@@ -938,10 +799,7 @@ class Trade:
         self.fit_cells()
 
     def fit_cells(self):
-        """The bid / mid / ask and pos / avail texts, centered in their buttons; one that doesn't
-        fit is cut with "…". bid / mid / ask: QUOTE_CHARS each whenever their buttons are that
-        wide (a new window: 8 chars in about 58 px buttons, the texts a few px apart); pos /
-        avail: also kept at least 1 char from the neighboring text."""
+        """The bid / mid / ask and pos / avail texts, centered in their buttons; one that doesn't fit is cut with "…". bid / mid / ask: QUOTE_CHARS each whenever their buttons are that wide (a new window: 8 chars in about 58 px buttons, the texts a few px apart); pos / avail: also kept at least 1 char from the neighboring text."""
         cw = self.cw
         for row in (list(self.qbtns), ["pos", "avail"]):
             btns = [self.posb, self.availb] if row[0] == "pos" else [self.qbtns[k] for k in row]
@@ -979,9 +837,7 @@ class Trade:
 
     def session_now(self):
         """The session the order goes in: the one picked, or else the session open now
-        (orders.session_at, tastytrade's times) when the symbol trades in it and the order type
-        can use it (outside regular hours tastytrade takes only limit and stop limit, options only
-        limit); "" (none: refused, "session: none") when it can't, or the times aren't loaded."""
+        (orders.session_at, tastytrade's times) when the symbol trades in it and the order type can use it (outside regular hours tastytrade takes only limit and stop limit, options only limit); "" (none: refused, "session: none") when it can't, or the times aren't loaded."""
         if self.fut():  # (no session: the row grayed, empty)
             return ""
         if self.kind() == orders.BRACKET:  # (a resting closing order: regular, sent Day / GTC)
@@ -992,8 +848,7 @@ class Trade:
         return cur if cur and cur not in self.sessions_off() else ""
 
     def show_session(self):
-        """The session box: the session the order goes in, dim while it is the session now (not
-        picked); follows the clock (tick)."""
+        """The session box: the session the order goes in, dim while it is the session now (not picked); follows the clock (tick)."""
         v = self.session_now()
         self.sess_dd.set_demo(v != self.session)  # (dim: not the user's pick)
         if v != self.sess_shown:
@@ -1009,9 +864,7 @@ class Trade:
         return TIF_API[(self.tif, s)] if s else None
 
     def available(self):
-        """Whole shares the buying power pays for at the order's price (futures: contracts its
-        margin allows; options: contracts at one contract's cost scaled to the order's price),
-        or None."""
+        """Whole shares the buying power pays for at the order's price (futures: contracts its margin allows; options: contracts at one contract's cost scaled to the order's price), or None."""
         kind = self.instr().type
         if kind == "Future":
             return None if self.bp is None or not self.margin else max(0, int(self.bp / self.margin[0]))
@@ -1034,17 +887,13 @@ class Trade:
 
     # ---- buying power effect ----
     def bp_stale(self):
-        """A trade came in or a form value changed: the shown effect is old (dim) until the
-        dry runs for the form as it is now (bp_run, DRY_WAIT after the last change)."""
+        """A trade came in or a form value changed: the shown effect is old (dim) until the dry runs for the form as it is now (bp_run, DRY_WAIT after the last change)."""
         self.bpe_gen += 1
         self.bpe_due = time.time()
         self.show_bp()
 
     def bp_run(self):
-        """Dry run buying and selling the form's order (tick: once DRY_WAIT has passed since the
-        last change), at the prices bp_prices names. Prices moving afterwards don't rerun it:
-        only a new trade or a form change does. Waits for the symbol, and the quote auto mid /
-        market need."""
+        """Dry run buying and selling the form's order (tick: once DRY_WAIT has passed since the last change), at the prices bp_prices names. Prices moving afterwards don't rerun it: only a new trade or a form change does. Waits for the symbol, and the quote auto mid / market need."""
         if self.bpe_due is None or age(self.bpe_due) < DRY_WAIT or self.inst is None or self.bpe_wait.left():
             return
         inst, gen = self.inst, self.bpe_gen
@@ -1111,8 +960,7 @@ class Trade:
         threading.Thread(target=work, daemon=True).start()
 
     def show_bp(self):
-        """Each side's effect under its button's name, dim while it is old (a change not yet
-        dry run) or missing; cut with "…" to the button (its text at least PAD_MIN in)."""
+        """Each side's effect under its button's name, dim while it is old (a change not yet dry run) or missing; cut with "…" to the button (its text at least PAD_MIN in)."""
         if not hasattr(self, "bpl"):
             return  # (before the buttons exist)
         old = self.bpe_due is not None
@@ -1174,11 +1022,7 @@ class Trade:
         link.request(req, self.placed)
 
     def prices_text(self, kind, req, shown=None):
-        """The order's type and the prices it goes out with, for the placing line; one the box
-        didn't hold (the dim value) says where it came from: "limit 4.05 (mid)", "stop limit
-        3.90 / 3.90 (limit = stop)", "bracket 4.20 / 3.80" (limit / stop); one between ticks
-        (shown: an exact mid) sent on the tick toward the fill side says so: "limit 11.71 (mid
-        11.705)", "limit 11.71 (11.705 to the tick)"."""
+        """The order's type and the prices it goes out with, for the placing line; one the box didn't hold (the dim value) says where it came from: "limit 4.05 (mid)", "stop limit 3.90 / 3.90 (limit = stop)", "bracket 4.20 / 3.80" (limit / stop); one between ticks (shown: an exact mid) sent on the tick toward the fill side says so: "limit 11.71 (mid 11.705)", "limit 11.71 (11.705 to the tick)"."""
         p, stop = req.get("price") or "none", req.get("stop") or "none"
         implied = not self.price.get().strip() and req.get("price")
         if kind == "Limit":
@@ -1200,8 +1044,7 @@ class Trade:
     def placed(self, r):
         self.busy = False
         if not r.get("ok"):
-            # refused: no order to follow. (Following the last one, its next feed update, e.g.
-            # "cancelled", replaced this reason.)
+            # refused: no order to follow. (Following the last one, its next feed update, e.g. "cancelled", replaced this reason.)
             self.last_oids = []
             self.say(f"refused: {r.get('error', 'failed')}", "dn")
             return
@@ -1214,14 +1057,11 @@ class Trade:
             warnings = [w.get("message") for w in r.get("warnings", [])]
             for i, o in enumerate(placed):
                 self.show_order(orders.summary(o), () if i else warnings)
-        # the session refreshes the orders before it replies: their push (e.g. filled at once)
-        # may have come first, and the feed only pushes changes, so look there too
+        # the session refreshes the orders before it replies: their push (e.g. filled at once) may have come first, and the feed only pushes changes, so look there too
         self.on_orders(self.orders_seen)
 
     def show_order(self, o, warnings=()):
-        """A message per change of the followed order: the first names the order, the next ones
-        its new status (routed, live, filled 1 @ 11.95, cancelled, rejected, ...), each with the
-        time it was seen; warnings and the reason of a rejection as messages of their own."""
+        """A message per change of the followed order: the first names the order, the next ones its new status (routed, live, filled 1 @ 11.95, cancelled, rejected, ...), each with the time it was seen; warnings and the reason of a rejection as messages of their own."""
         key = (o["status"], o["filled"], o.get("error"))
         old = self.order_keys.get(o["order_id"])
         if key == old:

@@ -1,19 +1,9 @@
 """Chart bars in the main session: every chart's and mini chart's, streamed once and passed on.
 
-- A series is a symbol at a bar size. However many windows show it, it is subscribed once; it is
-  dropped when the last one closes or changes.
-- Connections (Line): DXLink takes SERIES_MAX Candle series each. One is filled before the next is
-  opened (LINES_MAX at most: tastytrade allows five, the fifth left for anything else the user
-  runs); a place freed is used again, a series never moves, a connection left without any closes.
-  Past that a series waits, charts before mini charts, and its window is told why.
-- A window says which series it shows (want()) and gets each one's bars held here ("reset"), then
-  the changes: {"op": "bars", "key", "reset", "bars": [[t, open, high, low, close, volume], ...]},
-  and after them {"op": "feed", "series": {key: {"seen", "error", "halt"}}}: the time (ms) the bars
-  are complete up to (the connection's last sign of life), why there is no more, and the symbol's
-  halts seen live. It comes at least every PACE s while the connection is alive, so a window knows
-  its bars are old once that is LATE s ago, whatever broke.
-- A lost connection is opened again at once, then after timing.Backoff's waits, and each series is
-  asked for from its last bar on.
+- A series is a symbol at a bar size. However many windows show it, it is subscribed once; it is dropped when the last one closes or changes.
+- Connections (Line): DXLink takes SERIES_MAX Candle series each. One is filled before the next is opened (LINES_MAX at most: tastytrade allows five, the fifth left for anything else the user runs); a place freed is used again, a series never moves, a connection left without any closes. Past that a series waits, charts before mini charts, and its window is told why.
+- A window says which series it shows (want()) and gets each one's bars held here ("reset"), then the changes: {"op": "bars", "key", "reset", "bars": [[t, open, high, low, close, volume], ...]}, and after them {"op": "feed", "series": {key: {"seen", "error", "complete"}}}: the time (ms) the bars are complete up to (the connection's last sign of life), why there is no more, and whether its history has all come since it was asked for (the feed's snapshot end: with no bars, it has never traded). It comes at least every PACE s while the connection is alive, so a window knows its bars are old once that is LATE s ago, whatever broke.
+- A lost connection is opened again at once, then after timing.Backoff's waits, and each series is asked for from its last bar on.
 """
 import asyncio
 import math
@@ -29,8 +19,8 @@ SERIES_MAX = 100  # Candle subscriptions per connection (tastytrade's limit)
 LINES_MAX = 4     # connections (tastytrade's limit: 5)
 MINI = "5m"       # the mini charts' bar size (no chart has it)
 MINI_DAYS = 32    # calendar days of them asked for (the volatility band: 20 trading days, holidays included)
-FIELDS = {"Candle": ["eventType", "eventSymbol", "time", "open", "high", "low", "close", "volume"],
-          "Profile": ["eventType", "eventSymbol", "tradingStatus"]}  # HALTED: no trades isn't "no trades"
+FIELDS = {"Candle": ["eventType", "eventSymbol", "time", "open", "high", "low", "close", "volume", "eventFlags"]}
+SNAPSHOT_END = 0x08 | 0x10  # eventFlags SNAPSHOT_END / SNAPSHOT_SNIP: the history asked for has all come (an empty one: this event alone, no prices)
 SEND_EVERY = 0.1  # s between messages to one window (charts draw ten times a second)
 SLACK_MS = 120_000  # tolerated clock skew between this machine and the feed
 FULL = f"no room: {SERIES_MAX * LINES_MAX} charts and mini chart symbols at most"
@@ -50,9 +40,7 @@ def number(x):
 
 
 def bar(ev):
-    """(t, (open, high, low, close, volume)) of a Candle event, or None: prices missing, or a stray
-    bar stamped in the future (the feed sends some, hours ahead, e.g. SNDK at the next evening
-    session: it would sit at the right edge forever)."""
+    """(t, (open, high, low, close, volume)) of a Candle event, or None: prices missing, or a stray bar stamped in the future (the feed sends some, hours ahead, e.g. SNDK at the next evening session: it would sit at the right edge forever)."""
     if not all(number(ev[k]) for k in ("time", "open", "high", "low", "close")):
         return None
     if ev["time"] > time.time() * 1000 + SLACK_MS:
@@ -65,18 +53,17 @@ class Series:
         self.symbol, self.period, self.order = symbol, period, order
         self.bars = {}     # t (ms) -> (open, high, low, close, volume)
         self.line = None   # the connection it is on (None: waiting for a place)
+        self.complete = False  # its history has all come since it was last asked for (the feed's snapshot end)
 
     def start(self):
-        """What to ask for: from the last bar held on (it is refreshed), else all the server has
-        (0: about 8000 bars) or the mini charts' days."""
+        """What to ask for: from the last bar held on (it is refreshed), else all the server has (0: about 8000 bars) or the mini charts' days."""
         if self.bars:
             return max(self.bars)
         return 0 if self.period != MINI else int((time.time() - MINI_DAYS * 86400) * 1000)
 
 
 class Viewer:
-    """One window: its series, and a thread that sends it what is new (a slow window holds up no
-    other)."""
+    """One window: its series, and a thread that sends it what is new (a slow window holds up no other)."""
 
     def __init__(self, hub, send):
         self.hub, self.send = hub, send
@@ -178,12 +165,10 @@ class Line:
             gone, new = self.sent - self.keys, self.keys - self.sent
             self.sent = set(self.keys)
             series = {k: self.hub.series[k] for k in new}
-            left = {s.symbol for k, s in self.hub.series.items() if k in self.keys and s.period != MINI}
+            for s in series.values():  # asked for (again): its history comes anew
+                s.complete = False
             add = [{"type": "Candle", "symbol": k, "fromTime": s.start()} for k, s in series.items()]
-        add += [{"type": "Profile", "symbol": s} for s in {s.symbol for s in series.values() if s.period != MINI}]
         drop = [{"type": "Candle", "symbol": k} for k in gone]
-        drop += [{"type": "Profile", "symbol": s} for s in {k.partition("{")[0] for k in gone if not k.endswith(f"{{={MINI}}}")}
-                 - left]
         if drop:
             await dxlink.unsubscribe(ws, drop)
         if add or reset:
@@ -194,7 +179,6 @@ class Candles:
     def __init__(self):
         self.lock = threading.RLock()
         self.series, self.lines, self.viewers = {}, [], {}
-        self.halts = {}  # symbol -> [since (ms) or None, [(start, end) ms]]: halts seen live
         self.loop, self.n = None, 0
 
     # ---- the windows' side ----
@@ -228,7 +212,7 @@ class Candles:
     def status(self, key):
         s = self.series[key]
         return {"seen": int(s.line.seen * 1000) if s.line else 0, "error": s.line.error if s.line else FULL,
-                "halt": self.halts.get(s.symbol) or [None, []]}
+                "complete": s.complete}
 
     # ---- which series are on which connection ----
     def _settle(self):
@@ -240,8 +224,6 @@ class Candles:
             if s.line:
                 s.line.keys.discard(k)
                 changed.add(s.line)
-        for sym in self.halts.keys() - {s.symbol for s in self.series.values()}:
-            del self.halts[sym]
         waiting = [(s.period == MINI, s.order, k) for k, s in self.series.items() if s.line is None]
         for *_, k in sorted(waiting):
             line = next((x for x in self.lines if len(x.keys) < SERIES_MAX), None)
@@ -278,10 +260,9 @@ class Candles:
         with self.lock:
             names = {echo(k): k for k in line.keys}
             for ev in events:
-                if ev["eventType"] == "Profile":
-                    self._halt(ev["eventSymbol"], ev.get("tradingStatus") == "HALTED", int(line.seen * 1000))
-                    continue
                 key = names.get(ev["eventSymbol"]) or (ev["eventSymbol"] if ev["eventSymbol"] in line.keys else None)
+                if key and isinstance(ev.get("eventFlags"), int) and ev["eventFlags"] & SNAPSHOT_END:
+                    self.series[key].complete = True
                 got = bar(ev) if key else None
                 if got is None or self.series[key].bars.get(got[0]) == got[1]:
                     continue
@@ -291,9 +272,3 @@ class Candles:
                         v.pending.setdefault(key, set()).add(got[0])
         self.tell(line)
 
-    def _halt(self, symbol, on, now):
-        h = self.halts.get(symbol)
-        if on and (h is None or h[0] is None):
-            self.halts[symbol] = [now, h[1] if h else []]
-        elif not on and h and h[0] is not None:
-            self.halts[symbol] = [None, [*h[1], (h[0], now)]]

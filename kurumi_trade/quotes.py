@@ -1,13 +1,8 @@
-"""Quotes for the main session: every window's prices, the trade windows' bid / ask and auto mid's
-book, all from one REST request a second for every symbol any window shows (100 per request,
-tastytrade's limit); none while nothing is shown.
+"""Quotes for the main session: every window's prices, the trade windows' bid / ask and auto mid's book, all from one REST request a second for every symbol any window shows (100 per request, tastytrade's limit); none while nothing is shown.
 
-Every price has this one source: DXLink's stock quotes are Nasdaq's alone, also in regular hours
-(measured 12/17: SPY's spread 1.98 cents against 1.52, the bid too low a third of the time), and a
-second source for the rest would gain at most half a second.
+Every price has this one source: DXLink's stock quotes are Nasdaq's alone, also in regular hours (measured 12/17: SPY's spread 1.98 cents against 1.52, the bid too low a third of the time), and a second source for the rest would gain at most half a second.
 
-Snapshots reads them; Books is the trade windows' and auto mid's view of it: token() / wait_new()
-tell which book is the latest, and wait for the next (auto mid reacts to each).
+Snapshots reads them; Books is the trade windows' and auto mid's view of it: token() / wait_new() tell which book is the latest, and wait for the next (auto mid reacts to each).
 """
 import threading
 import time
@@ -21,29 +16,16 @@ CHUNK = 100        # symbols per market-data request (tastytrade's limit)
 POKE_GAP = 0.5     # s at least between reads when windows ask for other symbols (a chain scrolled)
 SHOWN = ("bid", "ask", "last", "mark", "prev-close", "is-trading-halted", "volume", "open-interest",
          "volatility")  # what the windows use of a market-data item
-MARGIN_UP, MARGIN_DOWN = 0.05, 0.0025  # the read's offset from the due time: up on a miss, down on a hit
-                                       # (settles near the earliest read that gets the new snapshot, ~5% misses)
+MARGIN_UP, MARGIN_DOWN = 0.05, 0.0025  # the read's offset from the due time: up on a miss, down on a hit (settles near the earliest read that gets the new snapshot, ~5% misses)
 MARGIN_RANGE = (-0.3, 0.5)  # (this Mac's clock vs tastytrade's: measured ~0.1-0.2 s behind)
 
 
 class Snapshots:
-    """Every quote, from one request a second for all the symbols wanted: the books' (watch(): a
-    trade window's or auto mid's symbol) and the windows' (want(owner, {QUOTE_KIND value:
-    [symbols]})). Each read is on a thread of its own: one that gets no answer doesn't hold up
-    the next, and the newest answer stands. After a failure: timing.Backoff.
+    """Every quote, from one request a second for all the symbols wanted: the books' (watch(): a trade window's or auto mid's symbol) and the windows' (want(owner, {QUOTE_KIND value: [symbols]})). Each read is on a thread of its own: one that gets no answer doesn't hold up the next, and the newest answer stands. After a failure: timing.Backoff.
 
-    tastytrade publishes a quote on a 1 s grid, each symbol with its own offset (stocks nearly
-    all at the same one, options each their own, measured), so the read is timed to one symbol, the
-    lead: auto mid's, else the trade window's symbol asked for last. The others are up to 1 s
-    older. updated-at is the slot of the last change, so slots fall at updated-at + k s; the read
-    is due at the next slot + margin (wall clock against tastytrade's). A read that finds the
-    lead unchanged is read again REST_RETRY later: new then, the first was early (margin up
-    MARGIN_UP); unchanged again, the quote is quiet and isn't read twice again until it changes.
-    New on schedule: margin down MARGIN_DOWN. So reads land just after the slot (measured: 0.2 s
-    old on arrival, against 0.57 s untimed).
+    tastytrade publishes a quote on a 1 s grid, each symbol with its own offset (stocks nearly all at the same one, options each their own, measured), so the read is timed to one symbol, the lead: auto mid's, else the trade window's symbol asked for last. The others are up to 1 s older. updated-at is the slot of the last change, so slots fall at updated-at + k s; the read is due at the next slot + margin (wall clock against tastytrade's). A read that finds the lead unchanged is read again REST_RETRY later: new then, the first was early (margin up MARGIN_UP); unchanged again, the quote is quiet and isn't read twice again until it changes. New on schedule: margin down MARGIN_DOWN. So reads land just after the slot (measured: 0.2 s old on arrival, against 0.57 s untimed).
 
-    Over 100 symbols: the books' and the first windows' in the first request; the rest in
-    requests of their own, on another thread, so they don't hold up the next timed one."""
+    Over 100 symbols: the books' and the first windows' in the first request; the rest in requests of their own, on another thread, so they don't hold up the next timed one."""
 
     def __init__(self, fetch=None):
         from . import orders
@@ -103,8 +85,7 @@ class Snapshots:
             self.lists.pop(owner, None)
 
     def wanted(self):
-        """([(kind, symbol)] wanted now, the books' first, the lead's first of all; the lead's
-        symbol or None)."""
+        """([(kind, symbol)] wanted now, the books' first, the lead's first of all; the lead's symbol or None)."""
         from . import orders
         with self.cond:
             leads = sorted(self.leads.values(), key=lambda e: (not e[2], -e[3]))
@@ -120,8 +101,7 @@ class Snapshots:
         return at + k * REST_EVERY
 
     def _schedule(self, lead, sent, got, timed):
-        """When the next read is due, after one sent at `sent` and answered at `got`. timed: it was
-        sent when due (one asked for in between says nothing about the margin)."""
+        """When the next read is due, after one sent at `sent` and answered at `got`. timed: it was sent when due (one asked for in between says nothing about the margin)."""
         item = self.items.get(lead) if lead else None
         at = item and self._at(item)
         if at is None:
@@ -230,8 +210,7 @@ class Snapshots:
 
     # ---- the books' side ----
     def get(self, inst):
-        """inst's quote now (orders.Quote), read at most LATE s ago; waits up to LATE s for one,
-        then raises."""
+        """inst's quote now (orders.Quote), read at most LATE s ago; waits up to LATE s for one, then raises."""
         from . import orders
         end = time.time() + LATE
         with self.cond:
@@ -290,9 +269,7 @@ class Snapshots:
             return self.cycle
 
     def shown(self, owner):
-        """{symbol: its quote (the SHOWN fields; None: tastytrade has none)} of everything owner
-        wants, or None while any of it isn't there or is older than LATE (so a window never
-        takes old quotes for new ones)."""
+        """{symbol: its quote (the SHOWN fields; None: tastytrade has none)} of everything owner wants, or None while any of it isn't there or is older than LATE (so a window never takes old quotes for new ones)."""
         with self.cond:
             pairs = self.lists.get(owner)
             if not pairs or any(age(self.sent.get(s, 0.0)) > LATE for _, s in pairs):

@@ -55,8 +55,7 @@ def _canvas_texts(cv):
 
 
 def test_an_empty_list_says_no_orders():
-    """Nothing to show: dim "no orders" where the rows would be, as the controller's "no errors"
-    and the portfolio's "no positions"."""
+    """Nothing to show: dim "no orders" where the rows would be, as the controller's "no errors" and the portfolio's "no positions"."""
     import tkinter as tk
 
     from kurumi_trade import ui
@@ -85,8 +84,7 @@ def test_an_empty_list_says_no_orders():
 
 
 def test_the_x_is_grayed_out_while_a_working_order_cant_be_cancelled():
-    """x: red and clickable while tastytrade takes a cancel, dim and dead while it doesn't (an
-    order stuck In Flight, or a cancel already sent), gone once the order is finished."""
+    """x: red and clickable while tastytrade takes a cancel, dim and dead while it doesn't (an order stuck In Flight, or a cancel already sent), gone once the order is finished."""
     import tkinter as tk
 
     from kurumi_trade import ui

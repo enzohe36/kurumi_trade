@@ -32,14 +32,14 @@ def test_the_sessions_messages_make_the_series(monkeypatch):
     chart.on_bars({"op": "bars", "key": "SPY{=1m}", "reset": True, "bars": [[t, 1, 2, 0.5, 1.5, 10], [t + 60_000, 1.5, 2, 1, 1.8, 5]]})
     chart.on_bars({"op": "bars", "key": "QQQ{=1m}", "reset": True, "bars": [[t + 120_000, 9, 9, 9, 9, 9]]})  # (the one before)
     assert chart.cur.bars == {t: (1, 2, 0.5, 1.5, 10), t + 60_000: (1.5, 2, 1, 1.8, 5)}
-    try:
-        now = int(time.time() * 1000)
-        chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now, "error": None, "halt": [t, [[1, 2]]]}}})
-        assert chart.live() and chart.halt == {"since": t, "spans": [(1, 2)]}
-        chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now - 2100, "error": "lost", "halt": [None, []]}}})
-        assert not chart.live() and chart.net["error"] == "lost"
-    finally:
-        chart.halt["since"], chart.halt["spans"] = None, []
+    now = int(time.time() * 1000)
+    chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now, "error": None}}})
+    assert chart.live()
+    chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now - 2100, "error": "lost"}}})
+    assert not chart.live() and chart.net["error"] == "lost"
+    chart.state["dirty"] = False
+    chart.on_bars({"op": "feed", "series": {"SPY{=1m}": {"seen": now, "error": None, "complete": True}}})
+    assert chart.net["complete"] and chart.state["dirty"]  # history complete, no bar with it: redrawn for "no trades"
 
 
 def test_body_width_keeps_gap():
@@ -58,14 +58,14 @@ def test_fill_to_now_while_open_after_a_trade(tmp_path):
     assert ms(2026, 12, 7, 5, 58) not in s.filled and s.bars[ms(2026, 12, 7, 5, 59)][3] == 2
 
 
-def test_no_fill_to_now_when_closed_or_not_traded(tmp_path):
+def test_fill_to_now_only_inside_the_hours(tmp_path):
     s = series(tmp_path)
     s.update(ms(2026, 12, 4, 19, 58), (1, 1, 1, 1, 1))  # Friday 19:58
-    assert not s.fill_to(ms(2026, 12, 5, 10, 0))         # Saturday: closed
-    assert not s.fill_to(ms(2026, 12, 4, 20, 30))         # Friday after the close
+    assert s.fill_to(ms(2026, 12, 5, 10, 0)) and s.times[-1] == ms(2026, 12, 4, 19, 59)  # Saturday: up to 20:00
+    assert not s.fill_to(ms(2026, 12, 5, 11, 0))
     t = series(tmp_path)
-    t.update(ms(2026, 12, 7, 19, 50), (1, 1, 1, 1, 1))  # Monday 19:50, the session ending 20:00
-    assert not t.fill_to(ms(2026, 12, 7, 20, 30))        # Tuesday's session: no trade in it yet
+    t.update(ms(2026, 12, 7, 19, 50), (1, 1, 1, 1, 1))  # Monday 19:50: on into Tuesday's block, traded or not
+    assert t.fill_to(ms(2026, 12, 7, 20, 30)) and t.times[-1] == ms(2026, 12, 7, 20, 30)
 
 
 def test_crosshair_price_to_tick():
@@ -77,21 +77,25 @@ def test_crosshair_price_to_tick():
     chart.TICK = None
 
 
-def test_halted_minutes_stay_gaps(tmp_path):
+def test_halts_are_filled(tmp_path):
     s = series(tmp_path)
-    chart.halt["since"], chart.halt["spans"] = None, [(ms(2026, 12, 7, 10, 2), ms(2026, 12, 7, 10, 5))]
-    try:
-        s.update(ms(2026, 12, 7, 10, 0), (1, 1, 1, 1, 1))
-        s.update(ms(2026, 12, 7, 10, 7), (1, 1, 1, 1, 1))  # trading resumes: the halt isn't filled
-        assert s.filled == {ms(2026, 12, 7, 10, 1), ms(2026, 12, 7, 10, 5), ms(2026, 12, 7, 10, 6)}
-        chart.halt["since"] = ms(2026, 12, 7, 10, 8)  # halted again now: no fill to now
-        assert not s.fill_to(ms(2026, 12, 7, 10, 12))
-    finally:
-        chart.halt["since"], chart.halt["spans"] = None, []
+    s.update(ms(2026, 12, 7, 10, 0), (1, 1, 1, 1, 1))
+    s.update(ms(2026, 12, 7, 10, 7), (1, 1, 1, 1, 1))  # a halt in between: filled as any quiet minutes
+    assert len(s.filled) == 6
 
 
-def test_unknown_future_hours_draw_no_fill_bars(tmp_path):
-    s = series(tmp_path, "future")  # (no hours given: unknown)
+def test_futures_without_a_row_take_the_default_hours(tmp_path):
+    s = series(tmp_path, "future")  # (no row given: equity index & rates hours)
     s.update(ms(2026, 12, 7, 10, 0), (1, 1, 1, 1, 1))
     s.update(ms(2026, 12, 7, 10, 5), (1, 1, 1, 1, 1))
-    assert s.filled == set() and not s.fill_to(ms(2026, 12, 7, 10, 9))
+    assert len(s.filled) == 4
+    s.update(ms(2026, 12, 7, 18, 0), (1, 1, 1, 1, 1))  # the 17:00-18:00 break stays a gap
+    assert not any(ms(2026, 12, 7, 17, 0) <= t < ms(2026, 12, 7, 18, 0) for t in s.filled)
+
+
+def test_an_index_keeps_its_closing_value_and_drops_the_resends(tmp_path):
+    s = series(tmp_path, "index")
+    s.update(ms(2026, 12, 7, 15, 59), (1, 1, 1, 1, 0))
+    s.update(ms(2026, 12, 7, 16, 0), (2, 2, 2, 2, 0))   # the closing value
+    s.update(ms(2026, 12, 7, 16, 30), (2, 2, 2, 2, 0))  # re-sent after hours: dropped
+    assert s.times == [ms(2026, 12, 7, 15, 59), ms(2026, 12, 7, 16, 0)]

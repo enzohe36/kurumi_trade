@@ -1,51 +1,11 @@
-"""Watchlist widget: one of the account's tastytrade watchlists (the same lists as the
-tastytrade app), with quotes; symbols can be added and deleted here.
+"""Watchlist widget: one of the account's tastytrade watchlists (the same lists as the tastytrade app), with quotes; symbols can be added and deleted here.
 
-- Top bar: link-group chip, the list (dropdown of the account's watchlists, plus "new…" to
-  create one and "delete <list>…" to delete the shown one, after a yes / no confirmation in
-  the top bar), and the symbol box ("symbol" while empty): a picked stock, index (VIX, SPX),
-  futures contract or option is added at the end of the list. A futures root (/NNQ, listed
-  first in the search) is added as the root, as tastytrade's own lists: the row follows the
-  front contract (tastytrade's active month, looked up again every KEEP s, so a roll
-  shows), quoted at that contract and shown as /NNQ with its month in dim (Z6); a click gives
-  the contract. A contract picked (/NNQH7) is added as that contract.
-- Row per symbol, in the list's own order (never sorted here): symbol, last, % change, date,
-  and x, which deletes the symbol from the list. Columns: DEFAULT_CHARS at least, room left
-  by the table rules (ui.columns: gaps, price, symbol, others, a char each in turn, up to
-  MAX_CHARS / ui.GAP_MAX); x after the last column, a gap apart; what's left over is at the
-  right edge. date: a stock's next earnings report date (MM/DD; blank when tastytrade has none, or only the last
-  report's, which it keeps until the next is set), highlighted while the regular session now open
-  (or else the next one) is the stock's last before its earnings report, the session to act
-  in before the release (market.earnings_session: tastytrade's expected report date; AMC on
-  D: D's session; BMO on D: the trading day before; an unknown time: either). It shows from
-  the close before that session until its close. Dates are read again every KEEP s and
-  at once for a symbol new to the list; if that fails, the dates dim (the board says why).
-  Futures and options: their last trading date instead (fetch_last_trade: a contract's
-  last-trade-date, a root's front contract's; an option's stops-trading-at, so AM-settled
-  index options show the day before expiration, SPX 12/18 -> 12/17), MM/DD, MM/DD/YYYY when a
-  year or more ahead or past; not highlighted; a failed fetch dims them (the board says why).
-  The % change is from the previous close (stocks: the regular session's close; futures: the
-  settlement), green up, red down. Before / after the regular session last can be an extended-hours trade;
-  the change is still measured from the previous close, as brokers do. A missing value (no
-  quote, no previous close) shows "-", never 0 or an old number. A halted symbol shows
-  "halted" in red in place of the % change.
-- Rows act like buttons (hover highlight, as the chart's trade button): clicking one gives its
-  symbol to the watchlist's group, if any (session op link_symbol; its trade windows reset),
-  and to every ungrouped trade window (none: nothing opens). Clicks act on
-  release. Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and
-  its link group follows, as on a click.
-- Dragged (past ui.Carry.SLOP px), a row's symbol follows the pointer. Over the list it is
-  reordered: the row is highlighted as selected text, a line shows where it will go, the list
-  scrolls at the top / bottom edge; onto a chart, options or trade window, it takes the symbol (above). The drop shows the new
-  order at once and writes it to the account (as other edits: the list re-read first, the
-  symbol put before the one it now precedes, so edits made elsewhere are kept); a failure puts
-  the old order back, with the error dropped under the top row.
-- Quotes and the lists come from the session (quotes every second; the lists every minute, so
-  edits made in the tastytrade app show up, and at once after an edit here). No quotes for
-  LATE s: the last values stay, dim (the problem itself is on the controller board).
-- Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first
-  re-reads the list, then changes only its one symbol, so edits made elsewhere since the last
-  refresh are kept. An edit that fails shows its error in red at the top right.
+- Top bar: link-group chip, the list (dropdown of the account's watchlists, plus "new…" to create one and "delete <list>…" to delete the shown one, after a yes / no confirmation in the top bar), and the symbol box ("symbol" while empty): a picked stock, index (VIX, SPX), futures contract or option is added at the end of the list. A futures root (/NNQ, listed first in the search) is added as the root, as tastytrade's own lists: the row follows the front contract (tastytrade's active month, looked up again every KEEP s, so a roll shows), quoted at that contract and shown as /NNQ with its month in dim (Z6); a click gives the contract. A contract picked (/NNQH7) is added as that contract.
+- Row per symbol, in the list's own order (never sorted here): symbol, last, % change, date, and x, which deletes the symbol from the list. Columns: DEFAULT_CHARS at least, room left by the table rules (ui.columns: gaps, price, symbol, others, a char each in turn, up to MAX_CHARS / ui.GAP_MAX); x after the last column, a gap apart; what's left over is at the right edge. date: a stock's next earnings report date (MM/DD; blank when tastytrade has none, or only the last report's, which it keeps until the next is set), highlighted while the regular session now open (or else the next one) is the stock's last before its earnings report, the session to act in before the release (market.earnings_session: tastytrade's expected report date; AMC on D: D's session; BMO on D: the trading day before; an unknown time: either). It shows from the close before that session until its close. Dates are read again every KEEP s and at once for a symbol new to the list; if that fails, the dates dim (the board says why). Futures and options: their last trading date instead (fetch_last_trade: a contract's last-trade-date, a root's front contract's; an option's stops-trading-at, so AM-settled index options show the day before expiration, SPX 12/18 -> 12/17), MM/DD, MM/DD/YYYY when a year or more ahead or past; not highlighted; a failed fetch dims them (the board says why). The % change is from the previous close (stocks: the regular session's close; futures: the settlement), green up, red down. Before / after the regular session last can be an extended-hours trade; the change is still measured from the previous close, as brokers do. A missing value (no quote, no previous close) shows "-", never 0 or an old number. A halted symbol shows "halted" in red in place of the % change.
+- Rows act like buttons (hover highlight, as the chart's trade button): clicking one gives its symbol to the watchlist's group, if any (session op link_symbol; its trade windows reset), and to every ungrouped trade window (none: nothing opens). Clicks act on release. Dragged (ui.Carry) onto a chart, options or trade window, a row gives it its symbol, and its link group follows, as on a click.
+- Dragged (past ui.Carry.SLOP px), a row's symbol follows the pointer. Over the list it is reordered: the row is highlighted as selected text, a line shows where it will go, the list scrolls at the top / bottom edge; onto a chart, options or trade window, it takes the symbol (above). The drop shows the new order at once and writes it to the account (as other edits: the list re-read first, the symbol put before the one it now precedes, so edits made elsewhere are kept); a failure puts the old order back, with the error dropped under the top row.
+- Quotes and the lists come from the session (quotes every second; the lists every minute, so edits made in the tastytrade app show up, and at once after an edit here). No quotes for LATE s: the last values stay, dim (the problem itself is on the controller board).
+- Edits go to the account (PUT /watchlists/{name} replaces the whole list): each edit first re-reads the list, then changes only its one symbol, so edits made elsewhere since the last refresh are kept. An edit that fails shows its error in red at the top right.
 """
 import threading
 import time
@@ -56,7 +16,7 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from .. import orders, ui
+from .. import orders, reminders, ui
 from ..api import access_token, reads, request, why
 from ..market import FUT_ROOT, Calendar, earnings_session, futures_contracts, load_holidays, symbol_kind
 from ..timing import KEEP, LATE, PACE, Trouble, age
@@ -72,7 +32,6 @@ MIN_CHARS = [4, 4, 4, 5]      # narrower than a new window
 RIGHT = {1, 2}
 X_CHARS = 1                 # x, a gap after the last column
 PAD, GAP, SCROLL_PT = ui.TEXT_INSET - ui.MARGIN, 1, 10.0  # 1 char between columns in a new window (ui.columns)
-_last_trade = {}            # option symbol -> its last trading date (YYYY-MM-DD, ET): never changes, kept
 CHUNK = 100                 # symbols per market-data request
 NEW = object()              # the dropdown's "new…" choice
 DELETE = object()           # the dropdown's "delete <list>…" choice
@@ -102,8 +61,7 @@ def entries(wl):
 
 
 def row(entry, q, inst=None):
-    """Display cells (symbol, last, % change) and the change (None if unknown; it colors the %)
-    for one entry and its quote (or None)."""
+    """Display cells (symbol, last, % change) and the change (None if unknown; it colors the %) for one entry and its quote (or None)."""
     sym = entry["symbol"]
     if not q:
         return [orders.short_symbol(sym), "-", "-"], None, False
@@ -115,8 +73,7 @@ def row(entry, q, inst=None):
 
 
 def list_fronts(ents, insts):
-    """A list's futures roots (/NNQ) -> front contract (None: none listed), in one request. insts (symbol -> Instrument, for tick sizes) gets the roots' contracts
-    and, once per symbol, the stocks' and futures' (orders caches them)."""
+    """A list's futures roots (/NNQ) -> front contract (None: none listed). insts (symbol -> Instrument, for tick sizes) gets the roots' contracts and, once per symbol, the stocks' and futures' (orders caches them)."""
     roots = [e["symbol"] for e in ents if e["instrument-type"] == "Future" and orders.is_future_root(e["symbol"])]
     got = orders.fronts(roots) if roots else {}
     fronts = {r: got.get(r) for r in roots}
@@ -152,8 +109,7 @@ def wl_path(name):
 
 
 def edit_list(name, change):
-    """Re-read watchlist name, apply change(entries) -> entries, write it back. Returns the
-    API's reply."""
+    """Re-read watchlist name, apply change(entries) -> entries, write it back. Returns the API's reply."""
     tok = access_token()
     wl = request("GET", wl_path(name), tok)["data"]
     body = {"name": wl.get("name", name), "watchlist-entries": change(entries(wl))}
@@ -189,10 +145,8 @@ class Watchlist:
         self.name_box.set_px(short)
         self.box.pack(side="left", ipady=3)
         # the symbol box widens with the window, into what the chip and the list box leave
-        bar.bind("<Configure>", lambda e: self.box.grow(
-            e.width - self.gbtn.winfo_reqwidth() - ui.CHIP_SPACE - short - ui.BOX_SPACE), add="+")
-        # deleting a list: "delete <list>?" yes / no (as wide as the controller's lock / refresh),
-        # in place of the list box and the symbol box
+        ui.on_width(bar, lambda w: self.box.grow(w - self.gbtn.winfo_reqwidth() - ui.CHIP_SPACE - short - ui.BOX_SPACE))
+        # deleting a list: "delete <list>?" yes / no (as wide as the controller's lock / refresh), in place of the list box and the symbol box
         self.confirm = tk.Frame(bar, bg=ui.BG)
         self.confirm_l = tk.Label(self.confirm, text="", font=self.font, bg=ui.BG, fg=ui.DN, padx=0)
         self.confirm.pack_propagate(False)  # height set when shown; width from the bar
@@ -214,10 +168,8 @@ class Watchlist:
         self.press = None     # an x pressed: {"delete": sym}
         self.dragging = None  # the symbol of the row pressed / carried
         self.drag = None      # {"sym", "gap", "y"} while that row is over the list
-        self.moved = None  # a reorder written / being written: {"list", "order", "done"} (shown until
-                           # a lists fetch that started after it is done)
-        self.removed = {}  # (list, symbol) deleted here -> time the account took it (None: still
-                           # being written); hidden until a lists fetch that started after that
+        self.moved = None  # a reorder written / being written: {"list", "order", "done"} (shown until a lists fetch that started after it is done)
+        self.removed = {}  # (list, symbol) deleted here -> time the account took it (None: still being written); hidden until a lists fetch that started after that
         self.top = 0
         self.pos = 0.0  # where the fingers scrolled to (ui.scroll_rows); top: drawn at
         self.hover = None
@@ -319,12 +271,8 @@ class Watchlist:
         self.earnings, self.earn_at = {**{s: (None, None) for s in syms}, **got}, at
 
     def fetch_last_trade(self, ents):
-        """Last trading dates of the list's futures and options. Futures (a root: its front
-        contract): the contract's last-trade-date, from the product listings (market.futures_contracts,
-        one request for every product, cached). Options: stops-trading-at (ET date; AM-settled
-        index options stop the day before expiration: SPX 12/18 on 12/17), one request per
-        option, once (kept for the process: it never changes), after the rows are drawn. A
-        failed one is tried again at the next fetch."""
+        """Last trading dates of the list's futures and options. Futures (a root: its front contract): the contract's last-trade-date, from the product listings (market.futures_contracts, cached). Options: stops-trading-at (ET date; AM-settled
+        index options stop the day before expiration: SPX 12/18 on 12/17), one request per option, once (kept for the process: it never changes), after the rows are drawn. A failed one is tried again at the next fetch."""
         out, codes = {}, {}
         for e in ents:
             if e["instrument-type"] == "Future":
@@ -344,25 +292,16 @@ class Watchlist:
             kind, sym = e["instrument-type"], e["symbol"]
             if kind not in ("Equity Option", "Future Option"):
                 continue
-            if sym not in _last_trade:
-                path = "/instruments/" + ("equity-options/" if kind == "Equity Option" else "future-options/")
-                try:
-                    d = request("GET", path + urllib.parse.quote(sym, safe=""), access_token())["data"]
-                    t = d.get("stops-trading-at") or d.get("expires-at")
-                    _last_trade[sym] = (datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(ET).date().isoformat()
-                                        if t else d.get("expiration-date"))
-                except Exception as x:  # (the others still go; this one again next time)
-                    err = x
-                    continue
-            out[sym] = _last_trade[sym]
+            try:
+                out[sym] = reminders.last_day(kind, sym)
+            except Exception as x:  # (the others still go; this one again next time)
+                err = x
         self.last_trade = out
         if err:
             raise err
 
     def date_text(self, sym, kind):
-        """The date column: a stock's next earnings report (earnings_date); a futures contract's
-        or option's last trading date, MM/DD, MM/DD/YYYY when a year or more ahead (or past:
-        an expired option kept in the list), "" when unknown."""
+        """The date column: a stock's next earnings report (earnings_date); a futures contract's or option's last trading date, MM/DD, MM/DD/YYYY when a year or more ahead (or past: an expired option kept in the list), "" when unknown."""
         if kind not in ("Future", "Equity Option", "Future Option"):
             return self.earnings_date(sym)
         d = self.last_trade.get(sym)
@@ -380,8 +319,7 @@ class Watchlist:
         return f"{d[5:7]}/{d[8:10]}" if d and d >= today else ""
 
     def earnings_mark(self, sym):
-        """True if the regular session now open (or else the next) is sym's last before its
-        earnings report."""
+        """True if the regular session now open (or else the next) is sym's last before its earnings report."""
         d, tod = self.earnings.get(sym, (None, None))
         return bool(d and self.cal and earnings_session(d, tod, self.cal, time.time() * 1000))
 
@@ -424,8 +362,7 @@ class Watchlist:
         self.run_edit(f"add {raw.upper()}", work)
 
     def delete(self, sym):
-        """sym off the shown list: gone from the rows at once; written to the account (re-read
-        first); a failure brings the row back (and the error shows)."""
+        """sym off the shown list: gone from the rows at once; written to the account (re-read first); a failure brings the row back (and the error shows)."""
         name, key = self.list, (self.list, sym)
         self.removed[key] = None
 
@@ -440,9 +377,7 @@ class Watchlist:
         self.run_edit(f"delete {sym}", work)
 
     def move(self, sym, gap):
-        """Move sym to gap (0: first ... n: last, in the shown order): shown at once, written
-        to the account (re-read first: sym goes before the symbol it now precedes here, so
-        edits made elsewhere are kept). A failure puts the old order back."""
+        """Move sym to gap (0: first ... n: last, in the shown order): shown at once, written to the account (re-read first: sym goes before the symbol it now precedes here, so edits made elsewhere are kept). A failure puts the old order back."""
         order = [e["symbol"] for e in self.current()]
         i = order.index(sym)
         if gap in (i, i + 1):
@@ -475,15 +410,12 @@ class Watchlist:
 
     # ---- press: click, or drag (over the list: reorder; onto a chart: the chart takes it) ----
     def press_row(self, e, sym, carried):
-        """A press on a row: released in place, a click; moved past ui.Carry.SLOP px, the row's
-        symbol (carried) follows the pointer: over the list a line shows where the row would go
-        and the drop moves it there; onto a chart, options or trade window, it takes the symbol."""
+        """A press on a row: released in place, a click; moved past ui.Carry.SLOP px, the row's symbol (carried) follows the pointer: over the list a line shows where the row would go and the drop moves it there; onto a chart, options or trade window, it takes the symbol."""
         self.carry.start(e, carried, lambda: self.select(sym))
         self.dragging = sym
 
     def drag_move(self, e, inside):
-        """While a row is carried: over the list, where it would go (the list scrolls at the
-        top / bottom edge); elsewhere, no line."""
+        """While a row is carried: over the list, where it would go (the list scrolls at the top / bottom edge); elsewhere, no line."""
         sym = self.dragging
         order = [x["symbol"] for x in self.current()]
         if not inside or sym not in order or any(b.startswith("move ") for b in self.busy):
@@ -701,8 +633,7 @@ class Watchlist:
             cv.create_line(0, ly, w, ly, fill=ui.HI, width=2)
 
     def select(self, sym):
-        """A row click: the watchlist's link group takes the symbol, and every ungrouped trade
-        window (none: nothing opens)."""
+        """A row click: the watchlist's link group takes the symbol, and every ungrouped trade window (none: nothing opens)."""
         def done(r):
             if not r.get("ok"):
                 self.flash(r.get("error", "failed"))
@@ -711,8 +642,7 @@ class Watchlist:
                       "trade": True, "free": True}, done)
 
     def drop(self, symbol, pid):
-        """A row dropped on a window (process pid): a chart, options or trade window there takes
-        the symbol, and its link group (session op drop)."""
+        """A row dropped on a window (process pid): a chart, options or trade window there takes the symbol, and its link group (session op drop)."""
         link.request({"op": "drop", "symbol": symbol, "pid": pid},
                      lambda r: r.get("ok") or self.flash(r.get("error", "failed")))
 

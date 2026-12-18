@@ -1,12 +1,7 @@
 """Runtime shared by widget processes: launch args, the link to the main session, window setup.
 
-A widget is launched by the main session as `python -m kurumi_trade.widgets.<kind> --id N
---state JSON`. It reports state changes (symbol, period, group, geometry) over the link, and
-applies "set" / "close" messages from the session. Windows snap to the screen grid (GridSnap);
-while the layout is locked ({"op": "lock"}, handled here) they can't be closed or resized and
-their link group can't be changed. Run without --id it is standalone
-(development only: the chart; the others get their data from the session, need_session()): its
-own temp dir, no link, its own dock icon.
+A widget is launched by the main session as `python -m kurumi_trade.widgets.<kind> --id N --state JSON`. It reports state changes (symbol, period, group, geometry) over the link, and applies "set" / "close" messages from the session. Windows snap to the screen grid (GridSnap); while the layout is locked ({"op": "lock"}, handled here) they can't be closed or resized and their link group can't be changed. Run without --id it is standalone
+(development only: the chart; the others get their data from the session, need_session()): its own temp dir, no link, its own dock icon.
 """
 import argparse
 import itertools
@@ -49,10 +44,7 @@ def need_session(wid):
 
 class Link:
     """Connection to the main session. Messages are queued for the Tk thread (poll()).
-    want: updates the session should push: "orders" -> {"op": "orders", "orders": [...]}, "account"
-    -> {"op": "account", "positions", "balances", "ok"}, "watchlists" -> {"op": "lists", "items",
-    "sent"}; quotes: want_quotes(). on_bars: gets the messages want_candles() asks for, on the
-    thread that reads them (a long history would hold the window up)."""
+    want: updates the session should push: "orders" -> {"op": "orders", "orders": [...]}, "account" -> {"op": "account", "positions", "balances", "ok"}, "watchlists" -> {"op": "lists", "items", "sent"}; quotes: want_quotes(). on_bars: gets the messages want_candles() asks for, on the thread that reads them (a long history would hold the window up)."""
 
     current = None  # this process's link (shared parts, e.g. the symbol box, report health on it)
 
@@ -74,8 +66,7 @@ class Link:
         api.ask = self.ask  # this window's requests to tastytrade: through the session
 
     def ask(self, method, path, body=None):
-        """A request to tastytrade through the session (api.request in a window): (data, when it was
-        read). Waits for it: call it off the Tk thread."""
+        """A request to tastytrade through the session (api.request in a window): (data, when it was read). Waits for it: call it off the Tk thread."""
         ref, box = next(self.refs), queue.Queue()
         self.asking[ref] = box
         self.send({"op": "fetch", "method": method, "path": path, "body": body, "ref": ref})
@@ -104,8 +95,7 @@ class Link:
             self.conn.send({**msg, "id": self.wid})
 
     def health(self, key, problem):
-        """Report a problem (text) under key, or None once it's gone. Sent only on change; the
-        session shows it in the controller once it has lasted a while (brief ones never show)."""
+        """Report a problem (text) under key, or None once it's gone. Sent only on change; the session shows it in the controller once it has lasted a while (brief ones never show)."""
         if self.problems.get(key) == problem:
             return
         if problem is None:
@@ -118,16 +108,13 @@ class Link:
         self.send({"op": "state", "state": state})
 
     def want_quotes(self, by_kind):
-        """The symbols this window shows now, {orders.QUOTE_KIND value: [symbols]} (a window quotes
-        through the session, never itself): {"op": "quotes", "items": {symbol: quote or None}}
-        comes every second with all of them, and nothing while they can't be read."""
+        """The symbols this window shows now, {orders.QUOTE_KIND value: [symbols]} (a window quotes through the session, never itself): {"op": "quotes", "items": {symbol: quote or None}} comes every second with all of them, and nothing while they can't be read."""
         if by_kind != self.quoted:
             self.quoted = by_kind
             self.send({"op": "quotes", "want": by_kind})
 
     def want_candles(self, series):
-        """The bars this window shows now, [(symbol, bar size)]: on_bars gets them, and then every
-        change (candles.py: "bars" and "feed" messages)."""
+        """The bars this window shows now, [(symbol, bar size)]: on_bars gets them, and then every change (candles.py: "bars" and "feed" messages)."""
         series = sorted(series)
         if series == self.series:
             return
@@ -141,8 +128,7 @@ class Link:
         self.own.want(self, series, self.on_bars)
 
     def request(self, msg, callback):
-        """Send a request (e.g. {"op": "order", ...}); callback(reply) runs on the Tk thread
-        from poll() when the session answers."""
+        """Send a request (e.g. {"op": "order", ...}); callback(reply) runs on the Tk thread from poll() when the session answers."""
         if not self.conn:
             callback({"ok": False, "error": "no session (standalone)"})
             return
@@ -169,8 +155,7 @@ class Link:
 
 def until_answered(work, wanted=lambda: True, key=None, what=""):
     """work()'s result. While tastytrade doesn't answer, it is tried again every PACE s (only what
-    may be asked again by now is sent: api.Reads) for as long as wanted(); None once it isn't.
-    Other errors (a "no") are raised. key, what: the board's line meanwhile, once it is LATE s late."""
+    may be asked again by now is sent: api.Reads) for as long as wanted(); None once it isn't. Other errors (a "no") are raised. key, what: the board's line meanwhile, once it is LATE s late."""
     link, t0 = Link.current, time.time()
     try:
         while wanted():
@@ -188,9 +173,7 @@ def until_answered(work, wanted=lambda: True, key=None, what=""):
 
 
 def setup_window(root, link, geometry=None, cells=None):
-    """Hide the dock icon (session mode), restore geometry (none saved: cells = (cols, rows) grid
-    cells, the widget's default size), report moves/resizes, and bring all the session's
-    windows forward when this one is activated."""
+    """Hide the dock icon (session mode), restore geometry (none saved: cells = (cols, rows) grid cells, the widget's default size), report moves/resizes, and bring all the session's windows forward when this one is activated."""
     if link.conn:
         hide_dock_icon()
         root.bind("<Activate>", lambda e: e.widget is root and root.after_idle(
@@ -228,10 +211,7 @@ def setup_window(root, link, geometry=None, cells=None):
     beat()
     root.after(50, lambda: (root.lift(), root.focus_force()))
     if FRONT:  # opened by the user (adder, a click): over the controller and every other window
-        # A window an inactive process shows opens behind the active app's (the controller), and
-        # ordering it in front can come before macOS has shown it; activation (handed over by
-        # the session) gives it focus but doesn't reorder it on macOS 14. So: in front once
-        # shown, again when the activation arrives, and the session puts the controller below it.
+        # A window an inactive process shows opens behind the active app's (the controller), and ordering it in front can come before macOS has shown it; activation (handed over by the session) gives it focus but doesn't reorder it on macOS 14. So: in front once shown, again when the activation arrives, and the session puts the controller below it.
         pending = [True]
 
         def on_activate(e):
@@ -242,10 +222,7 @@ def setup_window(root, link, geometry=None, cells=None):
         root.after(3000, lambda: pending.__setitem__(0, False))  # only the first activation
 
         def settle(n, left):
-            # Something may still order other session windows over it (seen on macOS 14, cause
-            # not pinned down): while it is the focused window, put it in front again; at the end,
-            # every other session window goes directly below it (raise-together). Stops as soon
-            # as the user focuses another window.
+            # Something may still order other session windows over it (seen on macOS 14, cause not pinned down): while it is the focused window, put it in front again; at the end, every other session window goes directly below it (raise-together). Stops as soon as the user focuses another window.
             if key_window_number() != n:
                 return
             order_front()

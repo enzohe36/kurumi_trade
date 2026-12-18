@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from kurumi_trade import orders
+from kurumi_trade import orders, reminders
 from kurumi_trade.widgets import watchlist as W
 
 
@@ -131,6 +131,7 @@ def test_futures_and_options_show_their_last_trading_date(monkeypatch):
     monkeypatch.setattr(W, "futures_contracts", lambda codes, tok: {"ES": [
         {"symbol": "/ESZ6", "last-trade-date": "2026-12-18"}, {"symbol": "/ESZ8", "last-trade-date": "2028-12-15"}]})
     monkeypatch.setattr(W, "access_token", lambda: "t")
+    monkeypatch.setattr(reminders, "access_token", lambda: "t")
     calls = []
 
     def request(method, path, tok):
@@ -138,8 +139,8 @@ def test_futures_and_options_show_their_last_trading_date(monkeypatch):
         if "SPX%20" in path:  # AM-settled: stops the day before its 12/18 expiration (20:15 UTC on 12/17 is ET 15:15)
             return {"data": {"expiration-date": "2026-12-18", "stops-trading-at": "2026-12-17T21:15:00.000+00:00"}}
         raise OSError("down")
-    monkeypatch.setattr(W, "request", request)
-    monkeypatch.setattr(W, "_last_trade", {})
+    monkeypatch.setattr(reminders, "request", request)
+    monkeypatch.setattr(reminders, "_last_day", {})
     w = W.Watchlist.__new__(W.Watchlist)
     w.fronts = {"/ES": orders.Instrument("Future", "/ESZ6", Decimal("0.25"))}
     w.earnings = {}

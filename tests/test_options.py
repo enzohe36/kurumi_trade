@@ -19,8 +19,7 @@ def test_option_tick_tiers():
 
 
 def test_option_sessions_follow_tastytrade(monkeypatch):
-    """Sessions come from the underlying's rules: SPX options overnight; SOFI's none listed:
-    regular; stocks: overnight only where permitted."""
+    """Sessions come from the underlying's rules: SPX options overnight; SOFI's none listed: regular; stocks: overnight only where permitted."""
     data = {"SPX": {"aggregated-trading-sessions": [
                 {"identifier": "Overnight", "eligibility-rules": [{"instrument-types": ["Equity Option"]}]},
                 {"identifier": "Regular", "eligibility-rules": [{"instrument-types": ["Equity Option"]}]}]},
@@ -46,9 +45,7 @@ def test_option_sessions_follow_tastytrade(monkeypatch):
 
 
 def test_the_session_now_follows_tastytrades_times(monkeypatch):
-    """session_at: stocks by tastytrade's equity market times (extended from 07:00 (tastytrade's pre-market; the API says 08:15), regular 09:30-16:00,
-    extended to 20:00) and overnight 20:00-04:00 before a session where permitted; options by the
-    underlying's session times (regular first); futures always regular; none: None."""
+    """session_at: stocks by tastytrade's equity market times (extended from 07:00 (tastytrade's pre-market; the API says 08:15), regular 09:30-16:00, extended to 20:00) and overnight 20:00-04:00 before a session where permitted; options by the underlying's session times (regular first); futures always regular; none: None."""
     from kurumi_trade.market import NY
 
     def at(day, h, m):
@@ -200,3 +197,46 @@ def test_spot_index_overnight_uses_implied_or_dims():
     assert w.spot(e) == (D("7253.2"), "old")
     e2 = dict(e, underlying="SPY", underlying_type="Equity")
     assert w.spot(e2) == (None, "own")  # (no SPY quote) stocks: always their own
+
+
+class _Rec:
+    """Records calls: a stand-in for the link, the symbol box, the window, the canvas, the dropdown."""
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.calls.append((name, a, k)) or (100 if name.startswith("winfo") else None)
+
+
+def _window(monkeypatch):
+    w = O.Options.__new__(O.Options)
+    w.box, w.root, w.cv, w.dd = _Rec(), _Rec(), _Rec(), _Rec()
+    w.font, w.rh, w.exp, w.selected, w.owners = None, 20, None, None, {}
+    monkeypatch.setattr(O, "link", _Rec(), raising=False)
+    monkeypatch.setattr(w, "set_exp", lambda key: setattr(w, "exp", key))
+    return w
+
+
+def _reported(w):
+    return [k for n, a, k in O.link.calls if n == "report"]
+
+
+def test_a_contract_from_the_group_stays_that_contract(monkeypatch):
+    w = _window(monkeypatch)
+    ch = {"underlying": "/MCL", "kind": "Future Option", "hidden": 0,
+          "expirations": [{"date": "2099-01-15", "root": "MCO", "stops": None, "strikes": []}]}
+    w.show_chain("/MCLF7", ch)
+    assert w.symbol == "/MCL"  # the chain of the product
+    assert _reported(w)[-1]["symbol"] == "/MCLF7"  # not /MCL: that would switch the group to the front contract
+
+
+def test_a_symbol_without_options_empties_the_chain(monkeypatch):
+    w = _window(monkeypatch)
+    w.chain, w.symbol, w.quotes, w.selected = {"expirations": []}, "SPY", {"SPY": {}}, ".SPY261218C600"
+    w.show_none("/MBT")
+    assert (w.chain, w.symbol, w.selected, w.quotes) == (None, "/MBT", None, {})
+    assert _reported(w)[-1] == {"symbol": "/MBT"}
+    w.draw()
+    texts = [k.get("text") for n, a, k in w.cv.calls if n == "create_text"]
+    assert texts == ["no options"]
+    assert ("want_quotes", ({},), {}) in O.link.calls  # the old chain's quotes no longer asked for

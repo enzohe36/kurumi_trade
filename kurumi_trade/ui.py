@@ -29,8 +29,7 @@ def clip(text, width):
 
 
 def fit(natural, mins, avail):
-    """Column widths (chars) within avail: the full widths if they fit, else all scaled by one
-    factor, except that none goes below its minimum (min(natural, mins[i]))."""
+    """Column widths (chars) within avail: the full widths if they fit, else all scaled by one factor, except that none goes below its minimum (min(natural, mins[i]))."""
     mins = [min(n, m) for n, m in zip(natural, mins)]
     if sum(natural) <= avail:
         return list(natural)
@@ -51,9 +50,7 @@ def fit(natural, mins, avail):
     return w
 
 
-# table columns (ui.columns): from their least widths (a window at its least width, the default),
-# a char at a time per level, in this order, cycling: every gap between columns, every price
-# column, the symbol column, every other column; each up to its max
+# table columns (ui.columns): from their least widths (a window at its least width, the default), a char at a time per level, in this order, cycling: every gap between columns, every price column, the symbol column, every other column; each up to its max
 GAP_MAX = 3      # chars between columns (the gap before a table's x included)
 PRICE_MAX = 10   # a price column (avg, mark, p/l, last, bid, ask, strike, price)
 SYMBOL_MAX = 18  # the symbol column: an equity option's short form up to .GOOGL261209C282.5
@@ -66,12 +63,7 @@ def column_max(kind, other_max=None):
 
 
 def columns(start, kinds, maxes, avail, gaps, mins=None):
-    """(widths, gap): table column widths (chars) and the chars between columns, in avail
-    chars for the columns and their gaps (gaps of them). From start (gap 1), a char per level
-    (COLUMN_LEVELS: all gaps, all price columns, the symbol, all others; columns at their max
-    left out, a level with none left skipped), cycling. A level that doesn't fit in full stops
-    it: what's left is left over, at the right of the table. Narrower than start: the columns
-    shrink toward mins (fit), gap 1."""
+    """(widths, gap): table column widths (chars) and the chars between columns, in avail chars for the columns and their gaps (gaps of them). From start (gap 1), a char per level (COLUMN_LEVELS: all gaps, all price columns, the symbol, all others; columns at their max left out, a level with none left skipped), cycling. A level that doesn't fit in full stops it: what's left is left over, at the right of the table. Narrower than start: the columns shrink toward mins (fit), gap 1."""
     w, gap = list(start), 1
     extra = avail - sum(w) - gaps * gap
     if extra < 0:
@@ -100,12 +92,7 @@ def columns(start, kinds, maxes, avail, gaps, mins=None):
 
 
 def clickable_row(cv, tag, rect, key, owner, on_click, bg=None, carry=None):
-    """Make canvas row `tag` (its background rectangle `rect`) behave like a TextButton: while
-    the pointer is on it, a HOVER background and normal text (FG) brightened to HI (colored
-    text keeps its color); nothing stays highlighted after a click. owner.hover keeps the hovered
-    row's key so a redraw under the pointer keeps the highlight. bg: the background when not
-    hovered (default BG). carry: (Carry, symbol): the row can be dragged onto a chart, and the
-    click acts on release."""
+    """Make canvas row `tag` (its background rectangle `rect`) behave like a TextButton: while the pointer is on it, a HOVER background and normal text (FG) brightened to HI (colored text keeps its color); nothing stays highlighted after a click. owner.hover keeps the hovered row's key so a redraw under the pointer keeps the highlight. bg: the background when not hovered (default BG). carry: (Carry, symbol): the row can be dragged onto a chart, and the click acts on release."""
     bg = bg or BG
     texts = {i: cv.itemcget(i, "fill") for i in cv.find_withtag(tag) if i != rect}
 
@@ -131,14 +118,8 @@ def clickable_row(cv, tag, rect, key, owner, on_click, bg=None, carry=None):
 
 
 class Carry:
-    """Drag a row onto a window that takes symbols (chart, options, trade), from the watchlist,
-    portfolio or options. Press a row (start), move
-    past SLOP px and the row's symbol, highlighted as selected text, follows the pointer;
-    released over another process's window, on_drop(symbol, pid) (the session gives it to that
-    process's widget, if it takes symbols, and its link group). Released without moving: the row's click. Over its own
-    canvas: on_move(e, inside) on every move while carried (the watchlist shows where the row
-    would go), and released there, on_inside(e) (it reorders); without it, nothing. Released
-    over no window: nothing."""
+    """Drag a row onto a window that takes symbols (chart, options, trade), from the watchlist, portfolio or options. Press a row (start), move
+    past SLOP px and the row's symbol, highlighted as selected text, follows the pointer; released over another process's window, on_drop(symbol, pid) (the session gives it to that process's widget, if it takes symbols, and its link group). Released without moving: the row's click. Over its own canvas: on_move(e, inside) on every move while carried (the watchlist shows where the row would go), and released there, on_inside(e) (it reorders); without it, nothing. Released over no window: nothing."""
     SLOP = 4
 
     def __init__(self, cv, font, on_drop, on_move=None, on_inside=None):
@@ -216,9 +197,7 @@ def pick_font(size=12):
 
 
 class TextButton(tk.Label):
-    """Flat terminal-style button. Selected (a persistent state: the chart's bar size, lock):
-    highlighted gray as selected text (SEL_BG, as the options spot button), lighter under the
-    pointer (SEL_HOVER); dim when disabled."""
+    """Flat terminal-style button. Selected (a persistent state: the chart's bar size, lock): highlighted gray as selected text (SEL_BG, as the options spot button), lighter under the pointer (SEL_HOVER); dim when disabled."""
 
     def __init__(self, parent, text, command, font, fg=FG):
         super().__init__(parent, text=f" {text} ", font=font, bg=BG, fg=fg, padx=4, pady=2)
@@ -241,8 +220,7 @@ class TextButton(tk.Label):
 
 
 def cluster_width(cw, chars, gap, space):
-    """Width (px) of each button of a cluster (one width, texts centered, buttons gap px apart)
-    whose closest neighboring texts are space px apart; chars: each button's text length."""
+    """Width (px) of each button of a cluster (one width, texts centered, buttons gap px apart) whose closest neighboring texts are space px apart; chars: each button's text length."""
     if len(chars) < 2:
         return max(chars, default=0) * cw
     return max(max(chars) * cw, math.ceil(max((a + b) / 2 for a, b in zip(chars, chars[1:])) * cw + space - gap))
@@ -251,24 +229,15 @@ def cluster_width(cw, chars, gap, space):
 
 
 class ButtonRow(tk.Frame):
-    """The buttons of a top row, at its right, in clusters (e.g. the chart's bar sizes | trade |
-    zoom). Spacing is measured between the displayed texts of neighboring buttons:
-    - within a cluster, the closest pair of texts is 2 chars apart; the button that pair needs
-      widest sets the width of every button of the cluster (texts centered), so other pairs end
-      up further apart;
+    """The buttons of a top row, at its right, in clusters (e.g. the chart's bar sizes | trade | zoom). Spacing is measured between the displayed texts of neighboring buttons:
+    - within a cluster, the closest pair of texts is 2 chars apart; the button that pair needs widest sets the width of every button of the cluster (texts centered), so other pairs end up further apart;
     - between clusters, the closest texts are 3 chars apart;
     - cramped (the row doesn't fit so): both 1 char less, 1 and 2 (SPACE: wanted, cramped);
-    - a button is text in a box: its text centered, at least PAD_MIN from its outline each side,
-      so at the window's edge (outline BOX_INSET in) its text is at least TEXT_INSET in, as a
-      table's edge column.
-    Below that, buttons with a least width (shrink) cut their text with "…". Pack it side="right"
-    in the bar, after the left-hand items; call fit(room) with the width it may take; least is
-    the narrowest it gets. clusters: [[(text, command, shrink or None), ...], ...];
-    .buttons: text -> TextButton."""
+    - a button is text in a box: its text centered, at least PAD_MIN from its outline each side, so at the window's edge (outline BOX_INSET in) its text is at least TEXT_INSET in, as a table's edge column.
+    Below that, buttons with a least width (shrink) cut their text with "…". Pack it side="right" in the bar, after the left-hand items; call fit(room) with the width it may take; least is the narrowest it gets. clusters: [[(text, command, shrink or None), ...], ...]; .buttons: text -> TextButton."""
     GAP = 1            # px between the buttons of a cluster
     SPACE = (2, 1)     # chars between the closest texts in a cluster: wanted, cramped
-    BETWEEN = 3        # chars between the closest texts of neighboring clusters (cramped: 1 less,
-                       # as within them: always SPACE + 1)
+    BETWEEN = 3        # chars between the closest texts of neighboring clusters (cramped: 1 less, as within them: always SPACE + 1)
     SOLO_PAD = 0.5     # chars of padding each side of a button alone in its cluster
     PAD_MIN = TEXT_INSET - BOX_INSET  # px of padding each side of every button's text, at least
 
@@ -293,9 +262,7 @@ class ButtonRow(tk.Frame):
         return [b for row in self.clusters for b in row]
 
     def layout(self, space, chars):
-        """(total width, [(pad, width chars) per cluster], [gap px before each cluster]) with the
-        closest texts in a cluster `space` px apart (between clusters: 1 char more) and texts
-        `chars` (per button) long."""
+        """(total width, [(pad, width chars) per cluster], [gap px before each cluster]) with the closest texts in a cluster `space` px apart (between clusters: 1 char more) and texts `chars` (per button) long."""
         cw, it = self.cw, iter(chars)
         sizes, ends = [], []
         for row in self.clusters:
@@ -323,8 +290,7 @@ class ButtonRow(tk.Frame):
         return space
 
     def fit(self, room, box=False):
-        """Lay the buttons out in room px. box: room starts at a box's right edge, and the first
-        button's outline keeps the box gap from it (as within a cluster: 2 chars, cramped 1)."""
+        """Lay the buttons out in room px. box: room starts at a box's right edge, and the first button's outline keeps the box gap from it (as within a cluster: 2 chars, cramped 1)."""
         bs = self.all()
         full = [len(b.label) for b in bs]
         chars = full
@@ -354,8 +320,7 @@ class ButtonRow(tk.Frame):
 
 
 def show_text(label, on, before=None):
-    """A top-row status text (e.g. "stale" in red): left-aligned after the row's other text
-    (text goes left, buttons right), or taken away."""
+    """A top-row status text (e.g. "stale" in red): left-aligned after the row's other text (text goes left, buttons right), or taken away."""
     if on and not label.winfo_ismapped():
         label.pack(side="left", before=before)
     elif not on and label.winfo_ismapped():
@@ -363,9 +328,7 @@ def show_text(label, on, before=None):
 
 
 class FillButton(tk.Frame):
-    """A filled button (as a selected toolbar button): text in the background color, centered,
-    on `color`; a lighter fill under the pointer, a dim one when disabled. sub: a second line
-    under the text (set_sub; dim: its text faded into the fill)."""
+    """A filled button (as a selected toolbar button): text in the background color, centered, on `color`; a lighter fill under the pointer, a dim one when disabled. sub: a second line under the text (set_sub; dim: its text faded into the fill)."""
 
     def __init__(self, parent, text, command, font, color, sub=False):
         super().__init__(parent, bg=color)
@@ -414,9 +377,7 @@ class FillButton(tk.Frame):
 
 
 class Entry(tk.Entry):
-    """Text box in the shared style: the active border (BOX_ON) whenever it can be changed,
-    dim (BOX_OFF) when disabled, and one character of space before the text. The border
-    is a frame around the entry (self.box); pack / grid / place position that frame."""
+    """Text box in the shared style: the active border (BOX_ON) whenever it can be changed, dim (BOX_OFF) when disabled, and one character of space before the text. The border is a frame around the entry (self.box); pack / grid / place position that frame."""
 
     def __init__(self, parent, font, width, var=None):
         self.box = tk.Frame(parent, bg=BG, highlightthickness=1, highlightbackground=BOX_ON,
@@ -445,8 +406,7 @@ class Entry(tk.Entry):
             self.focus_set()
 
     def set_hint(self, text):
-        """A dim placeholder (e.g. "symbol") over the box while it is empty and not focused;
-        not part of the text (get() stays "")."""
+        """A dim placeholder (e.g. "symbol") over the box while it is empty and not focused; not part of the text (get() stays "")."""
         self.hint_l = tk.Label(self.box, text=text, font=self["font"], bg=BG, fg=DIM, padx=0, pady=0)
         self.hint_l.bind("<Button-1>", lambda e: self.click())
         self.var.trace_add("write", lambda *a: self.show_hint())
@@ -455,8 +415,7 @@ class Entry(tk.Entry):
         self.show_hint()
 
     def hint(self, text):
-        """Set (or change) the dim placeholder: a demo value, live ones included (the trade
-        window's mid); "" for none."""
+        """Set (or change) the dim placeholder: a demo value, live ones included (the trade window's mid); "" for none."""
         if self.hint_l is None:
             self.set_hint(text)
         elif self.hint_l.cget("text") != text:
@@ -495,12 +454,7 @@ def set_enabled(e, on):
 
 
 def scroll_rows(pos, rh, content, view, shown=0):
-    """Vertical scrolling of every list of rows (DropList, orders, portfolio, watchlist,
-    options): pos is where the fingers have scrolled to (points, SCROLL_PT per unit of delta;
-    zero deltas change nothing), clamped to the list so nothing banks up past an end. The list
-    is drawn in whole rows (the last row in full at the bottom), and the drawn offset (shown)
-    only moves once pos is a full row away from it: a trackpad's bounce at an end (a unit is
-    10 pt, over half a row) flipped a row back and forth. Returns (pos, the offset to draw at)."""
+    """Vertical scrolling of every list of rows (DropList, orders, portfolio, watchlist, options): pos is where the fingers have scrolled to (points, SCROLL_PT per unit of delta; zero deltas change nothing), clamped to the list so nothing banks up past an end. The list is drawn in whole rows (the last row in full at the bottom), and the drawn offset (shown) only moves once pos is a full row away from it: a trackpad's bounce at an end (a unit is 10 pt, over half a row) flipped a row back and forth. Returns (pos, the offset to draw at)."""
     if not rh:
         return 0.0, 0
     last = math.ceil((content - view) / rh) * rh if content > view else 0
@@ -512,16 +466,7 @@ def scroll_rows(pos, rh, content, view, shown=0):
 
 
 class DropList(tk.Frame):
-    """Dropdown list of text rows (search suggestions, widget kinds): left-aligned, the
-    selected row looks like terminal-selected text. on_pick(k) when row k is clicked; the
-    owner places / packs the frame and moves the selection with move(). limit(n): only n rows
-    show at a time (a list taller than the window); the trackpad scrolls them. Scrolling only
-    changes the text of the n row labels shown (no repacking: that flickered). The scroll
-    position is in points, following the fingers as the orders / portfolio lists
-    (SCROLL_PT per unit of delta), clamped to the list (nothing banks up past an end); the rows
-    shown are it rounded to whole rows. Zero deltas (slow trackpad movement) do nothing: once
-    read as "down", they alternated with "up" at the bottom and the list flickered. Open it
-    with drop_list() (every dropdown does)."""
+    """Dropdown list of text rows (search suggestions, widget kinds): left-aligned, the selected row looks like terminal-selected text. on_pick(k) when row k is clicked; the owner places / packs the frame and moves the selection with move(). limit(n): only n rows show at a time (a list taller than the window); the trackpad scrolls them. Scrolling only changes the text of the n row labels shown (no repacking: that flickered). The scroll position is in points, following the fingers as the orders / portfolio lists (SCROLL_PT per unit of delta), clamped to the list (nothing banks up past an end); the rows shown are it rounded to whole rows. Zero deltas (slow trackpad movement) do nothing: once read as "down", they alternated with "up" at the bottom and the list flickered. Open it with drop_list() (every dropdown does)."""
     SCROLL_PT = 10.0  # points per unit of scroll delta (as the chart and the other lists)
 
     def __init__(self, parent, font, on_pick):
@@ -611,8 +556,7 @@ class DropList(tk.Frame):
         return "break"
 
     def on_leave(self, e):
-        """The pointer left a row: once it is off the whole list, no row is selected (none stays
-        highlighted); the arrow keys select again. Enter then acts as with no list (sel None)."""
+        """The pointer left a row: once it is off the whole list, no row is selected (none stays highlighted); the arrow keys select again. Enter then acts as with no list (sel None)."""
         self.after_idle(self._check_leave)
 
     def _check_leave(self):
@@ -630,8 +574,7 @@ _open_lists = {}  # toplevel -> [(list, anchor, on_outside)]: the dropdown lists
 
 
 def _click_outside(top, e):
-    """A click in the window: every open list whose own box (anchor) and rows it isn't on
-    closes, nothing picked (on_outside)."""
+    """A click in the window: every open list whose own box (anchor) and rows it isn't on closes, nothing picked (on_outside)."""
     w = str(e.widget)
     for m, anchor, on_outside in list(_open_lists.get(top, [])):
         if not (w.startswith(str(m)) or w.startswith(str(anchor))) and m.winfo_exists():
@@ -642,11 +585,7 @@ _notes = {}  # toplevel -> the drop_note shown in it (one at a time)
 
 
 def drop_note(anchor, font, text, over=False):
-    """A failed action's message (red), dropped like a dropdown list just below anchor (the
-    control used: a symbol box, a top bar), or over its top (over=True: a list's own area). It
-    reaches from the anchor's left edge to the window's right margin and wraps, so nothing is
-    cut. It stays until the next click or key in the window (it never times out unread); a new
-    note replaces it. Returns it (a frame; .close())."""
+    """A failed action's message (red), dropped like a dropdown list just below anchor (the control used: a symbol box, a top bar), or over its top (over=True: a list's own area). It reaches from the anchor's left edge to the window's right margin and wraps, so nothing is cut. It stays until the next click or key in the window (it never times out unread); a new note replaces it. Returns it (a frame; .close())."""
     top = anchor.winfo_toplevel()
     old = _notes.pop(top, None)
     if old is not None and old.winfo_exists():
@@ -701,14 +640,9 @@ def _track(top, m, anchor, on_outside):
 
 
 def drop_list(anchor, font, texts, on_pick, sel=None, width=None, x=None, on_outside=None, off=()):
-    """The one dropdown of the app (ui.Dropdown's, also the symbol search and the controller's
-    widget list): a new DropList of texts under anchor, or above it when there is more room
-    there; cut to the room (the trackpad scrolls the rest) and kept inside the window (Tk on
-    macOS doesn't draw a placed child that sticks out). sel: the row selected at first. width:
-    at least this wide (default: the anchor's); x: its left edge (default: the anchor's).
+    """The one dropdown of the app (ui.Dropdown's, also the symbol search and the controller's widget list): a new DropList of texts under anchor, or above it when there is more room there; cut to the room (the trackpad scrolls the rest) and kept inside the window (Tk on macOS doesn't draw a placed child that sticks out). sel: the row selected at first. width: at least this wide (default: the anchor's); x: its left edge (default: the anchor's).
     on_outside(): a click in the window outside the list and its box: close it, picking nothing
-    (every dropdown passes it). Returns it placed; the caller destroys it when it closes (a list
-    is never re-filled)."""
+    (every dropdown passes it). Returns it placed; the caller destroys it when it closes (a list is never re-filled)."""
     top = anchor.winfo_toplevel()
     m = DropList(top, font, on_pick)
     m.off = set(off)  # rows that can't be picked (dim)
@@ -736,9 +670,7 @@ def drop_list(anchor, font, texts, on_pick, sel=None, width=None, x=None, on_out
 
 
 class DropArrow(tk.Label):
-    """The arrow of every box with a dropdown list (ui.Dropdown, the controller's add box): ▾
-    while the list is closed, ▴ while it is open (set_open, from the box's own open / close);
-    a click toggles the list (toggle())."""
+    """The arrow of every box with a dropdown list (ui.Dropdown, the controller's add box): ▾ while the list is closed, ▴ while it is open (set_open, from the box's own open / close); a click toggles the list (toggle())."""
 
     def __init__(self, parent, font, toggle):
         super().__init__(parent, text="▾", font=font, bg=BG, fg=FG, padx=0, pady=0)
@@ -751,8 +683,7 @@ class DropArrow(tk.Label):
 
 
 class Dropdown(tk.Frame):
-    """Value box like Entry (same border and text inset) that opens a DropList of its choices
-    under it, or above it when the window has no room below. choices: [(value, label)];
+    """Value box like Entry (same border and text inset) that opens a DropList of its choices under it, or above it when the window has no room below. choices: [(value, label)];
     command(value) runs when the user picks a different value. hint: dim text while there is no
     value (e.g. "watchlist"), as Entry.set_hint."""
 
@@ -782,8 +713,7 @@ class Dropdown(tk.Frame):
         self.fit_text()
 
     def set_demo(self, on):
-        """Show the value dim, as a hint (e.g. trade's session auto before the symbol's sessions
-        are known); it is still the value."""
+        """Show the value dim, as a hint (e.g. trade's session auto before the symbol's sessions are known); it is still the value."""
         if self.demo != on:
             self.demo = on
             self.fit_text()
@@ -840,9 +770,7 @@ class Dropdown(tk.Frame):
 
 
 class GroupButton(tk.Label):
-    """Link-group chip: hollow when unlinked, filled in the group color. Clicking it opens a
-    dropdown of the groups; command(group) is called with the choice (None = unlinked).
-    While the layout is locked (GroupButton.locked, set by the widget's Link) it can't be changed."""
+    """Link-group chip: hollow when unlinked, filled in the group color. Clicking it opens a dropdown of the groups; command(group) is called with the choice (None = unlinked). While the layout is locked (GroupButton.locked, set by the widget's Link) it can't be changed."""
     locked = False
 
     def __init__(self, parent, group, command, font):
@@ -856,6 +784,13 @@ class GroupButton(tk.Label):
         top.bind("<Button-1>", self._click_outside, add="+")
         top.bind("<Escape>", lambda e: self.close_menu(), add="+")
         self.set(group)
+        # every top row has the chip: it makes the row a box's height (top_row_px), boxes or not (the portfolio's: the chip and a label), with packing space above and below it (no width)
+        extra = max(0, top_row_px(parent, font) - self.winfo_reqheight())  # (a label's requested height is known once made: no layout pass)
+        self.fill_y = (extra // 2, extra - extra // 2)
+
+    def pack(self, **kw):
+        kw.setdefault("pady", self.fill_y)
+        super().pack(**kw)
 
     def set(self, group):
         self.group = group if group in GROUP_COLORS else None
@@ -929,16 +864,13 @@ def _windows():
 
 
 def hide_dock_icon():
-    """Make this Tk process an accessory app (windows, but no dock icon / menu bar), so only
-    the main session shows in the dock. Call after tk.Tk()."""
+    """Make this Tk process an accessory app (windows, but no dock icon / menu bar), so only the main session shows in the dock. Call after tk.Tk()."""
     if sys.platform == "darwin":
         _call(_app(), "setActivationPolicy:", ctypes.c_bool, ctypes.c_long(1))  # Accessory
 
 
 def disable_resize():
-    """Take away the resize handle of this process's windows. Tk's resizable(False, False)
-    leaves the macOS window resizable by dragging; this clears NSWindowStyleMaskResizable. The
-    program can still change the size (e.g. content growing). Call once the window is shown."""
+    """Take away the resize handle of this process's windows. Tk's resizable(False, False) leaves the macOS window resizable by dragging; this clears NSWindowStyleMaskResizable. The program can still change the size (e.g. content growing). Call once the window is shown."""
     if sys.platform != "darwin":
         return
     for w in _windows():
@@ -976,8 +908,7 @@ def _load_cg():
 
 
 def window_pid_at(x, y):
-    """Process id of the frontmost window (any app's) at screen point (x, y), in Tk coordinates
-    (top left of the main screen); None if there is none or it can't be told."""
+    """Process id of the frontmost window (any app's) at screen point (x, y), in Tk coordinates (top left of the main screen); None if there is none or it can't be told."""
     if sys.platform != "darwin":
         return None
     _msg(ctypes.c_void_p)
@@ -1005,8 +936,7 @@ def window_pid_at(x, y):
 
 
 def window_stack():
-    """On-screen app windows (normal level), front to back: [(pid, window number)]; None if it
-    can't be told (not macOS)."""
+    """On-screen app windows (normal level), front to back: [(pid, window number)]; None if it can't be told (not macOS)."""
     if sys.platform != "darwin":
         return None
     if _cg is None:
@@ -1033,8 +963,7 @@ def window_stack():
 
 
 def screen_area(root):
-    """Usable part of the main screen (below the menu bar, beside the dock) in Tk coordinates:
-    (left, top, width, height)."""
+    """Usable part of the main screen (below the menu bar, beside the dock) in Tk coordinates: (left, top, width, height)."""
     if sys.platform == "darwin":
         _msg(ctypes.c_void_p)
         scr = _call(_objc.objc_getClass(b"NSScreen"), "mainScreen")
@@ -1047,20 +976,54 @@ TITLE_BAR = 28  # points: the macOS title bar (the grid counts whole windows, ti
 
 
 def cells_size(root, cols, rows):
-    """(width, height) of a window cols x rows grid cells big, title bar included (Tk's height
-    excludes it)."""
+    """(width, height) of a window cols x rows grid cells big, title bar included (Tk's height excludes it)."""
     _, _, sw, sh = screen_area(root)
     return math.ceil(cols * sw / GRID_CELLS), math.floor(rows * sh / GRID_CELLS) - TITLE_BAR
 
 
 def min_width(root, cols):
-    """The least width of a window whose default is cols grid cells wide: that width (rounded
-    down, so a window snapped to cols cells is never below it)."""
+    """The least width of a window whose default is cols grid cells wide: that width (rounded down, so a window snapped to cols cells is never below it)."""
     _, _, sw, _ = screen_area(root)
     return math.floor(cols * sw / GRID_CELLS)
 
 
 MIN_ROWS = 4  # the least height of most windows, in grid cells (not the chart's or trade's)
+MSG_ROWS = 3  # a message section's least height in lines (controller board, trade status, portfolio reminders), and a scrollable main section's beside one
+
+
+_top_px = {}  # font -> top_row_px
+
+
+TOP_IPADY = 3  # every top-row box is packed ipady=3
+
+
+def top_row_px(parent, font):
+    """A top row's height: a box's (an Entry, its border, packed ipady=TOP_IPADY, as every symbol box), measured once per font. Without a layout pass (no update_idletasks: that would lay out the window being built early, before its <Configure> handlers are bound; the chart's top row then never fitted): an entry's requested height is known once it is made."""
+    key = str(font)
+    if key not in _top_px:
+        fr = tk.Frame(parent)
+        e = Entry(fr, font, 1)
+        _top_px[key] = e.winfo_reqheight() + 2 * int(e.box["highlightthickness"]) + 2 * TOP_IPADY
+        fr.destroy()
+    return _top_px[key]
+
+
+def on_width(widget, fn):
+    """fn(width) whenever widget's width may have changed (<Configure>), and once after the window is built: a layout pass forced while building (a measurement's update_idletasks) can give a widget its final size before the binding is made, and then no <Configure> comes until the user resizes (the chart's buttons stayed unfitted). Before the first layout (width 1) the first call waits for the <Configure> that comes with it."""
+    widget.bind("<Configure>", lambda e: fn(e.width), add="+")
+    widget.after_idle(lambda: widget.winfo_width() > 1 and fn(widget.winfo_width()))
+
+
+def least_height(root, px):
+    """A window's least (Tk) height for content px tall: rounded to the nearest whole grid cells (title bar included), not up, so a window at its least is the content's height within half a cell. The sections fill it from the top; what rounding down takes comes off the bottommost scrollable one (MSG_ROWS rows less a few px)."""
+    _, _, _, sh = screen_area(root)
+    return min_height(root, max(1, round((px + TITLE_BAR) / (sh / GRID_CELLS))))
+
+
+def packed_height(root):
+    """The height a window's packed content asks for (each widget's requested height and its vertical padding): its least height once the parts are at their least."""
+    root.update_idletasks()
+    return sum(c.winfo_reqheight() + pad_total(c.pack_info().get("pady", 0)) for c in root.pack_slaves())
 
 
 def min_height(root, rows=MIN_ROWS):
@@ -1070,10 +1033,7 @@ def min_height(root, rows=MIN_ROWS):
 
 
 def cap_content(root, px, cells=True):
-    """The window resizes freely; its content stops widening at its optimal width: px (the
-    content in full; cells: rounded up to whole grid cells). Past it, the extra is empty space
-    at the right: every widget packed in the window gets it as right padding (on top of its
-    own). Call again when px changes."""
+    """The window resizes freely; its content stops widening at its optimal width: px (the content in full; cells: rounded up to whole grid cells). Past it, the extra is empty space at the right: every widget packed in the window gets it as right padding (on top of its own). Call again when px changes."""
     if cells:
         _, _, sw, _ = screen_area(root)
         px = cells_size(root, min(GRID_CELLS, max(1, math.ceil(px / (sw / GRID_CELLS) - 1e-9))), 1)[0]
@@ -1118,8 +1078,7 @@ def live_resize():
 
 
 def lock_windows(locked):
-    """Locked: this process's windows lose their close button and resize handle (they can still
-    be moved; the program can still resize them)."""
+    """Locked: this process's windows lose their close button and resize handle (they can still be moved; the program can still resize them)."""
     if sys.platform != "darwin":
         return
     for w in _windows():
@@ -1137,9 +1096,7 @@ def _window_titled(title):
 
 
 def make_backdrop(title):
-    """Turn this process's window `title` into desktop decoration: just above the wallpaper,
-    under the desktop icons and every app window; clicks pass through; on every Space, out of
-    Cmd-Tab and Mission Control; no shadow."""
+    """Turn this process's window `title` into desktop decoration: just above the wallpaper, under the desktop icons and every app window; clicks pass through; on every Space, out of Cmd-Tab and Mission Control; no shadow."""
     if sys.platform != "darwin":
         return
     w = _window_titled(title)
@@ -1159,15 +1116,7 @@ GRID_CELLS = 30  # the usable screen is GRID_CELLS x GRID_CELLS cells; windows s
 
 
 class GridSnap:
-    """Keeps a window on the screen grid: once a move / resize ends, its edges go to the nearest
-    grid lines. Ended: no Configure for QUIET ms, no mouse button held, and macOS no longer in a
-    live resize (three-finger drag holds no button). Dragging is free: macOS resize increments
-    made left-edge drags oscillate (the origin and width stepping against Tk's own frame
-    updates). The size keeps at least the window's minsize (rounded up to whole cells), and the
-    window stays on the screen. resize=False: only the position snaps (the size follows the
-    content). resize=True: after the first snap the content no longer sizes the window
-    (pack_propagate off): a widget's text changing width mid-drag made Tk set the window's frame
-    again from its stale origin, and a left-edge drag sent the right edge running."""
+    """Keeps a window on the screen grid: once a move / resize ends, its edges go to the nearest grid lines. Ended: no Configure for QUIET ms, no mouse button held, and macOS no longer in a live resize (three-finger drag holds no button). Dragging is free: macOS resize increments made left-edge drags oscillate (the origin and width stepping against Tk's own frame updates). The size keeps at least the window's minsize (rounded up to whole cells), and the window stays on the screen. resize=False: only the position snaps (the size follows the content). resize=True: after the first snap the content no longer sizes the window (pack_propagate off): a widget's text changing width mid-drag made Tk set the window's frame again from its stale origin, and a left-edge drag sent the right edge running."""
     QUIET = 300
 
     def __init__(self, root, resize=True):
@@ -1233,8 +1182,7 @@ def _normal(ws):
 
 
 def window_number():
-    """Window-server number of this process's first visible normal-level window (the widget's,
-    the controller's), or None."""
+    """Window-server number of this process's first visible normal-level window (the widget's, the controller's), or None."""
     if sys.platform != "darwin":
         return None
     ws = _normal(_windows())
@@ -1249,12 +1197,7 @@ def order_front():
 
 
 def come_forward():
-    """Put this process's windows in front of every other window (the controller included) and
-    ask to be activated: for a widget the user just opened. Since macOS 14 a process can't take
-    activation for itself while another app is active (the request is ignored), so the window is
-    ordered in front without it (orderFrontRegardless), and the session, the active app when
-    the user opened the widget, hands activation over (activate_pid). Its activation then
-    raises the other session windows directly below it (raise_all)."""
+    """Put this process's windows in front of every other window (the controller included) and ask to be activated: for a widget the user just opened. Since macOS 14 a process can't take activation for itself while another app is active (the request is ignored), so the window is ordered in front without it (orderFrontRegardless), and the session, the active app when the user opened the widget, hands activation over (activate_pid). Its activation then raises the other session windows directly below it (raise_all)."""
     if sys.platform != "darwin":
         return
     for w in _windows():
@@ -1265,8 +1208,7 @@ def come_forward():
 
 
 def activate_pid(pid):
-    """Activate another process (a widget the user just opened), its windows in front. Works
-    from the active app: the session yields its activation to the widget."""
+    """Activate another process (a widget the user just opened), its windows in front. Works from the active app: the session yields its activation to the widget."""
     if sys.platform != "darwin" or not pid:
         return
     cls = _objc.objc_getClass(b"NSRunningApplication")
@@ -1277,9 +1219,7 @@ def activate_pid(pid):
 
 
 def raise_windows(below=None):
-    """Bring this process's visible windows in front of other apps' windows without activating
-    the process. below: a window number (any process) to place them directly under, so the
-    window the user just activated stays on top."""
+    """Bring this process's visible windows in front of other apps' windows without activating the process. below: a window number (any process) to place them directly under, so the window the user just activated stays on top."""
     if sys.platform != "darwin":
         return
     for w in _normal(_windows()):

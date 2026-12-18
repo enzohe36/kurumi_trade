@@ -1,5 +1,4 @@
-"""Messages between the main session, its widget processes and external controllers:
-one JSON object per line over a Unix socket (paths.CONTROL_SOCK)."""
+"""Messages between the main session, its widget processes and external controllers: one JSON object per line over a Unix socket (paths.CONTROL_SOCK)."""
 import json
 import socket
 import struct
@@ -63,9 +62,7 @@ def connect(path=CONTROL_SOCK, timeout=None):
 
 
 def call(op, path=CONTROL_SOCK, timeout=None, **args):
-    """One request to the main session; returns its reply dict. Waits for it (timeout None): the
-    session always answers, or ends; giving up on an order earlier would leave its outcome
-    unknown."""
+    """One request to the main session; returns its reply dict. Waits for it (timeout None): the session always answers, or ends; giving up on an order earlier would leave its outcome unknown."""
     c = connect(path, timeout)
     try:
         c.sock.settimeout(timeout)
@@ -76,8 +73,7 @@ def call(op, path=CONTROL_SOCK, timeout=None, **args):
 
 
 def serve(path, handle):
-    """Accept connections on path in a background thread. handle(conn, msg) is called for every
-    message (msg None once the peer disconnects); a non-None return value is sent as the reply."""
+    """Accept connections on path in a background thread. handle(conn, msg) is called for every message (msg None once the peer disconnects); a non-None return value is sent as the reply."""
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(path))
     srv.listen()

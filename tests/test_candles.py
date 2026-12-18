@@ -66,8 +66,8 @@ class Socket:
     def push(self, x):
         self.loop.call_soon_threadsafe(self.box.put_nowait, x)
 
-    def bars(self, sym, *bars):
-        flat = [v for t, c in bars for v in ("Candle", sym, t, c, c, c, c, 1)]
+    def bars(self, sym, *bars, flags=0):
+        flat = [v for t, c in bars for v in ("Candle", sym, t, c, c, c, c, 1, flags)]
         self.push(json.dumps({"type": "FEED_DATA", "channel": 1, "data": ["Candle", flat]}))
 
 
@@ -113,7 +113,7 @@ def test_a_series_is_streamed_once_for_all_its_windows(server):
     c.want("a", [("SPY", "1m")], a)
     until(lambda: server.all and server.all[0].candles() == {"SPY{=1m}"})
     ws = server.all[0]
-    assert ws.subs["Candle", "SPY{=1m}"] == 0 and ("Profile", "SPY") in ws.subs  # all the history; halts
+    assert ws.subs["Candle", "SPY{=1m}"] == 0 and set(ws.subs) == {("Candle", "SPY{=1m}")}  # all the history
     ws.bars("SPY{=m}", (NOW - 60_000, 1.0), (NOW, 2.0))  # (as the feed names it)
     until(lambda: a.bars("SPY{=1m}") == {NOW - 60_000: 1.0, NOW: 2.0})
     c.want("b", [("SPY", "1m")], b)  # another window: from what is held
@@ -185,22 +185,33 @@ def test_the_feed_message_comes_every_second(server):
     c.drop("w")
 
 
-def test_halts_and_stray_bars(server):
+def test_stray_bars(server):
     c, w = Candles(), Window()
     c.want("w", [("SPY", "1m")], w)
     until(lambda: server.all and server.all[0].subs)
     ws = server.all[0]
-
-    def profile(status):
-        ws.push(json.dumps({"type": "FEED_DATA", "data": ["Profile", ["Profile", "SPY", status]]}))
-    profile("HALTED")
-    until(lambda: w.feed("SPY{=1m}")["halt"][0])
-    profile("ACTIVE")
-    until(lambda: w.feed("SPY{=1m}")["halt"][0] is None)
-    assert len(w.feed("SPY{=1m}")["halt"][1]) == 1
     ws.bars("SPY{=m}", (NOW + 3_600_000, 9.0), (NOW, "NaN"), (NOW - 60_000, 1.0))
     until(lambda: w.bars("SPY{=1m}"))
     assert w.bars("SPY{=1m}") == {NOW - 60_000: 1.0}
+    c.drop("w")
+
+
+def test_an_empty_history_is_complete_and_a_new_ask_waits_for_its_end(server):
+    c, w = Candles(), Window()
+    c.want("w", [("X", "1m")], w)
+    until(lambda: server.all and server.all[0].subs)
+    ws = server.all[0]
+    until(lambda: w.feed("X{=1m}") is not None)
+    assert w.feed("X{=1m}")["complete"] is False  # nothing yet: loading
+    ws.bars("X{=m}", (NOW, "NaN"), flags=0x04 | 0x10 | 0x02)  # the feed's answer for a symbol that never traded
+    until(lambda: w.feed("X{=1m}")["complete"])
+    assert w.bars("X{=1m}") == {}
+    ws.push(ConnectionError("lost"))  # asked for again on a new connection: not complete until its answer ends
+    until(lambda: len(server.up()) == 1 and server.up()[0] is not ws and server.up()[0].subs)
+    until(lambda: w.feed("X{=1m}")["complete"] is False)
+    server.up()[0].bars("X{=m}", (NOW - 60_000, 1.0), (NOW, 2.0, ), flags=0)
+    server.up()[0].bars("X{=m}", (NOW - 120_000, 1.0), flags=0x08)  # the snapshot's end
+    until(lambda: w.feed("X{=1m}")["complete"] and w.bars("X{=1m}"))
     c.drop("w")
 
 

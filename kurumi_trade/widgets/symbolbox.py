@@ -1,13 +1,6 @@
 """Symbol box shared by widgets: an entry with tastytrade symbol-search suggestions.
 
-Type a symbol or name: suggestions drop down; Enter / click picks. While the box has no cursor,
-a symbol longer than the box shows cut with "…" (put()); clicking in shows it in full again. Exact symbols work too
-(spy, /nnq, /NNQZ6, .spy261218c730, btc/usd). An exact stock / index the search leaves out is
-added first (cl: Colgate, above /CL), so Enter opens it. on_pick(text) gets the pick; the widget resolves
-it, then calls show(symbol) once it is showing it, or failed(reason) if it can't: the box
-flashes red and the reason drops down under it in red (ui.drop_note), until the next click or key.
-A search request that fails says so under the box and on the controller board ("symbol search")
-until a search works again: it is the search being down, not the input.
+Type a symbol or name: suggestions drop down; Enter / click picks. While the box has no cursor, a symbol longer than the box shows cut with "…" (put()); clicking in shows it in full again. Exact symbols work too (spy, /nnq, /NNQZ6, .spy261218c730, btc/usd). An exact stock / index the search leaves out is added first (cl: Colgate, above /CL), so Enter opens it. on_pick(text) gets the pick; the widget resolves it, then calls show(symbol) once it is showing it, or failed(reason) if it can't: the box flashes red and the reason drops down under it in red (ui.drop_note), until the next click or key. A search request that fails says so under the box and on the controller board ("symbol search") until a search works again: it is the search being down, not the input.
 """
 import threading
 import time
@@ -21,16 +14,14 @@ from ..timing import LATE, age
 from .base import Link
 
 
-FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6
-                        # 261211C6040"), in full (trade's value boxes)
+FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6 261211C6040"), in full (trade's value boxes)
 SYMBOL_CHARS = 17       # a box's width in chars before its pixels are set
 BOX_GAP = (2, 1)        # chars between a box and the outline of the button next to it: wanted, cramped (ui.ButtonRow.box_gap)
 _widths = {}
 
-# Box widths, each measured once per font. Each is what a widget's new (default-size) top row
-# leaves for it, so every top row fits at its default width:
+# Box widths, each measured once per font. Each is what a widget's new (default-size) top row leaves for it, so every top row fits at its default width:
 #   default_px  every symbol search box but the chart's: BOX_CHARS (BOX_SYMBOL and a char)
-#   list_px     the watchlist's list box and the controller's "widget" box
+#   list_px     the list boxes (watchlist, mini charts) and the controller's "widget" box: LIST_CHARS and the arrow
 #   symbol_px   the chart's symbol box
 #   long_px     trade's value boxes (FULL_SYMBOL_CHARS)
 # A longer text shows cut with "…" (in full while typing and in the lists).
@@ -75,27 +66,25 @@ def default_px(root, font):
     return _measure(root, font, "default", lambda tmp, cw: _req(ui.entry(tmp, font, BOX_CHARS).box))
 
 
-LIST_CELLS = 6  # list_px: measured on a top row this many grid cells wide
+LIST_CHARS = 10  # list_px: the text a list box holds in full ("minicharts", the longest widget kind)
 
 
 def list_px(root, font):
-    """The list boxes (watchlist, mini charts, the controller's widget box): a LIST_CELLS top
-    row less its chip, BOX_SPACE and a default_px symbol box."""
-    return _measure(root, font, "list", lambda tmp, cw: (
-        _row(root, LIST_CELLS) - _chip(tmp, font) - ui.BOX_SPACE - default_px(root, font)))
+    """The list boxes (watchlist, mini charts, the controller's widget box), sized by their content as a ui.Dropdown lays it out: its border, the char inset, LIST_CHARS of text, the arrow (ui.DropArrow) with its padding (a char before, half after)."""
+    def fn(tmp, cw):
+        return 2 + cw + LIST_CHARS * cw + cw + ui.DropArrow(tmp, font, lambda: None).winfo_reqwidth() + cw // 2
+    return _measure(root, font, "list", fn)
 
 
 def watch_px(root, font):
-    """The watchlist's symbol box: what its new (DEFAULT_CELLS) top row leaves next to its chip,
-    BOX_SPACE and its list box (list_px)."""
+    """The watchlist's symbol box: what its new (DEFAULT_CELLS) top row leaves next to its chip, BOX_SPACE and its list box (list_px)."""
     from .watchlist import DEFAULT_CELLS
     return _measure(root, font, "watch", lambda tmp, cw: (
         _row(root, DEFAULT_CELLS[0]) - _chip(tmp, font) - ui.BOX_SPACE - list_px(root, font)))
 
 
 def symbol_px(root, font):
-    """The chart's new (START_CELLS) toolbar less its chip, the cramped BOX_GAP and its buttons,
-    cramped (as Chart.fit_bar)."""
+    """The chart's new (START_CELLS) toolbar less its chip, the cramped BOX_GAP and its buttons, cramped (as Chart.fit_bar)."""
     from .chart import BAR_MIN, PERIODS, START_CELLS
 
     def fn(tmp, cw):
@@ -107,8 +96,7 @@ def symbol_px(root, font):
 
 
 def exact_first(q, items):
-    """Search results with the exact stock / index of the typed text first: tastytrade's search
-    can leave it out (CL: /CL crude oil, no Colgate), and Enter opens an exact match."""
+    """Search results with the exact stock / index of the typed text first: tastytrade's search can leave it out (CL: /CL crude oil, no Colgate), and Enter opens an exact match."""
     Q = q.strip().upper()
     if not Q.isalnum() or any(it["symbol"].upper() == Q for it in items):
         return items
@@ -136,12 +124,7 @@ def _root_of(sym):
 
 
 def futures_listed(q, items, access=None):
-    """Search results with a futures product the typed text names (/ES, /ESZ: it starts with
-    "/" and the product code) as its generic root first, then its listed contracts by
-    expiration (the nearest first; those matching the typed text), in place of tastytrade's
-    contracts, which come alphabetically, expired-looking years first (/ESH0 is 2030, closing
-    only), so the months traded now fell outside the list. A root picks the front contract
-    (trade, chart) or the root itself (watchlist); a contract that contract."""
+    """Search results with a futures product the typed text names (/ES, /ESZ: it starts with "/" and the product code) as its generic root first, then its listed contracts by expiration (the nearest first; those matching the typed text), in place of tastytrade's contracts, which come alphabetically, expired-looking years first (/ESH0 is 2030, closing only), so the months traded now fell outside the list. A root picks the front contract (trade, chart) or the root itself (watchlist); a contract that contract."""
     Q = q.strip().upper()
     if not Q.startswith("/") or Q.startswith("./"):
         return items
@@ -172,15 +155,12 @@ def futures_listed(q, items, access=None):
 
 
 class SymbolBox:
-    """A symbol search box. Boxes narrower than default_px (the chart's, the watchlist's) widen
-    with the window (grow), up to default_px: the longest symbol (BOX_SYMBOL) and a char."""
+    """A symbol search box. Boxes narrower than default_px (the chart's, the watchlist's) widen with the window (grow), up to default_px: the longest symbol (BOX_SYMBOL) and a char."""
 
     def __init__(self, parent, font, symbol, on_pick, blur, width=SYMBOL_CHARS, hint="symbol", px=None,
                  clearable=False):
         """blur(): moves keyboard focus out of the box (e.g. to the widget's canvas). hint: a dim
-        placeholder while the box is empty and not focused. clearable: an emptied box confirmed
-        (Enter, or a click outside it) picks "" (the orders filter: all symbols; trade's if box:
-        no condition)."""
+        placeholder while the box is empty and not focused. clearable: an emptied box confirmed (Enter, or a click outside it) picks "" (the orders filter: all symbols; trade's if box: no condition)."""
         self.clearable = clearable
         self.root = parent.winfo_toplevel()
         self.font, self.symbol, self.on_pick, self.blur = font, symbol or "", on_pick, blur
@@ -220,8 +200,7 @@ class SymbolBox:
         self.entry.pack(**kw)
 
     def put(self, text):
-        """Set the box's text: in full while the box has the cursor; otherwise cut to the box's
-        width with "…" (the full text comes back when it is clicked)."""
+        """Set the box's text: in full while the box has the cursor; otherwise cut to the box's width with "…" (the full text comes back when it is clicked)."""
         self.full = text
         n = int(self.entry.cget("width"))
         if self.entry.winfo_width() > 1:  # shown: as many chars as fit (a box filling its cell has width 1)
@@ -230,8 +209,7 @@ class SymbolBox:
 
     # ---- widget side ----
     def show(self, symbol):
-        """The widget now shows symbol. A different one (also from elsewhere: a link group, a
-        row clicked in another window) closes a failure note: it was about the pick it replaced."""
+        """The widget now shows symbol. A different one (also from elsewhere: a link group, a row clicked in another window) closes a failure note: it was about the pick it replaced."""
         if (symbol or "") != self.symbol:
             ui.close_note(self.root.winfo_toplevel())
         self.symbol, self.picked = symbol or "", None
@@ -243,8 +221,7 @@ class SymbolBox:
         self.picked = text.upper()
 
     def failed(self, reason=None):
-        """The pick couldn't be opened: flash it in red, then restore; the reason (default "not
-        found") drops down under the box until the next click or key."""
+        """The pick couldn't be opened: flash it in red, then restore; the reason (default "not found") drops down under the box until the next click or key."""
         raw = (self.picked or self.var.get()).strip()
         self.picked = None
         self.close()
@@ -302,9 +279,7 @@ class SymbolBox:
             self.show_results(items)
 
     def show_results(self, items):
-        """The suggestions under the box. The list always fits inside the window (Tk on macOS
-        doesn't draw a placed child that sticks out): descriptions are cut to the window's
-        width, and a short window shows fewer rows at a time (the trackpad scrolls them)."""
+        """The suggestions under the box. The list always fits inside the window (Tk on macOS doesn't draw a placed child that sticks out): descriptions are cut to the window's width, and a short window shows fewer rows at a time (the trackpad scrolls them)."""
         if isinstance(items, str):  # the search failed: say why, nothing to pick
             if self.popup:
                 self.popup.destroy()
@@ -335,8 +310,7 @@ class SymbolBox:
                                       lambda k: self.pick(), on_outside=self.dismiss)
 
     def choice(self):
-        """What Enter opens: a row picked with arrows/mouse; else an exact match of the typed
-        text; else the typed text if it is a specific feed/contract symbol; else the top row."""
+        """What Enter opens: a row picked with arrows/mouse; else an exact match of the typed text; else the typed text if it is a specific feed/contract symbol; else the top row."""
         typed = self.var.get().strip()
         if self.results and self.popup and self.popup.navigated:
             return self.results[self.popup.sel]["symbol"]
@@ -365,8 +339,7 @@ class SymbolBox:
         return self.clearable and self.symbol and not self.picked and not self.var.get().strip()
 
     def dismiss(self):
-        """A click outside the suggestions: close them, pick nothing, leave the box (it shows
-        the current symbol again, as Escape; an emptied clearable box: cleared)."""
+        """A click outside the suggestions: close them, pick nothing, leave the box (it shows the current symbol again, as Escape; an emptied clearable box: cleared)."""
         self.close()
         if self.emptied():
             self.on_pick("")

@@ -3,11 +3,7 @@
 
 Usage: python3 scripts/make_icon.py SOURCE_IMAGE
 
-Shape: macOS 26+ masks bundled app icons itself (HIG: "provide square layers so the system can
-apply rounded corners"), but this app sets its dock icon at runtime, which macOS shows as-is,
-so the shape is drawn here, following Apple's macOS icon template: a 1024x1024 canvas holding
-an 824x824 rounded rectangle (100 px margin) with corner radius 185.4 and Apple's continuous
-("squircle") corner curve, plus a soft drop shadow.
+Shape: macOS 26+ masks bundled app icons itself (HIG: "provide square layers so the system can apply rounded corners"), but this app sets its dock icon at runtime, which macOS shows as-is, so the shape is drawn here, following Apple's macOS icon template: a 1024x1024 canvas holding an 824x824 rounded rectangle (100 px margin) with corner radius 185.4 and Apple's continuous ("squircle") corner curve, plus a soft drop shadow.
 """
 import sys
 from pathlib import Path
@@ -20,9 +16,7 @@ OUT = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
 CANVAS, BODY, RADIUS = 1024, 824, 185.4  # Apple macOS icon template
 SS = 4                                   # supersampling for smooth edges
 
-# Apple's continuous-corner rounded rectangle (as in UIBezierPath / the icon template): one
-# corner, as offsets in units of the radius from the corner along the two edges. Each entry is
-# a cubic segment (control 1, control 2, end), starting from (1.52866483, 0).
+# Apple's continuous-corner rounded rectangle (as in UIBezierPath / the icon template): one corner, as offsets in units of the radius from the corner along the two edges. Each entry is a cubic segment (control 1, control 2, end), starting from (1.52866483, 0).
 CORNER = [
     ((1.08849323, 0), (0.86840689, 0.02355241), (0.66993427, 0.06549600)),
     ((0.63149399, 0.07491100), (0.63149399, 0.07491100), (0.63149399, 0.07491100)),  # short line
@@ -62,9 +56,7 @@ def mask(size, r):
 
 
 def srgb(im):
-    """The picture's colors in sRGB. A source tagged with another profile (iPhone / Mac
-    pictures are Display P3) would look washed out if its values were read as sRGB; Tk's
-    PhotoImage ignores profiles."""
+    """The picture's colors in sRGB. A source tagged with another profile (iPhone / Mac pictures are Display P3) would look washed out if its values were read as sRGB; Tk's PhotoImage ignores profiles."""
     icc = im.info.get("icc_profile")
     im = im.convert("RGB")
     if icc:

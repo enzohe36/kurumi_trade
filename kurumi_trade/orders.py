@@ -1,13 +1,6 @@
-"""Stock, futures and option orders on the tastytrade account: build, preview (dry-run), place,
-cancel, and the feed of today's orders (working + changed today), polled while a widget shows
-them. An Instrument (instrument()) carries what differs: API instrument type, order symbol, tick.
-Option chains (chain()) come from tastytrade's nested chain endpoints, stocks / indexes and
-futures alike; options are single legs here. Which sessions an instrument trades in here comes
-from tastytrade (sessions(): stocks' overnight permission, options' session rules).
+"""Stock, futures and option orders on the tastytrade account: build, preview (dry-run), place, cancel, and the feed of today's orders (working + changed today), polled while a widget shows them. An Instrument (instrument()) carries what differs: API instrument type, order symbol, tick. Option chains (chain()) come from tastytrade's nested chain endpoints, stocks / indexes and futures alike; options are single legs here. Which sessions an instrument trades in here comes from tastytrade (sessions(): stocks' overnight permission, options' session rules).
 
-Order fields seen live (see README "Orders"): placing returns {order, buying-power-effect,
-fee-calculation, order-costs, warnings}; the order's `price` is the limit price, fills are
-legs[].fills[] (fill-price, quantity). Changing an order replaces it with a new id.
+Order fields seen live (see README "Orders"): placing returns {order, buying-power-effect, fee-calculation, order-costs, warnings}; the order's `price` is the limit price, fills are legs[].fills[] (fill-price, quantity). Changing an order replaces it with a new id.
 """
 import re
 import threading
@@ -55,14 +48,13 @@ def account():
 class Instrument:
     """What orders need to know about a symbol. type: "Equity" | "Future" | "Equity Option" |
     "Future Option"; symbol: the order symbol (F, /MESZ6, "SPY   261218C00600000",
-    "./ESZ6 EW2Z6 261211C6040"); streamer: the market-data symbol (F, /MESZ26:XCME,
-    .SPY261218C600); tick: price step (stocks: None = 0.01, or 0.0001 below $1); ticks:
-    options' tiers [(below this price or None, step)] (e.g. 0.05 below 3, else 0.10)."""
+    "./ESZ6 EW2Z6 261211C6040"); streamer: the market-data symbol (F, /MESZ26:XCME, .SPY261218C600); tick: price step (stocks: None = 0.01, or 0.0001 below $1); ticks: options' tiers [(below this price or None, step)] (e.g. 0.05 below 3, else 0.10)."""
 
     def __init__(self, type, symbol, tick=None, streamer=None, ticks=None):
         self.type, self.symbol, self.tick, self.streamer = type, symbol, tick, streamer or symbol
         self.ticks = ticks
         self.underlying = self.expiration = None  # options: chain key (SPX, /ES), "date root"
+        self.stops = None  # options: when it stops trading (datetime), if known
 
     @property
     def option(self):
@@ -76,8 +68,7 @@ class Instrument:
     @property
     def link(self):
         """The symbol link groups share: one every widget can open again (market data for
-        stocks, futures and equity options; futures options: the order symbol, as their
-        streamer symbol can't be looked up)."""
+        stocks, futures and equity options; futures options: the order symbol, as their streamer symbol can't be looked up)."""
         return self.symbol if self.type == "Future Option" else self.streamer
 
     def tick_at(self, p):
@@ -95,9 +86,7 @@ class Instrument:
         return ((p / t).quantize(Decimal(1), ROUND_HALF_UP) * t).quantize(t)
 
     def mid(self, bid, ask, side=None):
-        """The mid on the tick grid (Decimals in, Decimal out). side None (shown): rounded to the
-        nearest tick, halves up; "buy": up, toward the ask; "sell": down, toward the bid (auto
-        mid's orders lean to the side that fills)."""
+        """The mid on the tick grid (Decimals in, Decimal out). side None (shown): rounded to the nearest tick, halves up; "buy": up, toward the ask; "sell": down, toward the bid (auto mid's orders lean to the side that fills)."""
         return self._on_tick((Decimal(str(bid)) + Decimal(str(ask))) / 2, side)
 
     def _on_tick(self, m, side):
@@ -106,8 +95,7 @@ class Instrument:
         return ((m / t).to_integral_value(how) * t).quantize(t)
 
     def average(self, p):
-        """An average price (of several fills) as text: rounded to the tick's decimals (stocks:
-        cents, 4 decimals below $1) but not snapped to the tick, since averages lie between."""
+        """An average price (of several fills) as text: rounded to the tick's decimals (stocks: cents, 4 decimals below $1) but not snapped to the tick, since averages lie between."""
         return show_price(p, self)
 
     def decimals(self, p=None):
@@ -131,8 +119,7 @@ def _future(f):
 
 def instrument(raw):
     """Typed or streamer symbol (F, /MES, /MESZ6, /MESZ26:XCME; options: SPY   261218C00600000,
-    .SPY261218C600, ./ESZ6 EW2Z6 261211C6040) -> Instrument. LookupError for unknown symbols and
-    kinds that can't be ordered here (crypto, indexes)."""
+    .SPY261218C600, ./ESZ6 EW2Z6 261211C6040) -> Instrument. LookupError for unknown symbols and kinds that can't be ordered here (crypto, indexes)."""
     if isinstance(raw, Instrument):
         return raw
     s = str(raw).strip().upper()
@@ -154,11 +141,7 @@ def instrument(raw):
 
 
 def typed(kind, symbol):
-    """An Instrument for a symbol whose instrument type the account already gave us (a watchlist
-    entry, a position), without the request instrument() needs to classify a bare symbol.
-    Equities need no request at all: every stock's tick follows the same rule (cents, 0.0001
-    below $1), so the Instrument is the one instrument() would return. Other kinds carry a tick
-    of their own and go through instrument()."""
+    """An Instrument for a symbol whose instrument type the account already gave us (a watchlist entry, a position), without the request instrument() needs to classify a bare symbol. Equities need no request at all: every stock's tick follows the same rule (cents, 0.0001 below $1), so the Instrument is the one instrument() would return. Other kinds carry a tick of their own and go through instrument()."""
     if kind == "Equity":
         return Instrument("Equity", str(symbol).strip().upper())
     return instrument(symbol)
@@ -178,8 +161,7 @@ def is_future_root(symbol):
 
 
 def fronts(roots):
-    """Front contracts (tastytrade's active month, else the nearest still trading) of several
-    futures roots in one request: root -> Instrument, leaving out a root with nothing listed."""
+    """Front contracts (tastytrade's active month, else the nearest still trading) of several futures roots: root -> Instrument, leaving out a root with nothing listed."""
     roots = [str(r).upper() for r in roots]
     if not roots:
         return {}
@@ -191,15 +173,12 @@ def fronts(roots):
 # ---- options ----
 OCC = re.compile(r"^([A-Z0-9]{1,6}) *(\d{6})([CP])(\d{8})$")         # SPY   261218C00600000
 EQ_STREAMER = re.compile(r"^\.([A-Z0-9]{1,6})(\d{6})([CP])(\d+(?:\.\d+)?)$")  # .SPY261218C600
-# a futures option: "." then two 6-char fields padded with spaces (the future, the option
-# contract), then date, C / P, strike: ./ESZ6 E2BZ6 261208C7045, ./MNQZ6MN2BZ6261208C26600 (no
-# space: both fields full), ./6EH7 EUUF7 270108C1.13
+# a futures option: "." then two 6-char fields padded with spaces (the future, the option contract), then date, C / P, strike: ./ESZ6 E2BZ6 261208C7045, ./MNQZ6MN2BZ6261208C26600 (no space: both fields full), ./6EH7 EUUF7 270108C1.13
 FUT_MONTH = re.compile(r"^/([A-Z0-9]+)[FGHJKMNQUVXZ]\d{1,2}$")  # /MNQZ6 -> MNQ
 
 
 def fut_option(s):
-    """A futures option symbol's parts: (future /MNQZ6, product /MNQ, date YYMMDD, C / P,
-    strike text), or None if s isn't one."""
+    """A futures option symbol's parts: (future /MNQZ6, product /MNQ, date YYMMDD, C / P, strike text), or None if s isn't one."""
     s = str(s).upper()
     if not s.startswith("./") or len(s) < 21:
         return None
@@ -223,9 +202,7 @@ def short_symbol(s):
 
 
 def option_label(s):
-    """An option symbol in words for window titles: "SPY 12/08 call 730" (equity options: their
-    root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12-11
-    call 6040). None if s isn't an option symbol."""
+    """An option symbol in words for window titles: "SPY 12/08 call 730" (equity options: their root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12-11 call 6040). None if s isn't an option symbol."""
     s = str(s).strip()
     m = EQ_STREAMER.match(s) or OCC.match(s)
     if m:
@@ -248,12 +225,7 @@ def _ticks(tick_sizes):
 
 
 def chain(underlying):
-    """The option chain of a stock / ETF / index (SPY, SPX) or futures product (/ES, /ESZ6):
-    {"underlying", "kind": "Equity Option" | "Future Option", "hidden": non-standard chains
-    left out (adjusted after splits etc.: not 100 shares), "expirations": [{"date", "root",
-    "underlying" (its quote symbol), "underlying_type" (QUOTE_KIND key), "settlement",
-    "stops" (datetime or None), "ticks", "strikes": [{"strike", "call", "put", "call_streamer",
-    "put_streamer"}]}] sorted by date}. LookupError if it has no options."""
+    """The option chain of a stock / ETF / index (SPY, SPX) or futures product (/ES, /ESZ6): {"underlying", "kind": "Equity Option" | "Future Option", "hidden": non-standard chains left out (adjusted after splits etc.: not 100 shares), "expirations": [{"date", "root", "underlying" (its quote symbol), "underlying_type" (QUOTE_KIND key), "settlement", "stops" (datetime or None), "ticks", "strikes": [{"strike", "call", "put", "call_streamer", "put_streamer"}]}] sorted by date}. LookupError if it has no options."""
     u = underlying.strip().upper()
     if u.startswith("/"):
         m = FUT_ROOT.match(u) or re.match(r"^/([A-Z0-9]+)$", u)
@@ -320,8 +292,7 @@ def _strikes(items):
 
 
 def option_instrument(s):
-    """An option's Instrument (its tick tiers and symbols from its chain), None if s isn't an
-    option symbol, LookupError if it is one that isn't listed."""
+    """An option's Instrument (its tick tiers and symbols from its chain), None if s isn't an option symbol, LookupError if it is one that isn't listed."""
     if (m := EQ_STREAMER.match(s)):  # .SPY261218C600 -> SPY   261218C00600000
         strike = (Decimal(m.group(4)) * 1000).to_integral_value()
         s = f"{m.group(1):<6}{m.group(2)}{m.group(3)}{int(strike):08d}"
@@ -333,8 +304,9 @@ def option_instrument(s):
                 raise
             raise LookupError(f"no option {s.strip()}") from None
         under, kind = d["underlying-symbol"], "Equity Option"
+        stops = d.get("stops-trading-at") or d.get("expires-at")
     elif (f := fut_option(s)):
-        under, kind = f[1], "Future Option"
+        under, kind, stops = f[1], "Future Option", None
     else:
         return None
     ch = chain(under)
@@ -344,6 +316,8 @@ def option_instrument(s):
                 if x[side] == s:
                     inst = Instrument(kind, s, streamer=x[f"{side}_streamer"], ticks=e["ticks"])
                     inst.underlying, inst.expiration = ch["underlying"], f"{e['date']} {e['root']}"
+                    # when it stops trading (the chart fills nothing after it)
+                    inst.stops = datetime.fromisoformat(stops.replace("Z", "+00:00")) if stops else e.get("stops")
                     return inst
     raise LookupError(f"option {s.strip()} not in the {under} chain")
 
@@ -352,12 +326,7 @@ _sessions = {}  # stock / underlying symbol -> its instruments/equities data, as
 
 
 def sessions(inst):
-    """The sessions (SESSIONS order) inst can be traded in on tastytrade, or None if that can't
-    be looked up (then the broker decides). Futures (CME, nearly around the clock) and futures
-    options: regular (Day / GTC). Stocks: regular, extended, and overnight where tastytrade
-    permits it (overnight-trading-permitted: AAPL yes, SOFI no). Equity options: the sessions
-    whose rules (the underlying's aggregated-trading-sessions) take equity options (XSP / SPX:
-    overnight; AAPL: extended; most: regular)."""
+    """The sessions (SESSIONS order) inst can be traded in on tastytrade, or None if that can't be looked up (then the broker decides). Futures (CME, nearly around the clock) and futures options: regular (Day / GTC). Stocks: regular, extended, and overnight where tastytrade permits it (overnight-trading-permitted: AAPL yes, SOFI no). Equity options: the sessions whose rules (the underlying's aggregated-trading-sessions) take equity options (XSP / SPX: overnight; AAPL: extended; most: regular)."""
     inst = _inst(inst)
     if inst.type in ("Future", "Future Option"):
         return ["regular"]
@@ -377,8 +346,7 @@ def sessions(inst):
 
 
 def _option_sessions(d, itype):
-    """{session: (opens-at, closes-at)} of the sessions in d (instruments/equities data) whose
-    rules take itype."""
+    """{session: (opens-at, closes-at)} of the sessions in d (instruments/equities data) whose rules take itype."""
     out = {}
     for day in d.get("aggregated-trading-sessions") or []:
         for ses in day if isinstance(day, list) else [day]:
@@ -388,31 +356,27 @@ def _option_sessions(d, itype):
     return out
 
 
-def session_hours(inst):
-    """An equity option's widest trading session as clock times in New York, for charts:
-    (open "HH:MM", days before the trade date it opens, close "HH:MM"), e.g. XSP / SPX
-    ("20:15", 1, "17:00"); None if only the regular session (or unknown)."""
-    if inst.type != "Equity Option" or sessions(inst) in (None, ["regular"]):
-        return None
-    from .market import NY
-    hours = _option_sessions(_sessions[inst.underlying], inst.type)
-    ses = next((hours[s] for s in ("overnight", "extended") if s in hours), None)
-    try:
-        o, c = (datetime.fromisoformat(x.replace("Z", "+00:00")).astimezone(NY) for x in ses)
-    except (TypeError, ValueError, AttributeError):
-        return None
-    return o.strftime("%H:%M"), (c.date() - o.date()).days, c.strftime("%H:%M")
+def option_hours(inst):
+    """An equity option's row of market.HOURS (its bars' trading hours): "opt_overnight" or "opt_extended" where tastytrade's rules for its underlying take equity options then (SPX, XSP, VIX, RUT overnight; AAPL-like extended), else by its close (stops-trading-at): "opt_1600" for a stock / ETF option that stops at 16:00, or 13:00 expiring on a half day (SOFI, GDX), "opt_1615" otherwise (SPY, IWM; index options never 16:00). Unknown sessions: "opt_1615", the wider of the regular two."""
+    found = sessions(inst) or ["regular"]
+    if "overnight" in found:
+        return "opt_overnight"
+    if "extended" in found:
+        return "opt_extended"
+    stops = getattr(inst, "stops", None)
+    if stops is not None and inst.underlying and symbol_kind(inst.underlying, access_token()) != "index":
+        if stops.astimezone(NY).strftime("%H:%M") in ("16:00", "13:00"):  # (13:00: expiring on a half day)
+            return "opt_1600"
+    return "opt_1615"
 
 
 OVERNIGHT = ((20, 0), (4, 0))  # stocks' overnight session, ET: the night before a trading day
-PREMARKET = (7, 0)  # stocks' pre-market start, ET (tastytrade's pre-market, 6:00 CT; the API's start-at, 08:15, is later:
-                    # F traded and took Ext orders at 07:49 with start-at 08:15); the earlier of the two
+PREMARKET = (7, 0)  # stocks' pre-market start, ET (tastytrade's pre-market, 6:00 CT; the API's start-at, 08:15, is later: F traded and took Ext orders at 07:49 with start-at 08:15); the earlier of the two
 _hours = []  # [/market-time/equities/sessions/current data, as last read]
 
 
 def load_hours():
-    """Keep tastytrade's equity market times (previous, current and next sessions) current.
-    Network: call off the Tk thread. Raises when they can't be read (the last ones stand)."""
+    """Keep tastytrade's equity market times (previous, current and next sessions) current. Network: call off the Tk thread. Raises when they can't be read (the last ones stand)."""
     _hours[:] = [request("GET", "/market-time/equities/sessions/current", access_token())["data"]]
 
 
@@ -421,9 +385,7 @@ def _ts(v):
 
 
 def _equity_windows():
-    """[(session, start, end)] (epoch s) of the stock sessions around now, from load_hours'
-    data: regular open-at -> close-at; extended PREMARKET (or start-at, if earlier) -> open-at and
-    close-at -> close-at-ext;
+    """[(session, start, end)] (epoch s) of the stock sessions around now, from load_hours' data: regular open-at -> close-at; extended PREMARKET (or start-at, if earlier) -> open-at and close-at -> close-at-ext;
     overnight 20:00 -> 04:00 ET before each session date (OVERNIGHT)."""
     if not _hours:
         return []
@@ -445,15 +407,7 @@ def _equity_windows():
 
 
 def session_at(inst, allowed=None, t=None):
-    """The session inst trades in on tastytrade at t (default now): "regular", "extended" or
-    "overnight", or None (none open for it, or the times aren't loaded yet: load_hours /
-    sessions). allowed: sessions(inst), as the caller has it (None: regular and extended).
-    Futures and futures options: regular. Stocks: load_hours' times, overnight only where
-    permitted. Equity options: the underlying's session rules (opens-at / closes-at, as
-    tastytrade lists them: QQQ extended 07:30-16:15, XSP overnight from the close before; AAPL's
-    extended spans the whole day, when tastytrade takes Ext orders and rests them while closed),
-    from the sessions() cache; regular wins where they overlap; an underlying with none listed
-    (SOFI): the stock regular session. No network."""
+    """The session inst trades in on tastytrade at t (default now): "regular", "extended" or "overnight", or None (none open for it, or the times aren't loaded yet: load_hours / sessions). allowed: sessions(inst), as the caller has it (None: regular and extended). Futures and futures options: regular. Stocks: load_hours' times, overnight only where permitted. Equity options: the underlying's session rules (opens-at / closes-at, as tastytrade lists them: QQQ extended 07:30-16:15, XSP overnight from the close before; AAPL's extended spans the whole day, when tastytrade takes Ext orders and rests them while closed), from the sessions() cache; regular wins where they overlap; an underlying with none listed (SOFI): the stock regular session. No network."""
     inst, t = _inst(inst), time.time() if t is None else t
     if inst.type in ("Future", "Future Option"):
         return "regular"
@@ -511,8 +465,7 @@ class Quote(tuple):
 
 
 def market_data(pairs):
-    """REST market-data items for [(QUOTE_KIND value, symbol)], at most 100 (tastytrade's limit),
-    in one request. A symbol it doesn't know is just missing from the answer."""
+    """REST market-data items for [(QUOTE_KIND value, symbol)], at most 100 (tastytrade's limit), in one request. A symbol it doesn't know is just missing from the answer."""
     by = {}
     for kind, sym in pairs:
         by.setdefault(kind, []).append(urllib.parse.quote(sym, safe="/"))  # (options have spaces)
@@ -531,10 +484,7 @@ def quote_of(q):
 
 
 def show_price(p, inst=None):
-    """A price as text, the one rule for every price shown: the decimals of inst's tick at p,
-    padded with zeros and rounded halves up, not snapped to the tick (an average of fills lies
-    between ticks); inst unknown (its tick couldn't be looked up): at least 2 decimals, more
-    when p has them, never rounded. "-" for None."""
+    """A price as text, the one rule for every price shown: the decimals of inst's tick at p, padded with zeros and rounded halves up, not snapped to the tick (an average of fills lies between ticks); inst unknown (its tick couldn't be looked up): at least 2 decimals, more when p has them, never rounded. "-" for None."""
     if p is None:
         return "-"
     p = Decimal(str(p))
@@ -560,15 +510,13 @@ def held(positions, inst):
 
 
 def buying_power(inst, balances):
-    """What an order can use (after working orders) of the account's balances: equity buying
-    power for stocks, derivative buying power for futures and options."""
+    """What an order can use (after working orders) of the account's balances: equity buying power for stocks, derivative buying power for futures and options."""
     deriv = inst is not None and _inst(inst).type != "Equity"
     return Decimal(balances["derivative-buying-power" if deriv else "equity-buying-power"])
 
 
 def margin(inst, side, price):
-    """Buying power one contract uses (futures, options: premium and fees), from a dry run of
-    a 1-lot limit order at price. The dry run's buying-power effect comes back even when it is rejected."""
+    """Buying power one contract uses (futures, options: premium and fees), from a dry run of a 1-lot limit order at price. The dry run's buying-power effect comes back even when it is rejected."""
     body = build(inst, side, 1, "Limit", "Day", price)
     try:
         bpe = preview(body)["buying-power-effect"]
@@ -598,9 +546,7 @@ COND_ACTIONS = {"route": "send", "cancel": "cancel"}  # what a met condition doe
 
 
 def trigger(raw):
-    """A symbol a condition can watch -> (symbol, instrument-type), as tastytrade's condition
-    wants them: stocks, options, futures (a root: its front contract, /ES -> /ESZ6) and indexes
-    (VIX, SPX). LookupError for unknown symbols."""
+    """A symbol a condition can watch -> (symbol, instrument-type), as tastytrade's condition wants them: stocks, options, futures (a root: its front contract, /ES -> /ESZ6) and indexes (VIX, SPX). LookupError for unknown symbols."""
     s = str(raw).strip().upper()
     try:
         i = instrument(s)
@@ -612,9 +558,7 @@ def trigger(raw):
 
 
 def condition(symbol, comparator, threshold, action="route"):
-    """An order condition (tastytrade's rules.conditions item): when `symbol`'s last trade is
-    comparator (gte / lte) threshold, `action`: route (send the order, held at tastytrade until
-    then: status Contingent) or cancel it. Raises ValueError / LookupError."""
+    """An order condition (tastytrade's rules.conditions item): when `symbol`'s last trade is comparator (gte / lte) threshold, `action`: route (send the order, held at tastytrade until then: status Contingent) or cancel it. Raises ValueError / LookupError."""
     if comparator not in CMP:
         raise ValueError(f"condition comparator must be one of {list(CMP)}")
     if action not in COND_ACTIONS:
@@ -650,11 +594,7 @@ def condition_text(c):
 
 
 def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=None, after=None):
-    """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current
-    signed position; it decides open vs close (selling a long closes it, selling with none opens
-    a short). cond: a condition() (not for auto mid, which places its own orders). after: a
-    send-after time (UTC datetime, order_time()): tastytrade holds the order (Contingent) until
-    then."""
+    """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current signed position; it decides open vs close (selling a long closes it, selling with none opens a short). cond: a condition() (not for auto mid, which places its own orders). after: a send-after time (UTC datetime, order_time()): tastytrade holds the order (Contingent) until then."""
     inst = _inst(inst)
     if side not in ("buy", "sell"):
         raise ValueError("side must be buy or sell")
@@ -699,10 +639,7 @@ _TIME = re.compile(r"^(?:(\d{1,2})/(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?$
 
 
 def order_time(text, now=None):
-    """A send / cancel time as typed, in ET: "09:45", "09:45:30" (today) or "12/11 09:45" (the
-    next such date: a date before today is next year's) -> an aware datetime; None for "".
-    ValueError when it isn't one, or is already past (a time meant for today that has passed is
-    a mistake, not tomorrow's)."""
+    """A send / cancel time as typed, in ET: "09:45", "09:45:30" (today) or "12/11 09:45" (the next such date: a date before today is next year's) -> an aware datetime; None for "". ValueError when it isn't one, or is already past (a time meant for today that has passed is a mistake, not tomorrow's)."""
     text = str(text or "").strip()
     if not text:
         return None
@@ -732,10 +669,7 @@ _CP = re.compile(r"\d{6}([CP])[\d.]+$")  # an option symbol's call / put letter 
 
 
 def gain_side(inst, held, trigger):
-    """Which way of trigger (a condition's symbol) the position gains: "gte" (it rises), "lte",
-    or None when that can't be told (no position, or trigger isn't the position, the same
-    futures product, or an option's underlying). Long stock / futures: rising; options by the
-    underlying: a long call or short put rising, a long put or short call falling."""
+    """Which way of trigger (a condition's symbol) the position gains: "gte" (it rises), "lte", or None when that can't be told (no position, or trigger isn't the position, the same futures product, or an option's underlying). Long stock / futures: rising; options by the underlying: a long call or short put rising, a long put or short call falling."""
     held = Decimal(held or 0)
     if not held:
         return None
@@ -759,12 +693,7 @@ def gain_side(inst, held, trigger):
 
 
 def build_bracket(inst, side, quantity, tif, price, stop, held=0, cond=None, stop_cond=None, after=None):
-    """A bracket: tastytrade's OCO complex order closing a position, a limit order at price
-    (take profit) and a stop market order at stop; once one fills the other is cancelled. Each
-    side may have its own condition (cond: the limit's, stop_cond: the stop's; kept apart by
-    tastytrade, seen on a real order). Only closing (one closing order per position: the
-    bracket is it), and the limit on the profit side of the stop (selling: above it). after: a
-    send time, on both sides (a dry run takes it; unverified live)."""
+    """A bracket: tastytrade's OCO complex order closing a position, a limit order at price (take profit) and a stop market order at stop; once one fills the other is cancelled. Each side may have its own condition (cond: the limit's, stop_cond: the stop's; kept apart by tastytrade, seen on a real order). Only closing (one closing order per position: the bracket is it), and the limit on the profit side of the stop (selling: above it). after: a send time, on both sides (a dry run takes it; unverified live)."""
     inst = _inst(inst)
     held = Decimal(held)
     if (held <= 0 if side == "sell" else held >= 0):
@@ -780,15 +709,12 @@ def build_bracket(inst, side, quantity, tif, price, stop, held=0, cond=None, sto
 
 
 def new_tag():
-    """An id of our own for an order (external-identifier): tastytrade gives it back in its
-    answers, the orders list and the stream, so an order whose answer never came can be found.
-    It doesn't stop a second order with the same one (tested): nothing is ever sent twice."""
+    """An id of our own for an order (external-identifier): tastytrade gives it back in its answers, the orders list and the stream, so an order whose answer never came can be found. It doesn't stop a second order with the same one (tested): nothing is ever sent twice."""
     return "kt-" + uuid.uuid4().hex
 
 
 def tagged(body):
-    """body with a tag on each of its orders (a bracket's sides: the whole takes none, tested);
-    returns (body, tags)."""
+    """body with a tag on each of its orders (a bracket's sides: the whole takes none, tested); returns (body, tags)."""
     if "orders" in body:
         subs = [tagged(o) for o in body["orders"]]
         return {**body, "orders": [b for b, _ in subs]}, [t for _, ts in subs for t in ts]
@@ -805,8 +731,7 @@ class Unknown(RuntimeError):
 
 
 def lost(e):
-    """Whether tastytrade may have acted on a request that failed with e (no answer, 5xx). Else it
-    was refused, or never left this Mac."""
+    """Whether tastytrade may have acted on a request that failed with e (no answer, 5xx). Else it was refused, or never left this Mac."""
     if isinstance(e, ApiError):
         return e.status >= 500 or e.status == 408
     return isinstance(e, OSError) and not isinstance(e, Offline)
@@ -815,9 +740,7 @@ def lost(e):
 def follow(send, find, late, dropped=lambda: False):
     """Send an order or a cancel, once, and stay with it until its outcome is known: the answer (what
     send() returns), a refusal (raised), or, once the answer is late or lost, find(): what the
-    account shows of it (nothing yet: None or empty). late(e) is called every PACE s from LATE s on while
-    it is unknown (e: why the request failed, None: still waiting). dropped(): the user gave up on
-    it (Unknown is raised)."""
+    account shows of it (nothing yet: None or empty). late(e) is called every PACE s from LATE s on while it is unknown (e: why the request failed, None: still waiting). dropped(): the user gave up on it (Unknown is raised)."""
     box, done, t0, told = {}, threading.Event(), time.time(), 0.0
 
     def go():
@@ -897,9 +820,7 @@ def summary(o):
 
 
 def _condition_of(o):
-    """An API order's first condition: {symbol, comparator, threshold, action}, or None. Orders
-    come back with it under rules.conditions, as they are placed (order-rule.order-conditions:
-    an older name, still read)."""
+    """An API order's first condition: {symbol, comparator, threshold, action}, or None. Orders come back with it under rules.conditions, as they are placed (order-rule.order-conditions: an older name, still read)."""
     conds = (o.get("rules") or {}).get("conditions") or (o.get("order-rule") or {}).get("order-conditions") or []
     for c in conds:
         return {"symbol": c.get("symbol"), "instrument-type": c.get("instrument-type"),
@@ -909,8 +830,7 @@ def _condition_of(o):
 
 
 def live():
-    """The account's orders that are working or changed today (any origin: this app, the
-    website, a GTC from earlier days), as tastytrade's /orders/live returns them."""
+    """The account's orders that are working or changed today (any origin: this app, the website, a GTC from earlier days), as tastytrade's /orders/live returns them."""
     return request("GET", f"/accounts/{account()}/orders/live", access_token())["data"]["items"]
 
 
@@ -918,11 +838,7 @@ _no_ticks = set()  # symbols tastytrade says it can't look up (not asked again u
 
 
 def with_ticks(items):
-    """Order summaries with their symbol's price grid: "ticks" [[below this price or None,
-    step], ...] (text), None for a stock (the stock rule: cents, 0.0001 below $1) or when it
-    can't be looked up. Instruments come from the cache (one lookup per new symbol; stocks none).
-    A lookup without an answer (network, server error) is tried again at the next poll; one that
-    tastytrade answers "no" isn't, until a refresh (clear_caches)."""
+    """Order summaries with their symbol's price grid: "ticks" [[below this price or None, step], ...] (text), None for a stock (the stock rule: cents, 0.0001 below $1) or when it can't be looked up. Instruments come from the cache (one lookup per new symbol; stocks none). A lookup without an answer (network, server error) is tried again at the next poll; one that tastytrade answers "no" isn't, until a refresh (clear_caches)."""
     out = []
     for o in items:
         ticks, sym = None, o["symbol"]
@@ -956,9 +872,7 @@ def stamp(x):
 
 
 class Store:
-    """API objects by key, from two sources: pushes (one object at a time) and REST answers (the
-    whole list). What was pushed while an answer was on its way stands against it, and an object
-    older than the one held (updated-at) changes nothing, so neither can undo the other."""
+    """API objects by key, from two sources: pushes (one object at a time) and REST answers (the whole list). What was pushed while an answer was on its way stands against it, and an object older than the one held (updated-at) changes nothing, so neither can undo the other."""
 
     def __init__(self, key):
         self.key, self.lock = key, threading.Lock()
@@ -981,8 +895,7 @@ class Store:
             return x != old
 
     def answer(self, items, t0):
-        """Take a REST answer asked for at t0 (time.time()); returns [(key, was, is)], what it
-        changed (nothing at the first load)."""
+        """Take a REST answer asked for at t0 (time.time()); returns [(key, was, is)], what it changed (nothing at the first load)."""
         new = {self.key(x): x for x in items}
         with self.lock:
             for k, t in self.touched.items():
@@ -1015,8 +928,7 @@ class Store:
 
 
 class OrderFeed:
-    """The account's orders of today, as rows (summary()); on_change(orders) gets the full list
-    after each change. Kept from pushes (push(): the account stream) and REST reads (refresh():
+    """The account's orders of today, as rows (summary()); on_change(orders) gets the full list after each change. Kept from pushes (push(): the account stream) and REST reads (refresh():
     live())."""
 
     def __init__(self, on_change, fetch=None, merge=None, ticks=None):
@@ -1048,8 +960,7 @@ class OrderFeed:
         return [by[t] for t in tags] if all(t in by for t in tags) else None
 
     def placed(self, o):
-        """An order as the answer to placing or cancelling it gives it: shown without waiting for its
-        push (which may have come first: that one stands)."""
+        """An order as the answer to placing or cancelling it gives it: shown without waiting for its push (which may have come first: that one stands)."""
         old = self.store.get(o["id"])
         if old is None or (stamp(o) or 0) > (stamp(old) or 0):
             self.push(o)
@@ -1068,8 +979,7 @@ class OrderFeed:
             return missed
 
     def push(self, o):
-        """An order the stream pushed: held at once (state()), the rows follow on run()'s thread
-        (making them may ask for a tick size)."""
+        """An order the stream pushed: held at once (state()), the rows follow on run()'s thread (making them may ask for a tick size)."""
         old = self.store.get(o["id"])
         self.store.push({**{k: old[k] for k in ("complex-order-id", "rules") if old and k in old}, **o})
         self.pushes.set()
@@ -1099,8 +1009,7 @@ BAD_WAIT = PACE     # auto mid: s between looks for a usable book (a side missin
 
 
 def usable(bid, ask):
-    """A book auto mid can price from: both sides there and the bid below the ask (a crossed or
-    locked quote, a side missing: wait for the next)."""
+    """A book auto mid can price from: both sides there and the bid below the ask (a crossed or locked quote, a side missing: wait for the next)."""
     try:
         return bid is not None and ask is not None and 0 < bid < ask
     except TypeError:
@@ -1108,29 +1017,14 @@ def usable(bid, ask):
 
 
 class AutoMid:
-    """Buy / sell `quantity` quickly and as far from the far side as it can: a limit order at the
-    plain mid, (bid + ask) / 2 (Instrument.mid; sizes don't count), on the tick toward the fill
-    side (buying: up, selling: down), of a book without any order of ours (quotes.Books). It doesn't chase the mid: sellers hit the best bid
-    first, so the order stays while it is the best price on its side (keep(): the far side moving
-    changes nothing; its place in line and partial fills are kept). Outbid (someone bids above it,
-    buying; asks below it, selling), it is cancelled, the cancel confirmed (never skipped: the old
-    order could fill meanwhile, and two working orders could overfill), and placed again at the
-    mid of the quote that showed it outbid: that quote holds nothing of ours (the better price is
-    someone else's, and our order isn't on the far side), so no fresh quote is waited for; a newer
-    quote still outbidding it is taken instead. Every session the same way (no IOC): limit orders
-    for that session (regular: Day). Its order ended by someone else (cancelled in tastytrade's
-    own app, expired) stops the run. A cancel that can't be confirmed stops the run, and the order
-    it left working at the broker is what the row goes on showing (_watch_stray). Shown as one
-    order (summary()); its API orders are `children`."""
+    """Buy / sell `quantity` quickly and as far from the far side as it can: a limit order at the plain mid, (bid + ask) / 2 (Instrument.mid; sizes don't count), on the tick toward the fill side (buying: up, selling: down), of a book without any order of ours (quotes.Books). It doesn't chase the mid: sellers hit the best bid first, so the order stays while it is the best price on its side (keep(): the far side moving changes nothing; its place in line and partial fills are kept). Outbid (someone bids above it, buying; asks below it, selling), it is cancelled, the cancel confirmed (never skipped: the old order could fill meanwhile, and two working orders could overfill), and placed again at the mid of the quote that showed it outbid: that quote holds nothing of ours (the better price is someone else's, and our order isn't on the far side), so no fresh quote is waited for; a newer quote still outbidding it is taken instead. Every session the same way (no IOC): limit orders for that session (regular: Day). Its order ended by someone else (cancelled in tastytrade's own app, expired) stops the run. A cancel that can't be confirmed stops the run, and the order it left working at the broker is what the row goes on showing (_watch_stray). Shown as one order (summary()); its API orders are `children`."""
 
     def __init__(self, aid, inst, side, quantity, tif, held, on_change, books=None, state=None, send=None):
         from .quotes import Books
         self.books = books or Books()  # (the session's, shared)
-        # send(body): place an order and return it, however long its outcome takes to be known
-        # (the session's: Session.place, which shows it on the board meanwhile)
+        # send(body): place an order and return it, however long its outcome takes to be known (the session's: Session.place, which shows it on the board meanwhile)
         self.send = send or (lambda body: place(body)["order"])
-        # state(order id): the order as last heard of (the session's: pushed by the account stream,
-        # OrderFeed.state; None: not heard of yet); without a session, read each time
+        # state(order id): the order as last heard of (the session's: pushed by the account stream, OrderFeed.state; None: not heard of yet); without a session, read each time
         self.state = state
         self.inst = inst = _inst(inst)
         self.id, self.symbol, self.side, self.tif = aid, inst.symbol, side, tif
@@ -1142,8 +1036,7 @@ class AutoMid:
         # a limit order for the order's session: Day (regular), Ext, Overnight (GTC ... -> ...)
         self.child_tif = "Day" if tif in ("Day", "GTC") else tif.replace("GTC ", "")
         self.children, self.fills = [], []  # API order ids; (price, quantity)
-        # the tags of the orders it sent: the orders list shows none of them as a row of its own
-        # (also one not answered yet, or refused)
+        # the tags of the orders it sent: the orders list shows none of them as a row of its own (also one not answered yet, or refused)
         self.tags = set()
         self.status, self.error, self.price, self.live = "Live", None, None, None
         self.cancelled = False
@@ -1158,10 +1051,7 @@ class AutoMid:
         return sum(q for _, q in self.fills)
 
     def summary(self):
-        """The run as one order row. While a stopped run has an order still working at the broker
-        (stray), the row is that order: its own status (Routed / In Flight ... : ongoing, not
-        rejected) and tastytrade's cancellable, so the list's x is grayed out while it refuses a
-        cancel. The run itself no longer moves that order."""
+        """The run as one order row. While a stopped run has an order still working at the broker (stray), the row is that order: its own status (Routed / In Flight ... : ongoing, not rejected) and tastytrade's cancellable, so the list's x is grayed out while it refuses a cancel. The run itself no longer moves that order."""
         f = self.filled()
         avg = sum(p * q for p, q in self.fills) / f if f else None
         status, cancellable = self.status, self.status == "Live"
@@ -1177,8 +1067,7 @@ class AutoMid:
                 "error": self.error, "condition": None}
 
     def working(self):
-        """Whether an order of this run is at the broker: the run is going, or it stopped and left
-        one working there."""
+        """Whether an order of this run is at the broker: the run is going, or it stopped and left one working there."""
         return self.status == "Live" or self.stray is not None
 
     def cancel(self):
@@ -1192,13 +1081,11 @@ class AutoMid:
                 pass  # already done, or refused; run() / _watch_stray() read its final state
 
     def close(self):
-        """Stop watching a stray order (the session is quitting). The order itself stays at the
-        broker; cancel() is what cancels it."""
+        """Stop watching a stray order (the session is quitting). The order itself stays at the broker; cancel() is what cancels it."""
         self.gone.set()
 
     def _settle(self, oid, deadline):
-        """Read an order until it is done or the deadline (time.time()) passes; returns the last state.
-        Raises if no read is answered."""
+        """Read an order until it is done or the deadline (time.time()) passes; returns the last state. Raises if no read is answered."""
         o = None
         while True:
             try:
@@ -1211,18 +1098,14 @@ class AutoMid:
             time.sleep(0.2)
 
     def book(self):
-        """(bid, ask, bid size, ask size) now (a size: None when missing), from quotes.Books; all None
-        while there is none recent enough to price from (run() waits)."""
+        """(bid, ask, bid size, ask size) now (a size: None when missing), from quotes.Books; all None while there is none recent enough to price from (run() waits)."""
         try:
             return (*self.books.book(self.inst), None, None)[:4]
         except (OSError, ApiError):
             return (None,) * 4
 
     def keep(self, price, bid, ask, bid_size=None, ask_size=None):
-        """Whether the working order at price stays: while nobody is better on its own side
-        (buying: no bid above it; selling: no ask below it). The far side moving doesn't move it
-        (it stays first in line, further from the far side or closer to a fill); a bad book
-        (usable() false) moves nothing."""
+        """Whether the working order at price stays: while nobody is better on its own side (buying: no bid above it; selling: no ask below it). The far side moving doesn't move it (it stays first in line, further from the far side or closer to a fill); a bad book (usable() false) moves nothing."""
         if not usable(bid, ask):
             return True
         return bid <= price if self.side == "buy" else ask >= price
@@ -1235,8 +1118,7 @@ class AutoMid:
 
     def _cancel_confirmed(self, oid):
         """Cancel oid and wait for its final state; raise (the run stops) if that can't be
-        confirmed: it may still fill, so no other order may be placed beside it. Returns (the
-        state, whether the cancel was this run's: tastytrade took it)."""
+        confirmed: it may still fill, so no other order may be placed beside it. Returns (the state, whether the cancel was this run's: tastytrade took it)."""
         try:
             cancel(oid)  # (its reply says "Cancel Requested": the status read confirms it, measured
             ours = True  # ~0.2 s later, already Cancelled at the first read)
@@ -1244,21 +1126,18 @@ class AutoMid:
             ours = not (isinstance(e, ApiError) and e.definite)  # else); no answer: likely taken
         o = self._settle(oid, time.time() + LATE)
         if o["status"] not in DONE:
-            # tastytrade won't take the cancel: the order works on there, and the row shows it
-            # (summary()) from here, never "rejected" (_watch_stray reads it until it is done)
+            # tastytrade won't take the cancel: the order works on there, and the row shows it (summary()) from here, never "rejected" (_watch_stray reads it until it is done)
             self.stray, self.stray_at = self._stray_state(o), stamp(o) or 0
             raise RuntimeError(f"order {oid} still {o['status']} after cancel; stopped")
         return o, ours
 
     @staticmethod
     def _stray_state(o):
-        """What the row shows of an order left working at the broker: its own status and whether
-        tastytrade takes a cancel for it (the list's x)."""
+        """What the row shows of an order left working at the broker: its own status and whether tastytrade takes a cancel for it (the list's x)."""
         return {"id": o["id"], "status": o["status"], "cancellable": bool(o.get("cancellable"))}
 
     def _finished(self, o):
-        """o, heard to be done, as a direct read gives it (its fills count); the one heard if that
-        read fails or is behind it."""
+        """o, heard to be done, as a direct read gives it (its fills count); the one heard if that read fails or is behind it."""
         if self.state is None:
             return o  # (it was a direct read)
         try:
@@ -1268,12 +1147,7 @@ class AutoMid:
         return got if got["status"] in DONE else o
 
     def _watch(self, o, token):
-        """Work order o until it is done, cancelled here, or outbid: every new quote, as soon as
-        it is read, is checked with keep() at once. Its status is looked up at least every 0.1 s in
-        what the session holds (state(): no request), so a fill ends the run as soon as the
-        account stream pushes it. token: the book it was priced from (one that came while it was
-        being placed is checked first). Returns (its last state, the book that showed it outbid or
-        None)."""
+        """Work order o until it is done, cancelled here, or outbid: every new quote, as soon as it is read, is checked with keep() at once. Its status is looked up at least every 0.1 s in what the session holds (state(): no request), so a fill ends the run as soon as the account stream pushes it. token: the book it was priced from (one that came while it was being placed is checked first). Returns (its last state, the book that showed it outbid or None)."""
         while True:
             if self.cancelled:
                 return get(o["id"]), None
@@ -1331,8 +1205,7 @@ class AutoMid:
                 if o["status"] == "Rejected":
                     raise RuntimeError(o.get("reject-reason") or "rejected")
                 if o["status"] != "Filled" and not ours and not self.cancelled:
-                    # ended by someone else (cancelled in tastytrade's own app, expired): stop,
-                    # placing another would undo what they meant
+                    # ended by someone else (cancelled in tastytrade's own app, expired): stop, placing another would undo what they meant
                     self.error = ("order expired; stopped" if o["status"] == "Expired" else
                                   f"order {o['status'].lower()} outside the app; stopped")
                     break
@@ -1350,13 +1223,7 @@ class AutoMid:
             self._watch_stray(left)
 
     def _watch_stray(self, oid):
-        """The run stopped on an error with its last order perhaps still working at the broker: a
-        cancel tastytrade wouldn't confirm (In Flight / Routed, not cancellable: its own trouble),
-        or a status read that failed. That order is then what the row shows (summary()), looked
-        at (what the session holds of it) every STRAY_EVERY s until it is done; its fills still count. The row shows it from the
-        moment the run stopped (its last read, by _stray_state), so it never flashes "rejected".
-        Nothing here moves or cancels it: the run is over, and auto mid never places beside an
-        order that can still fill."""
+        """The run stopped on an error with its last order perhaps still working at the broker: a cancel tastytrade wouldn't confirm (In Flight / Routed, not cancellable: its own trouble), or a status read that failed. That order is then what the row shows (summary()), looked at (what the session holds of it) every STRAY_EVERY s until it is done; its fills still count. The row shows it from the moment the run stopped (its last read, by _stray_state), so it never flashes "rejected". Nothing here moves or cancels it: the run is over, and auto mid never places beside an order that can still fill."""
         while True:
             try:
                 o = self.state and self.state(oid)
@@ -1377,8 +1244,7 @@ class AutoMid:
                 return  # (quitting; the order stays at the broker)
 
     def _settled(self, o):
-        """A stray order finished: count its fills and show how it ended (its own status, so a
-        fill shows as filled and an expiry as expired), in place of the stopped run's."""
+        """A stray order finished: count its fills and show how it ended (its own status, so a fill shows as filled and an expiry as expired), in place of the stopped run's."""
         if not self.stray:
             return  # (it was done at the first read: the run's own status and fills stand)
         self.fills += [(Decimal(f["fill-price"]), Decimal(str(f["quantity"])))

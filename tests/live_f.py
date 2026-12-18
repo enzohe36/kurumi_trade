@@ -1,12 +1,8 @@
-"""Trading behavior against tastytrade itself: REAL orders of 1 share of F (Ford). Not part of
-pytest (which is offline). Run in the regular session, not while trading F by hand:
+"""Trading behavior against tastytrade itself: REAL orders of 1 share of F (Ford). Not part of pytest (which is offline). Run in the regular session, not while trading F by hand:
 
     python3 tests/live_f.py
 
-Drives the real session code (Session.handle, as the windows and scripts do) without windows,
-control socket or layout file, beside a running app. guard() lets no order out but 1 share of F
-stock; at the end (also after a failure) whatever it placed is cancelled and the share it bought
-is sold. Costs the spread of a round trip, a day trade, and uses one account stream.
+Drives the real session code (Session.handle, as the windows and scripts do) without windows, control socket or layout file, beside a running app. guard() lets no order out but 1 share of F stock; at the end (also after a failure) whatever it placed is cancelled and the share it bought is sold. Costs the spread of a round trip, a day trade, and uses one account stream.
 """
 import sys
 import tempfile

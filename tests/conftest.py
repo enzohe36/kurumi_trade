@@ -1,6 +1,4 @@
-"""Tests are offline: nothing may reach tastytrade. A test that forgot to fake a call must fail,
-not act on the real account (urlopen refuses, and the attempt fails the test even if the code
-under test swallowed the error)."""
+"""Tests are offline: nothing may reach tastytrade. A test that forgot to fake a call must fail, not act on the real account (urlopen refuses, and the attempt fails the test even if the code under test swallowed the error)."""
 import urllib.request
 from decimal import Decimal
 

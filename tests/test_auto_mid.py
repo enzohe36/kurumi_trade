@@ -8,8 +8,7 @@ from kurumi_trade.api import ApiError
 
 
 class FakeBooks:
-    """quotes.Books over the broker's books: the next one comes with each wait, each book read
-    and each cancel (time passes); the last repeats."""
+    """quotes.Books over the broker's books: the next one comes with each wait, each book read and each cancel (time passes); the last repeats."""
 
     def __init__(self, broker):
         self.b, self.n = broker, 0
@@ -31,9 +30,7 @@ class FakeBooks:
 
 
 class FakeBroker:
-    """A broker for auto mid. books: (bid, ask), one after the other (FakeBooks). script[i]: the
-    i-th order placed: (status reads until it fills in full (None: never), quantity filled while
-    it still works (a partial fill), 0 by default)."""
+    """A broker for auto mid. books: (bid, ask), one after the other (FakeBooks). script[i]: the i-th order placed: (status reads until it fills in full (None: never), quantity filled while it still works (a partial fill), 0 by default)."""
 
     def __init__(self, script, books):
         self.script = list(script)
@@ -109,8 +106,7 @@ def test_the_far_side_moving_doesnt_move_the_order(monkeypatch):
 
 
 def test_outbid_reprices_from_the_quote_that_showed_it(monkeypatch):
-    # someone bids 11.97 above our 11.95: cancelled, then placed at that quote's mid, ceil(11.98),
-    # without waiting for another quote (the next one would still be 11.97 / 11.99 anyway)
+    # someone bids 11.97 above our 11.95: cancelled, then placed at that quote's mid, ceil(11.98), without waiting for another quote (the next one would still be 11.97 / 11.99 anyway)
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99")])
     patch(monkeypatch, b)
     a = run("buy", 1, b)
@@ -119,8 +115,7 @@ def test_outbid_reprices_from_the_quote_that_showed_it(monkeypatch):
 
 
 def test_outbid_takes_a_newer_quote_that_still_shows_it(monkeypatch):
-    # outbid at 11.97 / 11.99; by the time the cancel is confirmed the quote is 11.98 / 12.00:
-    # newer and still outbidding us -> priced from it, 11.99
+    # outbid at 11.97 / 11.99; by the time the cancel is confirmed the quote is 11.98 / 12.00: newer and still outbidding us -> priced from it, 11.99
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99"), ("11.98", "12.00")])
     patch(monkeypatch, b)
     run("buy", 1, b)
@@ -128,8 +123,7 @@ def test_outbid_takes_a_newer_quote_that_still_shows_it(monkeypatch):
 
 
 def test_outbid_ignores_a_newer_quote_at_our_old_price(monkeypatch):
-    # outbid at 11.97 / 11.99; the next quote shows 11.95 (our cancelled price, maybe still us):
-    # not used, the outbidding quote is -> 11.98
+    # outbid at 11.97 / 11.99; the next quote shows 11.95 (our cancelled price, maybe still us): not used, the outbidding quote is -> 11.98
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.97", "11.99"), ("11.95", "11.99")])
     patch(monkeypatch, b)
     run("buy", 1, b)
@@ -137,8 +131,7 @@ def test_outbid_ignores_a_newer_quote_at_our_old_price(monkeypatch):
 
 
 def test_sell_mirrors(monkeypatch):
-    # sell at floor(11.95) = 11.95; the bid dropping changes nothing; someone asks 11.93 below
-    # us: cancelled, placed at floor((11.90 + 11.93) / 2) = 11.91
+    # sell at floor(11.95) = 11.95; the bid dropping changes nothing; someone asks 11.93 below us: cancelled, placed at floor((11.90 + 11.93) / 2) = 11.91
     b = FakeBroker([(None,), (2,)], [("11.94", "11.96"), ("11.90", "11.95"), ("11.90", "11.93")])
     patch(monkeypatch, b)
     run("sell", 1, b, held=1)
@@ -200,8 +193,7 @@ def test_session_shows_one_row_and_cancels_by_auto_id(tmp_path, monkeypatch):
 
 
 def test_refused_order_joins_the_run(tmp_path, monkeypatch):
-    """tastytrade refuses a place (HTTP 422, no id) yet records a Rejected order: it must be part
-    of the run's one row, not a second row."""
+    """tastytrade refuses a place (HTTP 422, no id) yet records a Rejected order: it must be part of the run's one row, not a second row."""
     from datetime import datetime, timedelta, timezone
     from test_session import make
     s, _ = make(tmp_path, monkeypatch)
@@ -281,8 +273,7 @@ def test_mid_rounds_half_up_shown_and_toward_the_side_for_orders():
 
 
 def stuck(monkeypatch, b, status="Live", cancellable=False):
-    """An outbid order whose cancel tastytrade won't take: it goes on working (`status`, and
-    cancellable as tastytrade says), so the run stops with it left at the broker."""
+    """An outbid order whose cancel tastytrade won't take: it goes on working (`status`, and cancellable as tastytrade says), so the run stops with it left at the broker."""
     patch(monkeypatch, b)
     monkeypatch.setattr(orders, "cancel", lambda oid: b.cancels.append(oid))  # never takes effect
     monkeypatch.setattr(orders, "PACE", 0.001)
@@ -305,8 +296,7 @@ def test_unconfirmed_cancel_stops_instead_of_placing_again(monkeypatch):
 
 
 def test_a_stopped_run_shows_its_order_as_ongoing_and_uncancellable(monkeypatch):
-    """A cancel tastytrade won't confirm stops the run, but its order is still working there: the
-    row must show that order (ongoing, no x: tastytrade refuses the cancel), not "rejected"."""
+    """A cancel tastytrade won't confirm stops the run, but its order is still working there: the row must show that order (ongoing, no x: tastytrade refuses the cancel), not "rejected"."""
     b = FakeBroker([(None,)], [("11.94", "11.96"), ("11.97", "11.99")])
     stuck(monkeypatch, b, status="In Flight")
     a = orders.AutoMid("auto-1", "F", "buy", 1, "Day", 0, lambda: None)
@@ -477,8 +467,7 @@ class Pushed(FakeBooks):
 
 
 def test_the_status_comes_from_the_session_without_requests(monkeypatch):
-    """While it works, an order's status is looked up in what the stream pushed (state()); the
-    fill it tells is then read once, directly, for its price."""
+    """While it works, an order's status is looked up in what the stream pushed (state()); the fill it tells is then read once, directly, for its price."""
     b = FakeBroker([(0,)], [("11.94", "11.96")])
     patch(monkeypatch, b)
     reads, held = [], {}
