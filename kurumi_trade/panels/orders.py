@@ -3,6 +3,7 @@
 - Top bar: link-group chip and the symbol box, a filter: empty (the default, also after a restart), every order; a symbol picked there, only its orders (matches()): a stock or index also shows its options, a futures root (/ES) its contracts and their options. Emptied and Enter: every order again. Only the box sets the filter: a pick there also goes to the link group (as a chart's symbol box), but a symbol from the group, or a row click, leaves the filter alone (as the watchlist and portfolio, nothing here takes the group's symbol).
 - Rows act like buttons (highlighted while hovered, like the chart's trade button); clicking one gives its symbol to the widget's link group, as a watchlist row (its trade windows: form reset), and every ungrouped trade window gets the same order filled in (quantity, type, time in force, prices; not the side). With no ungrouped trade window, one opens (as the portfolio). Dragged onto a chart, options or trade window, a row gives it its symbol, and its link group follows (as a watchlist row); the click then acts on release.
 - Header row, then a row per order: symbol, qty (signed: +5 buys, -5 sells; filled/quantity while partly filled, +2/5), type (lmt, mkt, stp, stl, mid; TYPE_CODE), price, no time in force, status (header "stat"; abbreviated: live, fill, cxl, rej, ...; STATUS_LABEL); x cancels a working order, and is grayed out (dim, no click) while that order can't be cancelled: a cancel already sent (status pend), or one the broker refuses (an order stuck In Flight at tastytrade). A finished order has no x. Numbers (qty, price) right-aligned, words left. Price, numbers only: a finished order with fills, its average fill (the status says fill); else the order's price: limit (lmt, stl), stop trigger (stp), auto mid's working limit (blank until priced), blank for market. Every price is on the nearest tick of its instrument (stocks: cents, 0.0001 below $1; futures and options: their tick, which the session attaches, orders.with_ticks).
+- A conditional order the server holds (conditions.py) is a row, cond, until its condition is met: x cancels it (nothing of it is at tastytrade); the order it then places takes its place. One that ended without placing (cancelled by the position, refused) stays as a finished row.
 - An auto-mid run is one row (its API orders merged by the session); x on it stops the run. A run that stopped with its order still working at the broker keeps that order's own status (sent, live) in the row until it is done, not the run's: it can still fill.
 - Nothing to show: dim "no orders" where the rows would be.
 - Columns: DEFAULT_CHARS in a new panel; a wider one widens them by the table rules (static/ui.js columns: gaps, price, symbol, others, a char each in turn, up to MAX_CHARS). x after the last column, a gap apart; what's left over is at the right edge. Text longer than its column ends in "…". Trackpad scrolls.
@@ -12,7 +13,7 @@ The list comes from the main session ({"op": "orders"} pushes).
 import re
 from decimal import Decimal
 
-from ..orders import BRACKET, DONE, TYPE_CODE, Instrument, future_root, is_future_root, short_symbol, show_price
+from ..orders import DONE, TYPE_CODE, Instrument, future_root, is_future_root, short_symbol, show_price
 from .base import Panel
 from .symbols import Box
 from .table import column_max
@@ -77,16 +78,12 @@ def matches(o, f):
     return is_future_root(f) and f in (future_root(sym), future_root(und))
 
 
-def form_of(o, items=()):
-    """The trade form for the same order as o: quantity, type, time in force, limit / stop price (auto mid: no price, it follows the mid), its condition. The side stays the user's choice. A bracket's side (items: the list, for the other side): the bracket, its limit and stop and each side's condition."""
-    cid = o.get("complex_id")
-    sides = {x["type"]: x for x in items if cid and x.get("complex_id") == cid}
-    if "Limit" in sides and "Stop" in sides:
-        lim, stp = sides["Limit"], sides["Stop"]
-        return {"quantity": o["quantity"], "type": BRACKET, "tif": o["tif"], "price": lim.get("price"),
-                "stop": stp.get("stop"), "condition": lim.get("condition"), "stop_condition": stp.get("condition")}
+def form_of(o):
+    """The trade form for the same order as o: quantity, type, time in force, limit / stop price (auto mid: no price, it follows the mid), its condition (a conditional order's: also the session picked for it, None: the one open when it triggers). The side stays the user's choice."""
     f = {"quantity": o["quantity"], "type": o["type"], "tif": o["tif"], "condition": o.get("condition"),
          "after": o.get("after")}
+    if str(o.get("order_id")).startswith("if-"):
+        f["session_pick"] = o.get("session")
     if o["type"] != "Auto Mid":
         f.update(price=o.get("price"), stop=o.get("stop"))
     return f
@@ -129,7 +126,7 @@ class Orders(Panel):
         """A row click: the link group takes its symbol (as a watchlist row), and the ungrouped trade panels the order."""
         o = next((o for o in self.shown() if o["order_id"] == m.get("k")), None)
         if o:
-            self.pick(short_symbol(o["symbol"]), trade=True, free=True, form=form_of(o, self.items))
+            self.pick(short_symbol(o["symbol"]), trade=True, free=True, form=form_of(o))
 
     def ev_x(self, m):
         oid = m.get("k")

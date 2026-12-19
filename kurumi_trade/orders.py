@@ -19,9 +19,8 @@ from .timing import CHECK, LATE, PACE, Offline, age
 TYPES = ["Limit", "Market", "Stop", "Stop Limit"]
 TIFS = ["Day", "GTC", "Ext", "GTC Ext", "Ext Overnight", "GTC Ext Overnight", "IOC"]
 AUTO_MID = "Auto Mid"  # not an API type: a loop of mid-price limit orders (AutoMid)
-BRACKET = "Bracket"    # not an API type: an OCO complex order closing a position (build_bracket)
 TYPE_LABEL = {AUTO_MID: "auto mid", "Limit": "limit", "Market": "market", "Stop Limit": "stop limit",
-              "Stop": "stop market", BRACKET: "bracket"}
+              "Stop": "stop market"}
 TYPE_CODE = {"Limit": "lmt", "Market": "mkt", "Stop": "stp", "Stop Limit": "stl", AUTO_MID: "mid"}  # 3 chars: orders list, trade's type buttons
 # time in force as the trade window splits it: time (day / gtc) and session (ext, ovn)
 TIF_LABEL = {"Day": "day", "GTC": "gtc", "Ext": "day ext", "GTC Ext": "gtc ext",
@@ -29,6 +28,9 @@ TIF_LABEL = {"Day": "day", "GTC": "gtc", "Ext": "day ext", "GTC Ext": "gtc ext",
 DONE = {"Filled", "Cancelled", "Expired", "Rejected", "Removed", "Partially Removed"}
 OPTIONS = ("Equity Option", "Future Option")
 SESSIONS = ("regular", "extended", "overnight")  # each wider than the one before (contains it)
+SESSION_TIF = {("day", "regular"): "Day", ("gtc", "regular"): "GTC",        # (time, session) ->
+               ("day", "extended"): "Ext", ("gtc", "extended"): "GTC Ext",  # API time-in-force
+               ("day", "overnight"): "Ext Overnight", ("gtc", "overnight"): "GTC Ext Overnight"}
 TIF_SESSION = {"Day": "regular", "GTC": "regular", "IOC": "regular", "Ext": "extended", "GTC Ext": "extended",
                "Ext Overnight": "overnight", "GTC Ext Overnight": "overnight"}
 QUOTE_KIND = {"Equity": "equity", "Future": "future", "Index": "index", "Equity Option": "equity-option",
@@ -558,7 +560,7 @@ def trigger(raw):
 
 
 def condition(symbol, comparator, threshold, action="route"):
-    """An order condition (tastytrade's rules.conditions item): when `symbol`'s last trade is comparator (gte / lte) threshold, `action`: route (send the order, held at tastytrade until then: status Contingent) or cancel it. Raises ValueError / LookupError."""
+    """An order condition, in the form of tastytrade's rules.conditions item (as its own held orders show theirs): when `symbol`'s last trade is comparator (gte / lte) threshold, the order is sent (action route). Watched by the server (conditions.py). Raises ValueError / LookupError."""
     if comparator not in CMP:
         raise ValueError(f"condition comparator must be one of {list(CMP)}")
     if action not in COND_ACTIONS:
@@ -593,8 +595,8 @@ def condition_text(c):
     return words if c.get("action", "route") == "route" else f"{COND_ACTIONS.get(c['action'], c['action'])} {words}"
 
 
-def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=None, after=None):
-    """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current signed position; it decides open vs close (selling a long closes it, selling with none opens a short). cond: a condition() (not for auto mid, which places its own orders). after: a send-after time (UTC datetime, order_time()): tastytrade holds the order (Contingent) until then."""
+def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, closing=None):
+    """Order body for one leg. inst: Instrument or stock symbol. side: buy | sell. held: current signed position; it decides open vs close (selling a long closes it, selling with none opens a short), unless closing says which (a conditional order's, recorded when it was submitted: conditions.py)."""
     inst = _inst(inst)
     if side not in ("buy", "sell"):
         raise ValueError("side must be buy or sell")
@@ -610,9 +612,11 @@ def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=N
     if qty != qty.to_integral_value():
         raise ValueError("quantity must be whole shares / contracts")
     held = Decimal(held)
-    closing = held > 0 if side == "sell" else held < 0
-    if closing and qty > abs(held):
-        raise ValueError(f"position is {held:f}: at most {abs(held):f} to close in one order")
+    can_close = held > 0 if side == "sell" else held < 0
+    if closing is None:
+        closing = can_close
+    if closing and (not can_close or qty > abs(held)):
+        raise ValueError(f"position is {held:f}: at most {abs(held) if can_close else Decimal(0):f} to close in one order")
     action = ("Sell" if side == "sell" else "Buy") + (" to Close" if closing else " to Open")
     body = {"order-type": type, "time-in-force": tif,
             "legs": [{"instrument-type": inst.type, "symbol": inst.symbol, "quantity": int(qty), "action": action}]}
@@ -621,13 +625,6 @@ def build(inst, side, quantity, type, tif, price=None, stop=None, held=0, cond=N
         body["price-effect"] = "Debit" if side == "buy" else "Credit"
     if type in ("Stop", "Stop Limit"):
         body["stop-trigger"] = str(_num(stop, "stop"))
-    rules = {}
-    if cond:
-        rules["conditions"] = [cond]
-    if after:
-        rules["route-after"] = _iso(after)
-    if rules:
-        body["rules"] = rules
     return body
 
 
@@ -665,59 +662,13 @@ def time_text(iso):
     return t.strftime("%m/%d %H:%M") + (t.strftime(":%S") if t.second else "")
 
 
-_CP = re.compile(r"\d{6}([CP])[\d.]+$")  # an option symbol's call / put letter (OCC or futures option)
-
-
-def gain_side(inst, held, trigger):
-    """Which way of trigger (a condition's symbol) the position gains: "gte" (it rises), "lte", or None when that can't be told (no position, or trigger isn't the position, the same futures product, or an option's underlying). Long stock / futures: rising; options by the underlying: a long call or short put rising, a long put or short call falling."""
-    held = Decimal(held or 0)
-    if not held:
-        return None
-    t = str(trigger).strip().upper()
-    sym = inst.symbol.upper()
-    rise = held > 0
-    def product(x):  # a futures contract's root (/ESZ6 -> /ES); anything else itself
-        return (future_root(x) or x) if x.startswith("/") else x
-    same = t == sym or (inst.type == "Future" and product(t) == product(sym))
-    if not same and inst.option and inst.underlying:
-        u = str(inst.underlying).upper()
-        if product(t) == product(u):
-            m = _CP.search(sym.replace(" ", ""))
-            if not m:
-                return None
-            rise = rise == (m.group(1) == "C")
-            same = True
-    if not same:
-        return None
-    return "gte" if rise else "lte"
-
-
-def build_bracket(inst, side, quantity, tif, price, stop, held=0, cond=None, stop_cond=None, after=None):
-    """A bracket: tastytrade's OCO complex order closing a position, a limit order at price (take profit) and a stop market order at stop; once one fills the other is cancelled. Each side may have its own condition (cond: the limit's, stop_cond: the stop's; kept apart by tastytrade, seen on a real order). Only closing (one closing order per position: the bracket is it), and the limit on the profit side of the stop (selling: above it). after: a send time, on both sides (a dry run takes it; unverified live)."""
-    inst = _inst(inst)
-    held = Decimal(held)
-    if (held <= 0 if side == "sell" else held >= 0):
-        raise ValueError(f"a bracket closes a position: {'no long' if side == 'sell' else 'no short'}"
-                         f" {inst.display} position to {side} (held {held:f})")
-    lim = build(inst, side, quantity, "Limit", tif, price, held=held, cond=cond, after=after)
-    stp = build(inst, side, quantity, "Stop", tif, stop=stop, held=held, cond=stop_cond, after=after)
-    p, s = Decimal(lim["price"]), Decimal(stp["stop-trigger"])
-    if (p <= s) if side == "sell" else (p >= s):
-        raise ValueError(f"bracket: the limit ({p:f}) must be {'above' if side == 'sell' else 'below'} "
-                         f"the stop ({s:f}) when {'selling' if side == 'sell' else 'buying'}")
-    return {"type": "OCO", "orders": [lim, stp]}
-
-
 def new_tag():
     """An id of our own for an order (external-identifier): tastytrade gives it back in its answers, the orders list and the stream, so an order whose answer never came can be found. It doesn't stop a second order with the same one (tested): nothing is ever sent twice."""
     return "kt-" + uuid.uuid4().hex
 
 
 def tagged(body):
-    """body with a tag on each of its orders (a bracket's sides: the whole takes none, tested); returns (body, tags)."""
-    if "orders" in body:
-        subs = [tagged(o) for o in body["orders"]]
-        return {**body, "orders": [b for b, _ in subs]}, [t for _, ts in subs for t in ts]
+    """body with a tag of its own; returns (body, [tag])."""
     t = new_tag()
     return {**body, "external-identifier": t}, [t]
 
@@ -767,18 +718,8 @@ def follow(send, find, late, dropped=lambda: False):
             told = time.time()
 
 
-def preview_complex(body):
-    """Dry run of a complex order (build_bracket). Raises ApiError."""
-    return request("POST", f"/accounts/{account()}/complex-orders/dry-run", access_token(), body=body)["data"]
-
-
-def place_complex(body):
-    """Submit a complex order for real: {complex-order: {id, orders}, buying-power-effect, ...}."""
-    return request("POST", f"/accounts/{account()}/complex-orders", access_token(), body=body, timeout=CHECK)["data"]
-
-
 def cancel_complex(cid):
-    """Cancel a complex order: all its orders (a bracket's two)."""
+    """Cancel a complex order: all its orders (a bracket's two, placed before brackets were removed here or in tastytrade's own app)."""
     return request("DELETE", f"/accounts/{account()}/complex-orders/{cid}", access_token(), timeout=CHECK)["data"]
 
 
@@ -1019,7 +960,7 @@ def usable(bid, ask):
 class AutoMid:
     """Buy / sell `quantity` quickly and as far from the far side as it can: a limit order at the plain mid, (bid + ask) / 2 (Instrument.mid; sizes don't count), on the tick toward the fill side (buying: up, selling: down), of a book without any order of ours (quotes.Books). It doesn't chase the mid: sellers hit the best bid first, so the order stays while it is the best price on its side (keep(): the far side moving changes nothing; its place in line and partial fills are kept). Outbid (someone bids above it, buying; asks below it, selling), it is cancelled, the cancel confirmed (never skipped: the old order could fill meanwhile, and two working orders could overfill), and placed again at the mid of the quote that showed it outbid: that quote holds nothing of ours (the better price is someone else's, and our order isn't on the far side), so no fresh quote is waited for; a newer quote still outbidding it is taken instead. Every session the same way (no IOC): limit orders for that session (regular: Day). Its order ended by someone else (cancelled in tastytrade's own app, expired) stops the run. A cancel that can't be confirmed stops the run, and the order it left working at the broker is what the row goes on showing (_watch_stray). Shown as one order (summary()); its API orders are `children`."""
 
-    def __init__(self, aid, inst, side, quantity, tif, held, on_change, books=None, state=None, send=None):
+    def __init__(self, aid, inst, side, quantity, tif, held, on_change, books=None, state=None, send=None, closing=None):
         from .quotes import Books
         self.books = books or Books()  # (the session's, shared)
         # send(body): place an order and return it, however long its outcome takes to be known (the session's: Session.place, which shows it on the board meanwhile)
@@ -1031,8 +972,8 @@ class AutoMid:
         self.quantity = int(_num(quantity, "quantity"))
         if tif not in TIFS or tif == "IOC":
             raise ValueError("auto mid rests limit orders: tif Day, GTC or an extended / overnight one, not IOC")
-        build(inst, side, self.quantity, "Limit", "Day", "1", held=held)  # validate up front
-        self.held, self.on_change = held, on_change
+        build(inst, side, self.quantity, "Limit", "Day", "1", held=held, closing=closing)  # validate up front
+        self.held, self.on_change, self.closing = held, on_change, closing  # closing: open / close as a conditional order recorded it (None: by held)
         # a limit order for the order's session: Day (regular), Ext, Overnight (GTC ... -> ...)
         self.child_tif = "Day" if tif in ("Day", "GTC") else tif.replace("GTC ", "")
         self.children, self.fills = [], []  # API order ids; (price, quantity)
@@ -1045,7 +986,7 @@ class AutoMid:
         self.stopped = threading.Event()  # cancel(): ends a rest at once
         self.gone = threading.Event()     # close(): the session is quitting, stop watching
         self.time = datetime.now(timezone.utc).isoformat()
-        self.action = build(inst, side, self.quantity, "Limit", "Day", "1", held=held)["legs"][0]["action"]
+        self.action = build(inst, side, self.quantity, "Limit", "Day", "1", held=held, closing=closing)["legs"][0]["action"]
 
     def filled(self):
         return sum(q for _, q in self.fills)
@@ -1183,7 +1124,7 @@ class AutoMid:
                     break
                 self.price = self.inst.mid(book[0], book[1], self.side)  # toward the fill side
                 body = build(self.inst, self.side, self.quantity - self.filled(), "Limit",
-                             self.child_tif, self.price, held=self.held)
+                             self.child_tif, self.price, held=self.held, closing=self.closing)
                 body, tags = tagged(body)
                 self.tags.update(tags)  # (before it is sent: the list may see it before we do)
                 o = self.send(body)

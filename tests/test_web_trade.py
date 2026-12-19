@@ -32,7 +32,6 @@ def desk(monkeypatch, lookups):
     monkeypatch.setattr(orders, "session_at", lambda inst, allowed=None, t=None: NOW["session"])
     monkeypatch.setattr(orders, "trigger", lambda raw: (raw.upper(), "Equity"))
     monkeypatch.setattr(orders, "preview", lambda body: dry.append(body) or DEBIT)
-    monkeypatch.setattr(orders, "preview_complex", lambda body: dry.append(body) or DEBIT)
     monkeypatch.setattr(trade, "DRY_WAIT", 0)
     return dry
 
@@ -83,8 +82,6 @@ def test_bp_prices_by_order_type():
     assert trade.bp_prices("Limit", "", "", **q) == [q["mid"]]  # empty: it goes out at the mid
     assert trade.bp_prices("Stop Limit", "", "9.60", **q) == [D("9.60")]  # empty: a limit at the stop
     with pytest.raises(ValueError):
-        trade.bp_prices(orders.BRACKET, "", "9.60", **q)  # (a bracket's limit has no default)
-    with pytest.raises(ValueError):
         trade.bp_prices("Limit", "x", "", **q)
     with pytest.raises(ValueError):
         trade.bp_prices("Stop", "", "", **q)  # (no stop: nothing it would go out at)
@@ -105,7 +102,6 @@ def _form(inst, bp, mid, kind="Limit", price=None):
     t.inst, t.bp, t.type, t.stop = inst, bp, kind, trade.Field()
     t.margin, t.margin_busy, t.margin_wait, t.bp_err = None, False, Backoff(), Trouble()
     t.instr = lambda: inst
-    t.order_kind = lambda: kind
     t.price_now = lambda: price
     t.quote_price = lambda k: mid
     t.quote_old = False  # (a fresh quote)
@@ -203,19 +199,18 @@ def test_each_panel_keeps_its_own_quote(desk):
 
 def test_a_quote_click_never_touches_the_stop():
     t = trade.Trade.__new__(trade.Trade)
-    t.price, t.stop, t.type_now = trade.Field(), trade.Field("11.50"), ["Stop"]
-    t.order_kind = lambda: t.type_now[0]
-    t.set_type = lambda k: t.type_now.__setitem__(0, k)
+    t.price, t.stop, t.type = trade.Field(), trade.Field("11.50"), "Stop"
+    t.set_type = lambda k: setattr(t, "type", k)
     t.quote_price = lambda k: {"bid": D("11.60"), "ask": D("11.62")}[k]
     t.exact_text = lambda v: f"{v:f}"
     t.use_price("bid")  # a stop order: nothing
-    assert (t.order_kind(), t.price.get(), t.stop.get()) == ("Stop", "", "11.50")
-    t.type_now[0] = "Stop Limit"
+    assert (t.type, t.price.get(), t.stop.get()) == ("Stop", "", "11.50")
+    t.type = "Stop Limit"
     t.use_price("ask")  # the limit only
     assert (t.price.get(), t.stop.get()) == ("11.62", "11.50")
-    t.type_now[0] = "Market"
+    t.type = "Market"
     t.use_price("bid")
-    assert (t.order_kind(), t.price.get(), t.stop.get()) == ("Limit", "11.60", "11.50")
+    assert (t.type, t.price.get(), t.stop.get()) == ("Limit", "11.60", "11.50")
 
 
 # ---- the form ----
@@ -226,10 +221,11 @@ def test_a_new_panel_shows_the_default_form_and_reports_its_symbol(desk):
     assert hub.sent("hello") == [] and hub.sent("quote")[-1]["symbol"] == "F"  # (hello: the running panel's)
     assert {"symbol": "F"} in [m["state"] for m in hub.sent("state")]  # the layout restores it, the group follows
     assert f["type"] == orders.AUTO_MID and [c for _, c in p.parts["conf"]["types"]] == ["mid", "mkt", "lmt", "stp", "stl"]
-    assert f["rows"] == {"type": True, "after": False, "price": False, "stop": False, "session": True, "if": True, "last": False}
+    assert f["rows"] == {"type": True, "after": True, "price": False, "stop": False, "session": True, "if": True, "last": True}
+    assert p.parts["box:if"]["symbol"] == "" and p.parts["box:if"]["hint"] == "F"  # the if box's default, dim: the traded symbol
     assert f["cells"] == {"bid": "11.70", "mid": "11.705", "ask": "11.71", "pos": "pos -", "avail": "avail -"}
     assert f["tif"] == {"value": "day", "demo": True} and f["sess"] == {"value": "regular", "demo": True, "off": []}
-    assert all(v["text"] == "" for v in f["f"].values()) and f["f"]["price"]["hint"] == "" and f["f"]["after"]["hint"] == ""
+    assert all(v["text"] == "" for v in f["f"].values()) and f["f"]["price"]["hint"] == "" and len(f["f"]["after"]["hint"]) == 14
     assert p.parts["msgs"] == {"lines": [], "empty": "no order status"}
     assert f["busy"] is False and f["bp"]["buy"] == {"text": "-", "dim": True}
 
@@ -247,15 +243,19 @@ def test_a_type_empties_the_boxes_it_grays_out_and_a_later_one_brings_them_back(
     f = p.parts["form"]
     assert f["type"] == "Limit" and f["rows"]["price"] and not f["rows"]["stop"] and f["rows"]["after"]
     assert f["f"]["price"] == {"text": "11.50", "rev": p.price.rev, "hint": "11.50", "on": True}
-    ev(p, "type", t="Market")  # lmt -> mkt drops the price
+    ev(p, "type", t="Market")  # lmt -> mkt drops the price; the send time stays (mid, mkt, lmt can have one)
     f = p.parts["form"]
     assert f["f"]["price"]["text"] == "" and not f["f"]["price"]["on"] and f["f"]["after"]["text"] == "15:30"
     ev(p, "type", t="Stop Limit")  # a type that uses the box again: it comes back (a misclick undoes)
-    assert p.parts["form"]["f"]["price"]["text"] == "11.50" and p.parts["form"]["f"]["stop"]["on"]
-    ev(p, "type", t=orders.AUTO_MID)  # mid: no price, no times
     f = p.parts["form"]
-    assert [f["f"][k]["text"] for k in ("price", "after")] == ["", ""] and not f["rows"]["after"]
-    ev(p, "reset")  # forgotten with the form
+    assert f["f"]["price"]["text"] == "11.50" and f["f"]["stop"]["on"] and f["f"]["after"]["text"] == "" and not f["rows"]["after"]  # (stl: no send time)
+    ev(p, "type", t=orders.AUTO_MID)  # mid: no price; its send time back
+    f = p.parts["form"]
+    assert [f["f"][k]["text"] for k in ("price", "after")] == ["", "15:30"] and f["rows"]["after"]
+    ev(p, "type", t="Stop Limit")
+    ev(p, "input", f="stop", text="11")
+    ev(p, "reset")  # the boxes emptied, the type kept; what was emptied is forgotten with the form
+    assert p.type == "Stop Limit" and [p.price.get(), p.stop.get(), p.qty.get()] == ["", "", ""]
     ev(p, "type", t="Limit")
     assert p.parts["form"]["f"]["price"]["text"] == "" and p.parts["form"]["f"]["after"]["text"] == ""
     assert hub.sent("state")[-1]["state"]["type"] == "Limit"
@@ -266,9 +266,11 @@ def test_a_type_empties_the_boxes_it_grays_out_and_a_later_one_brings_them_back(
 def test_a_grayed_box_takes_no_text(desk):
     p, hub = opened()
     ev(p, "input", f="price", text="11.50")  # under mid: grayed
-    ev(p, "input", f="gte", text="12")       # no if symbol: grayed
     ev(p, "step", f="stop", d=1)
-    assert p.price.get() == "" and p.gte_price.get() == "" and p.stop.get() == ""
+    assert p.price.get() == "" and p.stop.get() == ""
+    ev(p, "type", t="Stop")
+    ev(p, "input", f="gte", text="12")       # under stp: grayed
+    assert p.gte_price.get() == ""
     ev(p, "input", f="qty", text="x" * 500)
     assert len(p.qty.get()) == trade.TEXT_MAX
 
@@ -393,94 +395,156 @@ def test_futures_have_no_session(desk):
     assert f["cells"]["mid"] == "7000.50" and f["cells"]["bid"] == "7000.25"
 
 
-# ---- conditions and brackets ----
+# ---- conditional orders ----
 def cond(p, symbol="AAPL"):
     ev(p, "pick", box="if", text=symbol)
     assert wait(lambda: p.cond_resolved)
     p.tick()
 
 
-def test_an_if_symbol_under_mid_makes_it_market_and_one_price_a_conditional_order(desk):
+def held_row(n=1, **kw):
+    """A conditional order as the session's orders list shows it."""
+    from kurumi_trade.conditions import Conditions
+    return Conditions.row({"id": f"if-{n}", "status": "waiting", "time": "t", "symbol": "F", "itype": "Equity", "side": "buy",
+                           "quantity": 1, "closing": False, "type": "Limit", "price": "11.71", "life": "day", "session": None,
+                           "cond": {"symbol": "AAPL", "instrument-type": "Equity", "comparator": "lte", "threshold": "300"}, **kw})
+
+
+def test_an_if_symbol_and_one_price_make_a_conditional_order_of_the_type_picked(desk):
     p, hub = opened()
     account(p, qty=None)
+    ev(p, "type", t="Limit")
+    assert p.parts["form"]["f"]["price"]["hint"] == "11.705"
     cond(p)
     f = p.parts["form"]
-    assert p.type == "Market" and p.cond == ("AAPL", "Equity") and f["rows"]["last"] and p.parts["box:if"]["symbol"] == "AAPL"
-    ev(p, "type", t="Limit")
+    assert p.type == "Limit" and p.cond == ("AAPL", "Equity") and f["rows"]["last"] and p.parts["box:if"]["symbol"] == "AAPL"
+    assert f["f"]["price"]["hint"] == ""  # no dim mid: it goes out later
+    ev(p, "input", f="after", text="15:30")  # with a send time too: watched from then on
     ev(p, "input", f="lte", text="300")
     ev(p, "input", f="qty", text="1")
-    assert p.order_kind() == "Limit" and p.cond_prices() == {"lte": "300"}
+    assert p.cond_prices() == {"lte": "300"} and p.held()
+    ev(p, "place", side="buy")
+    assert hub.sent("order")[-1]["price"] == ""  # (sent to be refused: "price: none entered")
+    reply(p, hub, ok=False, error="price: none entered")
+    ev(p, "input", f="price", text="11.705")
+    ev(p, "sess", v="extended")
+    NOW["session"] = None  # (closed now: a conditional order isn't refused for that)
     ev(p, "place", side="buy")
     req = hub.sent("order")[-1]
-    assert {k: req[k] for k in ("symbol", "side", "quantity", "type", "tif", "price", "if_symbol", "if_cmp", "if_price")} == \
+    assert {k: v for k, v in req.items() if k not in ("op", "ref", "id")} == \
         {"symbol": "F", "side": "buy", "quantity": "1", "type": "Limit", "tif": "Day", "price": "11.71",
-         "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"}
-    assert lines(p) == ["placing buy 1 F limit 11.71 (mid 11.705) if AAPL ≤ 300"]
-    reply(p, hub, ok=False, error="condition: AAPL is already ≤ 300")
-    assert lines(p)[-1] == "refused: condition: AAPL is already ≤ 300" and not p.busy
-    ev(p, "type", t=orders.AUTO_MID)  # mid can't wait on a condition: it goes, and comes back with a later type
+         "if_symbol": "AAPL", "if_lte": "300", "session": "extended", "after": "15:30"}
+    assert lines(p) == ["placing buy 1 F limit 11.71 (11.705 to the tick) after 15:30 if AAPL ≤ 300"]
+    reply(p, hub, ok=True, conditional=[held_row()])
+    assert p.last_oids == ["if-1"] and lines(p)[-1] == "buy to open 1 F limit 11.71 day if AAPL ≤ 300: waiting" and not p.busy
+    # the order it places once the condition is met is followed too (its origin)
+    placed = {**orders.summary(api_order(7, "Live")), "origin": "if-1"}
+    p.dispatch({"op": "orders", "orders": [placed]})
+    assert lines(p)[-1] == "buy to open 1 F limit 11.71 day: live"
+    ev(p, "type", t="Stop")  # stp, stl rest at tastytrade: no condition; it comes back with a later type
+    f = p.parts["form"]
     assert p.cond is None and p.parts["box:if"]["symbol"] == "" and p.lte_price.get() == ""
-    ev(p, "type", t="Limit")
-    assert p.cond == ("AAPL", "Equity") and p.lte_price.get() == "300"
+    assert not f["rows"]["if"] and not f["rows"]["last"] and not f["rows"]["after"]
+    ev(p, "type", t=orders.AUTO_MID)  # mid can have one
+    assert p.cond == ("AAPL", "Equity") and p.lte_price.get() == "300" and p.type == orders.AUTO_MID
     ev(p, "pick", box="if", text="")  # the if box emptied and confirmed: no condition, its prices gone
-    assert p.cond is None and p.lte_price.get() == "" and not p.parts["form"]["rows"]["last"]
+    assert p.cond is None and p.lte_price.get() == "" and not p.cond_prices() and p.after_at.get() == "15:30"  # (the send time is its own)
+    ev(p, "type", t="Limit")
+    assert p.parts["form"]["rows"]["after"] and p.after_at.get() == "15:30"  # (back once it can have one again)
+
+
+def test_a_price_alone_makes_it_conditional_on_the_traded_symbol(desk):
+    p, hub = opened()
+    account(p, qty=10)
+    ev(p, "type", t="Market")
+    assert not p.held()
+    ev(p, "input", f="lte", text="10")  # the ≤ box filled: conditional, on the if box's default
+    assert p.held() and p.cond is None
+    ev(p, "place", side="sell")
+    req = hub.sent("order")[-1]
+    assert {k: v for k, v in req.items() if k not in ("op", "ref", "id")} == \
+        {"symbol": "F", "side": "sell", "quantity": "10", "type": "Market", "tif": "Day", "if_symbol": "F", "if_lte": "10"}
+    assert lines(p) == ["placing sell 10 (pos) F market if F ≤ 10"]
+    reply(p, hub, ok=False, error="x")
+    ev(p, "input", f="lte", text="")  # emptied: an ordinary order again, sent now
+    NOW["session"] = "regular"
+    ev(p, "place", side="sell")
+    req = hub.sent("order")[-1]
+    assert "if_symbol" not in req and "after" not in req and not p.held()
+    reply(p, hub, ok=False, error="x")
+    ev(p, "input", f="after", text="15:30")  # a send time alone: held by the server too, no condition
+    NOW["session"] = None  # (closed now: it isn't refused for that)
+    ev(p, "place", side="sell")
+    req = hub.sent("order")[-1]
+    assert p.held() and {k: v for k, v in req.items() if k not in ("op", "ref", "id")} == \
+        {"symbol": "F", "side": "sell", "quantity": "10", "type": "Market", "tif": "Day", "after": "15:30"}
+    assert lines(p) == ["placing sell 10 (pos) F market after 15:30"]
+
+
+def test_an_options_default_if_symbol_is_its_underlying(desk, monkeypatch):
+    opt = orders.Instrument("Equity Option", "SPY   261218C00700000")
+    opt.underlying = "SPY"
+    monkeypatch.setattr(orders, "instrument", lambda s: opt)
+    p, hub = opened(symbol=".SPY261218C700")
+    assert p.parts["box:if"]["hint"] == "SPY" and p.cond_symbol() == "SPY"
 
 
 def test_an_if_symbol_without_a_price_is_sent_to_be_refused(desk):
     p, hub = opened()
     cond(p)
-    ev(p, "type", t="Limit")
     ev(p, "input", f="qty", text="1")
     ev(p, "place", side="buy")
-    assert hub.sent("order")[-1]["if_price"] == ""  # (the session names it: "condition: no price")
+    req = hub.sent("order")[-1]
+    assert req["if_price"] == "" and req["type"] == orders.AUTO_MID  # (the session names it: "condition price: none entered")
 
 
-def test_both_prices_make_a_bracket(desk):
+def test_both_prices_make_two_conditional_orders(desk):
     p, hub = opened()
     account(p, qty=10)
     cond(p, "F")
+    ev(p, "type", t="Market")
     ev(p, "input", f="gte", text="13")
-    assert p.order_kind() == "Market"
     ev(p, "input", f="lte", text="10")
     f = p.parts["form"]
-    assert p.order_kind() == orders.BRACKET and f["type"] is None and not f["rows"]["type"]  # the type buttons off
-    assert f["rows"]["price"] and f["rows"]["stop"] and f["f"]["price"]["hint"] == ""  # (no default would be safe)
-    NOW["session"] = None  # a resting closing order: regular, whenever placed
-    p.tick()
-    assert p.parts["form"]["sess"] == {"value": "regular", "demo": True, "off": ["extended", "overnight"]}
-    ev(p, "type", t="Limit")
-    assert p.type == "Market"  # (off)
-    ev(p, "input", f="price", text="13.00")
-    ev(p, "input", f="stop", text="10.00")
+    assert f["type"] == "Market" and f["rows"]["type"] and not f["rows"]["price"] and not f["rows"]["stop"]
+    ev(p, "type", t="Limit")  # the type buttons stay usable
+    ev(p, "type", t="Market")
+    NOW["session"] = None  # closed: it waits for regular hours
     ev(p, "tif", v="gtc")
     ev(p, "place", side="sell")
     req = hub.sent("order")[-1]
     assert {k: v for k, v in req.items() if k not in ("op", "ref", "id")} == \
-        {"symbol": "F", "side": "sell", "quantity": "10", "type": orders.BRACKET, "tif": "GTC", "price": "13.00",
-         "stop": "10.00", "if_symbol": "F", "if_gte": "13", "if_lte": "10"}
-    assert lines(p) == ["placing sell 10 (pos) F bracket 13.00 / 10.00 if F ≥ 13 or if F ≤ 10"]
-    lim = api_order(1, "Contingent", **{"order-type": "Limit", "price": "13.00"})
-    stp = api_order(2, "Contingent", **{"order-type": "Stop", "price": None, "stop-trigger": "10.00"})
-    reply(p, hub, ok=True, **{"complex-order": {"orders": [lim, stp]}})
-    assert p.last_oids == [1, 2] and len(lines(p)) == 3 and lines(p)[2].endswith("stop market 10.00 day: contingent")
-    ev(p, "input", f="lte", text="")  # one left: the type's order again
-    assert p.order_kind() == "Market" and p.parts["form"]["type"] == "Market"
+        {"symbol": "F", "side": "sell", "quantity": "10", "type": "Market", "tif": "GTC", "if_symbol": "F",
+         "if_gte": "13", "if_lte": "10"}
+    assert lines(p) == ["placing sell 10 (pos) F market if F ≥ 13 / if F ≤ 10"]
+    rows = [held_row(n, side="sell", closing=True, quantity=10, type="Market", price=None, life="gtc",
+                     cond={"symbol": "F", "instrument-type": "Equity", "comparator": c, "threshold": v})
+            for n, (c, v) in enumerate((("gte", "13"), ("lte", "10")), 1)]
+    reply(p, hub, ok=True, conditional=rows)
+    assert p.last_oids == ["if-1", "if-2"] and len(lines(p)) == 3
+    assert lines(p)[2] == "sell to close 10 F market gtc if F ≤ 10: waiting"
+    # the first to trigger closes the position; the other is cancelled by the server
+    p.dispatch({"op": "orders", "orders": [{**rows[1], "status": "Cancelled", "cancellable": False,
+                                            "error": "position is 0: nothing left for it to close"}]})
+    assert lines(p)[-2:] == ["cancelled", "position is 0: nothing left for it to close"]
 
 
-def test_an_orders_row_of_a_bracket_fills_the_bracket_in(desk):
+def test_an_orders_row_of_a_conditional_order_fills_it_in(desk):
+    from kurumi_trade.panels.orders import form_of
     p, hub = opened()
     ev(p, "type", t="Limit")
     ev(p, "input", f="price", text="1")
-    form = {"quantity": "10", "type": orders.BRACKET, "tif": "GTC", "price": "13.00", "stop": "10.00",
-            "condition": {"symbol": "F", "instrument-type": "Equity", "comparator": "gte", "threshold": "13"},
-            "stop_condition": {"symbol": "F", "instrument-type": "Equity", "comparator": "lte", "threshold": "10"}}
+    row = held_row(side="sell", closing=True, quantity=10, type="Market", price=None, life="gtc", session=None,
+                   cond={"symbol": "F", "instrument-type": "Equity", "comparator": "gte", "threshold": "13"})
+    form = form_of(row)
+    assert form["session_pick"] is None and form["tif"] == "GTC"
     p.dispatch({"op": "set", "symbol": "F", "reset": True, "form": form})
     assert p.parts["box:box"]["picked"] == "F"
     assert wait(lambda: p.resolved)
     p.tick()
-    assert p.order_kind() == orders.BRACKET and (p.qty.get(), p.price.get(), p.stop.get()) == ("10", "13.00", "10.00")
-    assert (p.gte_price.get(), p.lte_price.get(), p.cond) == ("13", "10", ("F", "Equity")) and p.parts["box:if"]["symbol"] == "F"
-    assert (p.tif, p.tif_set) == ("gtc", True) and p.form_next is None
+    assert (p.type, p.qty.get(), p.price.get()) == ("Market", "10", "")
+    assert (p.gte_price.get(), p.lte_price.get(), p.cond) == ("13", "", ("F", "Equity")) and p.parts["box:if"]["symbol"] == "F"
+    assert (p.tif, p.tif_set, p.session) == ("gtc", True, None) and p.form_next is None
     assert {"form": None} in [m["state"] for m in hub.sent("state")]  # applied once; not part of the saved layout
 
 
@@ -572,7 +636,8 @@ def test_placing_lines_name_the_prices_sent(desk):
     assert line == "placing buy 30 (pos) F stop market 3.90" and "price" not in req
     ev(p, "type", t="Limit")
     ev(p, "input", f="after", text="15:30")
-    assert placing()[0].endswith("limit 11.71 (mid 11.705) after 15:30") and hub.sent("order")[-1]["after"] == "15:30"
+    assert placing()[0].endswith("limit none after 15:30") and hub.sent("order")[-1]["price"] == ""  # (held: no dim mid; refused by name)
+    ev(p, "input", f="after", text="")
     account(p, qty=None)
     assert placing()[0].startswith("placing buy 85 (avail) F limit")
     account(p, qty=None, bp="0")
@@ -715,10 +780,10 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         s = shown(page, wid)
         assert s["title"] == "F" and s["reset"] == "reset"
         assert [n for n, _ in s["names"]] == ["type", "", "price", "stop", "", "qty", "time", "sess", "after", "if", "last", ""]
-        assert [n for n, off in s["names"] if off] == ["price", "stop", "after", "last"]  # under mid
+        assert [n for n, off in s["names"] if off] == ["price", "stop"]  # under mid
         assert s["types"] == [["mid", True, False], ["mkt", False, False], ["lmt", False, False], ["stp", False, False], ["stl", False, False]]
         assert s["cells"] == {"bid": "11.70", "mid": "11.705", "ask": "11.71", "pos": "pos -", "avail": "avail -"} and s["cellsOff"] == []
-        assert [k for k, v in s["f"].items() if v["off"]] == ["price", "stop", "after", "gte", "lte"] and not s["f"]["qty"]["off"]
+        assert [k for k, v in s["f"].items() if v["off"]] == ["price", "stop"] and not s["f"]["qty"]["off"]
         assert s["f"]["price"]["border"] == "rgb(74, 74, 74)" and s["f"]["qty"]["border"] == "rgb(184, 184, 184)"  # dim / active box borders
         assert s["stepsOff"] == ["price-", "price+", "stop-", "stop+"]
         assert s["drops"] == [["day", True, False], ["regular", True, False]]  # the defaults, dim
@@ -734,10 +799,10 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         page.locator(f'{sel} [data-type="lmt"]').click()
         assert wait(lambda: shown(page, wid)["types"][2] == ["lmt", True, False])
         s = shown(page, wid)
-        assert [n for n, off in s["names"] if off] == ["stop", "last"] and [k for k, v in s["f"].items() if v["off"]] == ["stop", "gte", "lte"]
+        assert [n for n, off in s["names"] if off] == ["stop"] and [k for k, v in s["f"].items() if v["off"]] == ["stop"]
         assert s["f"]["price"]["hint"] == "11.705" and s["stepsOff"] == ["stop-", "stop+"] and len(s["f"]["after"]["hint"]) == 14
         page.locator(f'{sel} [data-type="stp"]').click()
-        assert wait(lambda: [k for k, v in shown(page, wid)["f"].items() if v["off"]] == ["price", "gte", "lte"])
+        assert wait(lambda: [k for k, v in shown(page, wid)["f"].items() if v["off"]] == ["price", "after", "gte", "lte"])  # (stp: no send time, no condition)
 
         # typing: every change goes to the panel, and what comes back doesn't touch the box being typed in
         page.locator(f'{sel} [data-type="lmt"]').click()
@@ -768,7 +833,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         hub.cast({"op": "part", "id": wid, "name": "form", "value": p.parts["form"]})
         assert wait(lambda: price.input_value() == "11.709")
 
-        # the time and session boxes, the if box, a bracket
+        # the time and session boxes, the if box (two conditions; stp grays it)
         page.locator(f"{sel} .tcell > .box > .val").nth(0).click()
         page.locator("#pop .drop > div").nth(1).click()
         assert wait(lambda: p.tif == "gtc" and shown(page, wid)["drops"][0] == ["good till canceled", False, False])
@@ -779,12 +844,17 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         assert wait(lambda: p.cond == (".X", "Equity") and not shown(page, wid)["f"]["gte"]["off"])
         page.locator(f'{sel} input[data-f="gte"]').fill("13")
         page.locator(f'{sel} input[data-f="lte"]').fill("10")
-        assert wait(lambda: p.order_kind() == orders.BRACKET and all(off for _, _, off in shown(page, wid)["types"]))
+        assert wait(lambda: p.cond_prices() == {"gte": "13", "lte": "10"} and not any(off for _, _, off in shown(page, wid)["types"]))
         assert page.locator(f'{sel} [data-row="last"] .pre').all_inner_texts() == ["≥", "≤"]
-        page.locator(f'{sel} [data-type="mkt"]').click(force=True)  # (off)
+        page.locator(f'{sel} [data-type="stp"]').click()
+        assert wait(lambda: p.cond is None and cond.is_disabled() and shown(page, wid)["f"]["gte"]["off"])
+        page.locator(f'{sel} [data-type="mkt"]').click()
+        assert wait(lambda: p.cond == (".X", "Equity") and not cond.is_disabled() and p.cond_prices() == {"gte": "13", "lte": "10"})
         page.locator(f'{sel} .top .btn').click()  # reset
-        assert wait(lambda: p.type == orders.AUTO_MID and shown(page, wid)["f"]["price"]["text"] == "" and shown(page, wid)["drops"][0] == ["day", True, False])
-        assert p.cond is None and shown(page, wid)["types"][0] == ["mid", True, False]
+        assert wait(lambda: p.cond is None and shown(page, wid)["f"]["gte"]["text"] == "" and shown(page, wid)["drops"][0] == ["day", True, False])
+        assert p.type == "Market" and shown(page, wid)["types"][1] == ["mkt", True, False]  # the form emptied, the type the user's
+        page.locator(f'{sel} [data-type="mid"]').click()
+        assert wait(lambda: p.type == orders.AUTO_MID and shown(page, wid)["types"][0] == ["mid", True, False])
 
         # buy: placed at once through the session; the status lines with their time, the newest in view
         orders_sent = []

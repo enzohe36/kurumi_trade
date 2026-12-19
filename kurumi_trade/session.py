@@ -16,8 +16,9 @@ import time
 
 from .account import Account
 from .candles import Candles
+from .conditions import Conditions
 from .quotes import Books
-from . import api, orders, reminders
+from . import api, conditions, orders, reminders
 from .api import ApiError, access_token, request, why
 from .paths import RUN_DIR
 from .timing import CHECK, LATE, PACE, age
@@ -47,9 +48,9 @@ SILENT_S = 15    # no heartbeat from a window for this long: "not responding" (w
 
 
 class Session:
-    """Widget/service bookkeeping and request handling. spawn(kind, args) -> Popen-like (the server's panel: web/server.py Hub.spawn_panel)."""
+    """Widget/service bookkeeping and request handling. spawn(kind, args) -> Popen-like (the server's panel: web/server.py Hub.spawn_panel). conds_path: the file the conditional orders are kept in (None: not kept)."""
 
-    def __init__(self, spawn):
+    def __init__(self, spawn, conds_path=None):
         self.spawn = spawn
         self.lock = threading.RLock()
         self.widgets = {}   # id -> Widget
@@ -73,6 +74,7 @@ class Session:
         self.seen = {}      # problem key -> (message, time.time() first seen)
         self.next_auto = 1
         self.unsure_lines = {}  # board line -> key of its unknown outcome (dismiss())
+        self.conds = Conditions(self, conds_path)  # the conditional orders (watched once started: the server's main)
 
     # ---- widgets ----
     @staticmethod
@@ -122,6 +124,7 @@ class Session:
                 for f in self.dir.iterdir():
                     shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
             orders.clear_caches()
+            self.conds.insts.clear()
             reminders.clear()  # (kept in this process, where the panels run)
             with self.lock:
                 for i, w in old.items():
@@ -244,11 +247,13 @@ class Session:
         return {"ok": True}
 
     def wants(self, what):
-        """Whether a connected widget wants what ("orders", "account", "watchlists"); the orders also while an auto mid order works (its fills come with them) or an order's outcome is unknown."""
+        """Whether a connected widget wants what ("orders", "account", "watchlists"); the orders also while an auto mid order works (its fills come with them) or an order's outcome is unknown; the account also while a closing conditional order waits (it is cancelled once the position no longer holds what it closes)."""
         with self.lock:
             if any(what in w.want and w.conn for w in self.widgets.values()):
                 return True
-            return what == "orders" and (bool(self.unsure) or any(a.working() for a in self.auto.values()))
+            if what == "orders" and (bool(self.unsure) or any(a.working() for a in self.auto.values())):
+                return True
+        return what == "account" and self.conds.closing_waiting()
 
     def push(self, what, msg):
         """Send msg to every widget that wants what (outside the lock: a widget that doesn't read must not hold the session up)."""
@@ -334,68 +339,93 @@ class Session:
 
     # ---- orders ----
     def order(self, msg):
-        """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES, /MESZ6), side (buy|sell),
-        quantity, type, tif, price, stop; a condition (optional): if_symbol (AAPL, /ES, VIX, an option), if_cmp (gte|lte), if_price, if_action (route: send when met, the default; cancel). type=Bracket: an OCO closing a position on two conditions of if_symbol, if_gte and if_lte (its last ≥ / ≤): the side the position gains on (orders.gain_side) a limit at price, the side it loses on a stop market at stop (orders.build_bracket, as tastytrade requires one of each); refused when the gain side can't be told (if_symbol isn't the position or its underlying). Returns the API reply (order or complex-order, buying-power-effect, fee-calculation, order-costs, warnings).
-        after (optional, ET: "09:45", "12/11 09:45"): tastytrade sends the order only from then on (route-after; verified on a real order; a bracket's sides both take it, unverified live); not for auto mid; a time already past is refused. until (cancel-at) was removed: refused, not ignored, so no order is thought to cancel itself."""
+        """Place a stock, futures or option order (dry_run=true: preview only). Fields: symbol (F, /MES, /MESZ6), side (buy|sell), quantity, type (Auto Mid, Market, Limit; Stop, Stop Limit: resting at tastytrade, the backup that works without the server), tif, price, stop. Returns the API reply (order, buying-power-effect, fee-calculation, order-costs, warnings).
+        A condition (auto mid, market, limit only): if_symbol (AAPL, /ES, VIX, an option) and if_cmp (gte|lte) with if_price, or if_gte and / or if_lte (both: two orders, one per condition). The server holds the order and places it when if_symbol's last price is ≥ / ≤ the value (hold(), conditions.py); session (optional): the session it goes in (none: the one open then). Returns {"conditional": [rows]}.
+        after (optional, ET: "09:45", "12/11 09:45"; auto mid, market, limit): the server holds the order and places it from then on (with a condition: once that is met, watched from then on); a time already past is refused. Returns {"conditional": [row]}. until (cancel-at), brackets and tastytrade-held conditions (if_action) were removed: refused, not ignored."""
         if msg.get("until"):
             raise ValueError("until: no longer supported (cancel the order yourself)")
+        if msg.get("if_action"):
+            raise ValueError("if_action: no longer supported (the server sends the order when its condition is met)")
+        kind = msg.get("type", "Limit")
+        if kind == "Bracket":
+            raise ValueError("bracket: no longer supported (if_gte and if_lte make two conditional orders)")
         asked = time.time()
+        conds = self.cond_fields(msg)
+        code = orders.TYPE_CODE.get(kind, kind)
+        if conds and kind not in conditions.TYPES:
+            raise ValueError(f"{code}: no condition (it rests at tastytrade; mid, mkt and lmt can have one)")
         after = orders.order_time(msg.get("after"))
-        if after and msg.get("type") == orders.AUTO_MID:
-            raise ValueError("auto mid: no send time (it places its own orders)")
+        if after and kind not in conditions.TYPES:
+            raise ValueError(f"{code}: no send time (it rests at tastytrade; mid, mkt and lmt can have one)")
         try:
             inst = orders.instrument(msg["symbol"])
         except LookupError as e:
             raise ValueError(str(e)) from None
-        bracket = msg.get("type") == orders.BRACKET
-        cond = stop_cond = None
         held, _ = orders.position(inst)
-        if bracket:
-            if not msg.get("if_symbol"):
-                raise ValueError("bracket: an if symbol and both its ≥ and ≤ prices are needed")
-            try:
-                trig, _ = orders.trigger(msg["if_symbol"])
-            except LookupError as e:
-                raise ValueError(f"condition: {e}") from None
-            gain = orders.gain_side(inst, held, trig)
-            if gain is None:
-                raise ValueError("bracket: can't tell which of ≥ / ≤ is the gain side: "
-                                 + (f"no {inst.display} position" if not held else
-                                    f"{orders.short_symbol(trig)} isn't {inst.display} or its underlying"))
-            loss = "lte" if gain == "gte" else "gte"
-            cond = self.condition(trig, gain, msg.get(f"if_{gain}"), "route")        # the limit's
-            stop_cond = self.condition(trig, loss, msg.get(f"if_{loss}"), "route")   # the stop's
-        elif msg.get("if_symbol"):
-            if msg.get("type") == orders.AUTO_MID:
-                raise ValueError("auto mid can't have a condition (it places its own orders)")
-            cond = self.condition(msg["if_symbol"], msg.get("if_cmp"), msg.get("if_price"),
-                                  msg.get("if_action", "route"))
-        if msg.get("type") == orders.AUTO_MID:
+        if (conds or after) and not msg.get("dry_run"):
+            return self.hold(inst, msg, kind, held, conds, after)
+        if conds:  # a dry run: the order itself, once its conditions are checked
+            for cmp, price in conds:
+                self.condition(msg["if_symbol"], cmp, price, "route", met_ok=bool(after))
+        if kind == orders.AUTO_MID:
             return self.start_auto(inst, msg, held)
         what = f"{msg.get('side')} {msg.get('quantity')} {orders.short_symbol(inst.symbol)}"
-
-        def in_time():  # what was checked, and the price the user saw, must still hold
-            if age(asked) > LATE:
-                raise ValueError(f"not sent: the checks before it took over {LATE:g} s; try again")
-        if bracket:
-            body = orders.build_bracket(inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
-                                        msg.get("price"), msg.get("stop"), held, cond, stop_cond, after)
-            if msg.get("dry_run"):
-                return {"ok": True, "dry_run": True, **orders.preview_complex(body)}
-            in_time()
-            body, tags = orders.tagged(body)
-            data = self.tracked(lambda: orders.place_complex(body),
-                                lambda: (got := self.feed.tagged(tags)) and {"complex-order": {"orders": got}},
-                                f"bracket {what}")
-            for o in data["complex-order"]["orders"]:
-                self.feed.placed(o)
-            return {"ok": True, **data}
-        body = orders.build(inst, msg.get("side"), msg.get("quantity"), msg.get("type", "Limit"),
-                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held, cond, after)
+        body = orders.build(inst, msg.get("side"), msg.get("quantity"), kind,
+                            msg.get("tif", "Day"), msg.get("price"), msg.get("stop"), held)
         if msg.get("dry_run"):
             return {"ok": True, "dry_run": True, **orders.preview(body)}
-        in_time()
+        if age(asked) > LATE:  # what was checked, and the price the user saw, must still hold
+            raise ValueError(f"not sent: the checks before it took over {LATE:g} s; try again")
         return {"ok": True, **self.place(body, what)}
+
+    @staticmethod
+    def cond_fields(msg):
+        """The conditions a request asks for: [(gte|lte, price)]; [] for none. An if symbol without a price: one with none (refused as such)."""
+        both = [(c, msg.get(f"if_{c}")) for c in ("gte", "lte") if str(msg.get(f"if_{c}") or "").strip()]
+        if not msg.get("if_symbol"):
+            if both or msg.get("if_cmp") or msg.get("if_price"):
+                raise ValueError("condition: no if symbol")
+            return []
+        if msg.get("if_cmp") or not both:
+            both = [(msg.get("if_cmp") or "gte", msg.get("if_price"))] + both
+        if len({c for c, _ in both}) != len(both):
+            raise ValueError("condition: ≥ or ≤ given twice")
+        return both
+
+    def hold(self, inst, msg, kind, held, conds, after=None):
+        """Take a held order (a send time, a condition, or both), or two (one per condition), all checked before any is taken: what is fixed from here on (conditions.py) and each condition (condition(): not met already, unless it is only watched from a send time on)."""
+        side, tif = msg.get("side"), msg.get("tif", "Day")
+        price = str(orders._num(msg.get("price"), "price")) if kind == "Limit" else None  # (no dim mid: it would be the mid of another moment)
+        if tif not in orders.TIFS or tif == "IOC":
+            raise ValueError("tif: Day or GTC (or an extended / overnight one)")
+        body = orders.build(inst, side, msg.get("quantity"), "Market" if kind == "Market" else "Limit", "Day",
+                            price or "1", held=held)  # (the same checks as an order sent now)
+        leg = body["legs"][0]
+        session = None
+        if inst.type in ("Equity", "Equity Option"):
+            session = msg.get("session") or (orders.TIF_SESSION[tif] if orders.TIF_SESSION[tif] != "regular" else None)
+            if session is not None:
+                allowed = orders.sessions(inst)
+                if session not in orders.SESSIONS or (allowed and session not in allowed):
+                    raise ValueError(f"session: {inst.display} isn't traded in the {session} session on tastytrade")
+                if kind == "Market" and session != "regular":
+                    raise ValueError("session: mkt goes in regular hours only")
+        made = [self.condition(msg["if_symbol"], cmp, p, "route", met_ok=bool(after)) for cmp, p in conds] or [None]
+        try:
+            orders.load_hours()  # (a day order's end: the session date now)
+        except (ApiError, OSError, KeyError):
+            pass
+        life = "gtc" if tif.startswith("GTC") else "day"
+        now = time.time()
+        ends = conditions.expiry(inst, now) if life == "day" else None
+        if after and ends and after.timestamp() >= ends:
+            raise ValueError("after: past this day order's end (time: gtc)")
+        recs = [{"symbol": inst.symbol, "itype": inst.type, "underlying": getattr(inst, "underlying", None),
+                 "side": side, "quantity": leg["quantity"], "closing": leg["action"].endswith("Close"), "type": kind,
+                 "price": price, "life": life, "session": session,
+                 "expires": ends, "after": after.timestamp() if after else None,
+                 "cond": c and {k: c[k] for k in ("symbol", "instrument-type", "comparator", "threshold")}} for c in made]
+        return {"ok": True, "conditional": self.conds.add(recs)}
 
     def place(self, body, what):
         """Send a single order and follow it until its outcome is known (tracked())."""
@@ -409,8 +439,8 @@ class Session:
         return data
 
     @staticmethod
-    def condition(symbol, cmp, price, action):
-        """A checked condition: refused when its trigger has no last price, or when it is already met (tastytrade would act at once: most likely ≥ / ≤ mixed up)."""
+    def condition(symbol, cmp, price, action, met_ok=False):
+        """A checked condition: refused when its trigger has no last price, or when it is already met (it would act at once: most likely ≥ / ≤ mixed up; met_ok: not when it is only watched from a send time on)."""
         try:
             cond = orders.condition(symbol, cmp, price, action)
         except LookupError as e:
@@ -418,7 +448,7 @@ class Session:
         last = orders.last_price(cond["symbol"], cond["instrument-type"])
         if last is None:
             raise ValueError(f"condition: no last price for {orders.short_symbol(cond['symbol'])} to check it against")
-        if orders.condition_met(cond, last):
+        if orders.condition_met(cond, last) and not met_ok:
             raise ValueError(f"condition already met: {orders.short_symbol(cond['symbol'])} last {last:f} "
                              f"{orders.CMP[cond['comparator']]} {cond['threshold']} (it would act at once)")
         return cond
@@ -444,13 +474,15 @@ class Session:
                 self.dismissed.discard(key)
 
     def dismiss(self, key):
-        """The user gave up on an order whose outcome is unknown (the x on its board line)."""
+        """The x on a board line: the user gave up on an order whose outcome is unknown, or has read a conditional order's note."""
+        if self.conds.dismiss(key):  # (a conditional order's note)
+            return
         with self.lock:
             if key in self.unsure:
                 self.dismissed.add(key)
 
-    def start_auto(self, inst, msg, held):
-        """Auto mid: a background loop of mid-price limit orders until filled or cancelled."""
+    def start_auto(self, inst, msg, held, closing=None):
+        """Auto mid: a background loop of mid-price limit orders until filled or cancelled. closing: open / close as a conditional order recorded it (None: by held)."""
         if msg.get("dry_run"):
             raise ValueError("auto mid has no dry run")
         if msg.get("rest") not in (None, ""):  # (removed: each new book is checked at once)
@@ -458,7 +490,7 @@ class Session:
         with self.lock:
             aid, self.next_auto = f"auto-{self.next_auto}", self.next_auto + 1
         a = orders.AutoMid(aid, inst, msg.get("side"), msg.get("quantity"), msg.get("tif", "Day"),
-                           held, self.feed.publish, books=self.books, state=self.feed.state,
+                           held, self.feed.publish, books=self.books, state=self.feed.state, closing=closing,
                            send=lambda body: self.place(body, f"auto mid {msg.get('side')} "
                                                         f"{body['legs'][0]['quantity']} {orders.short_symbol(inst.symbol)}")["order"])
         with self.lock:
@@ -472,10 +504,13 @@ class Session:
             autos = list(self.auto.values())
         tags = {t for a in autos for t in list(a.tags)}
         children = {c for a in autos for c in list(a.children)}
-        return [o for o in items if o.get("tag") not in tags and o["order_id"] not in children] + [
-            a.summary() for a in autos]
+        return self.conds.merge([o for o in items if o.get("tag") not in tags and o["order_id"] not in children] + [
+            a.summary() for a in autos])
 
     def cancel(self, oid):
+        if isinstance(oid, str) and oid.startswith("if-"):  # a conditional order: nothing of it is at tastytrade
+            self.conds.cancel(oid)
+            return {"ok": True}
         if isinstance(oid, str) and oid.startswith("auto-"):
             a = self.auto.get(oid)
             if not a:
@@ -710,6 +745,10 @@ class Session:
             if quotes:
                 found["quotes"] = f"quotes: {quotes}"
             found.update(self.unsure)
+        found.update(self.conds.problems())
+        for k, t in self.conds.note_at.items():  # (a note keeps the time it was written, also after a restart)
+            if k in found and k not in self.seen:
+                self.seen[k] = (found[k], t)
         # remember when each began (a changed message keeps its start)
         self.seen = {k: (m, self.seen[k][1] if k in self.seen else now) for k, m in found.items()}
         lines = sorted((t0, k, f"{time.strftime('%H:%M:%S', time.localtime(t0))} {m}")

@@ -18,7 +18,7 @@ from kurumi_trade.market import NY  # noqa: E402
 
 results, placed, log = [], [], []
 lose = [None]  # what place() does instead of giving the answer (once)
-real = {n: getattr(orders, n) for n in ("place", "place_complex", "get")}
+real = {n: getattr(orders, n) for n in ("place", "get")}
 
 
 def guard(body):
@@ -36,13 +36,6 @@ def place(body):
     if lose[0]:
         how, lose[0] = lose[0], None
         how()
-    return data
-
-
-def place_complex(body):
-    guard(body)
-    data = real["place_complex"](body)
-    placed.extend(o["id"] for o in data["complex-order"]["orders"])
     return data
 
 
@@ -122,7 +115,7 @@ def fills(oids):
 
 
 def main():
-    orders.place, orders.place_complex, orders.get = place, place_complex, get
+    orders.place, orders.get = place, get
     orders.load_hours()
     if orders.session_at(orders.instrument("F")) != "regular":
         raise SystemExit("F's regular session isn't open")
@@ -137,6 +130,7 @@ def main():
         wid, win[kind] = s.open(kind), Conn()
         s.handle(win[kind], {"op": "hello", "id": wid, "want": want})
     s.account.start()
+    s.conds.start()  # (conditional orders: watched as in the server, not kept in a file)
     try:
         scenarios(s, win)
     except Exception as e:
@@ -151,6 +145,8 @@ def main():
 
 def clean(s):
     """Nothing this run placed keeps working, and the shares it bought are sold."""
+    for r in s.conds.waiting():
+        s.cancel(r["id"])
     for a in list(s.auto.values()):
         a.cancel()
         until(lambda: not a.working(), 10)
@@ -239,16 +235,22 @@ def scenarios(s, win):
     s.handle(None, {"op": "cancel", "order_id": placed[-1]})
     shown(placed[-1], "Cancelled")
 
-    # ---- held at tastytrade: a condition, a send time ----
-    oid = op(side="buy", type="Limit", price=str(far), if_symbol="F", if_cmp="gte", if_price=str((ask * 2).quantize(D("0.01"))))["order"]["id"]
-    check("a conditional order waits", shown(oid, "Contingent") is not None)
-    s.cancel(oid)
-    check("and cancels", shown(oid, "Cancelled") is not None)
-    later = datetime.now(NY) + timedelta(hours=1)
-    oid = op(side="buy", type="Limit", price=str(far), after=later.strftime("%H:%M"))["order"]["id"]
-    check("an order to send later waits", shown(oid, "Contingent") is not None)
-    s.cancel(oid)
-    check("and cancels", shown(oid, "Cancelled") is not None)
+    # ---- held here: a condition, a send time ----
+    n = len(placed)
+    rid = op(side="buy", type="Limit", price=str(far), if_symbol="F", if_cmp="gte", if_price=str((ask * 2).quantize(D("0.01"))))["conditional"][0]["order_id"]
+    check("a conditional order waits here, nothing of it at tastytrade", row(rid)["status"] == "Contingent" and len(placed) == n)
+    s.cancel(rid)
+    check("and cancels", row(rid)["status"] == "Cancelled")
+    when = (datetime.now(NY) + timedelta(seconds=10)).replace(microsecond=0)
+    rid = op(side="buy", type="Limit", price=str(far), after=when.strftime("%H:%M:%S"))["conditional"][0]["order_id"]
+    check("an order to send later waits here", row(rid)["status"] == "Contingent" and len(placed) == n)
+    t = until(lambda: s.conds.items[rid]["status"] == "done", 30)
+    late = s.conds.items[rid].get("done_at", 0) - when.timestamp()
+    check("and is placed as its time comes", t is not None and len(placed) == n + 1 and shown(placed[-1], "Live") is not None
+          and 0 <= late < 2, f"at tastytrade {late:.2f} s after it")
+    if len(placed) == n + 1:
+        s.cancel(placed[-1])
+        shown(placed[-1], "Cancelled")
 
     # ---- auto mid outbid (books 5% under the market: no fill) ----
     market, below = s.books, Below(far)
@@ -312,13 +314,33 @@ def scenarios(s, win):
     if r["ok"]:
         s.cancel(r["order"]["id"])
         shown(r["order"]["id"], "Cancelled")
+    # ---- conditional orders, held here: a stop and a take profit beside a stop resting at tastytrade ----
     hi, lo = (ask * D("1.05")).quantize(D("0.01")), far
-    r = op(side="sell", type="Bracket", price=str(hi), stop=str(lo - D("0.05")), if_symbol="F", if_gte=str(hi), if_lte=str(lo))
-    ids = placed[-2:] if r["ok"] else []
-    check("a bracket waits as two sides", ids and all(shown(i, "Contingent") is not None for i in ids), r.get("error", ""))
-    if ids:
-        s.cancel(ids[0])
-        check("cancelling one side cancels both", all(shown(i, "Cancelled") is not None for i in ids))
+    stop = op(side="sell", type="Stop", stop=str(lo - D("0.05")))  # the backup at tastytrade
+    r = op(side="sell", type="Limit", price=str(hi), if_symbol="F", if_gte=str(hi), if_lte=str(lo))
+    ids = [o["order_id"] for o in r.get("conditional", [])]
+    check("two conditional orders wait here, nothing of them at tastytrade", len(ids) == 2 and stop["ok"]
+          and all(row(i) and row(i)["status"] == "Contingent" and row(i)["action"] == "Sell to Close" for i in ids), r.get("error", ""))
+    if len(ids) == 2 and stop["ok"]:
+        shown(stop["order"]["id"], "Live", "Contingent")
+        rec = s.conds.items[ids[0]]  # its condition met (the price can't be moved: triggered by hand, as step() does)
+        with s.conds.lock:
+            rec["status"] = "firing"
+            s.conds.busy.add(("F", "sell"))
+        n = len(placed)
+        s.conds.fire(rec, "Day", hi)
+        sent = real["get"](placed[-1]) if len(placed) == n + 1 else {}
+        check("triggered: the resting stop is cancelled first, then its closing order is sent",
+              shown(stop["order"]["id"], "Cancelled") is not None and sent.get("status") in ("Live", "Routed", "Received")
+              and sent["legs"][0]["action"] == "Sell to Close" and rec.get("order") == placed[-1], f"{rec.get('error') or sent.get('status')}")
+        check("and the board says which order it cancelled", any(f"cancelled #{stop['order']['id']}" in t for t in s.conds.notes.values()))
+        if sent:
+            s.cancel(placed[-1])
+            shown(placed[-1], "Cancelled")
+        s.cancel(ids[1])
+        check("the other is cancelled by its x", row(ids[1])["status"] == "Cancelled")
+    elif stop["ok"]:
+        s.cancel(stop["order"]["id"])
 
     # ---- the stream drops ----
     a = s.account

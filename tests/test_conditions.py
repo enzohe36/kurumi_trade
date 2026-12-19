@@ -17,9 +17,17 @@ def test_condition_bodies(lookups):
         orders.condition("AAPL", ">=", "300")
     with pytest.raises(ValueError):
         orders.condition("AAPL", "lte", "")
-    body = orders.build("SPY", "buy", 1, "Limit", "Day", "100", cond=orders.condition("AAPL", "lte", "300"))
-    assert body["rules"] == {"conditions": [orders.condition("AAPL", "lte", "300")]}
     assert "rules" not in orders.build("SPY", "buy", 1, "Limit", "Day", "100")
+
+
+def test_build_takes_open_or_close_as_recorded(lookups):
+    act = lambda **kw: orders.build("F", "sell", 5, "Market", "Day", **kw)["legs"][0]["action"]
+    assert act(held=10) == "Sell to Close" and act(held=0) == "Sell to Open"  # by the position
+    assert act(held=10, closing=False) == "Sell to Open"  # as a conditional order recorded it
+    with pytest.raises(ValueError, match="at most 0 to close"):
+        act(held=0, closing=True)  # recorded closing, nothing left: never a short
+    with pytest.raises(ValueError, match="at most 3 to close"):
+        act(held=3, closing=True)
 
 
 def test_condition_met_and_text():
@@ -53,26 +61,6 @@ def test_summary_reads_rules_conditions():
     assert orders.summary(o)["condition"] == {"symbol": "QQQ", "instrument-type": "Equity",
                                               "comparator": "gte", "threshold": "641.2", "action": "route"}
 
-def test_session_refuses_a_condition_already_met_and_on_auto_mid(tmp_path, monkeypatch, lookups):
-    from test_session import make
-    s, _ = make(tmp_path, monkeypatch)
-    monkeypatch.setattr(orders, "position", lambda inst: (Decimal(0), None))
-    monkeypatch.setattr(orders, "last_price", lambda sym, kind: Decimal("352.86"))
-    previewed = []
-    monkeypatch.setattr(orders, "preview", lambda b: previewed.append(b) or {"order": {"status": "Contingent"}})
-    base = {"op": "order", "symbol": "SPY", "side": "buy", "quantity": 1, "type": "Limit", "tif": "Day",
-            "price": "100", "dry_run": True}
-    r = s.handle(None, {**base, "if_symbol": "AAPL", "if_cmp": "gte", "if_price": "300"})
-    assert not r["ok"] and "already met" in r["error"] and not previewed
-    r = s.handle(None, {**base, "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"})
-    assert r["ok"] and previewed[0]["rules"]["conditions"][0]["threshold"] == "300"
-    r = s.handle(None, {**base, "type": "Auto Mid", "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"})
-    assert not r["ok"] and "auto mid" in r["error"]
-    monkeypatch.setattr(orders, "last_price", lambda sym, kind: None)
-    r = s.handle(None, {**base, "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"})
-    assert not r["ok"] and "no last price" in r["error"]
-
-
 def test_order_times(lookups):
     from datetime import datetime
     from kurumi_trade.market import NY
@@ -87,8 +75,6 @@ def test_order_times(lookups):
     for bad, why in (("12:00", "passed"), ("9.45", "HH:MM"), ("02/30 09:45", "no such")):
         with pytest.raises(ValueError, match=why):
             orders.order_time(bad, now)
-    body = orders.build("F", "buy", 1, "Limit", "Day", "1.00", after=orders.order_time("13:05", now))
-    assert body["rules"] == {"route-after": "2026-12-10T18:05:00.000Z"}
     assert orders.time_text("2026-12-10T18:05:00.000Z") == "12/10 13:05"
     o = {"id": 1, "legs": [{"symbol": "F", "action": "Buy to Open", "quantity": 1}], "order-type": "Limit",
          "time-in-force": "Day", "status": "Contingent", "size": 1, "price": "1.0",
@@ -107,10 +93,11 @@ def test_session_refuses_bad_times(tmp_path, monkeypatch, lookups):
     assert not s.handle(None, {**base, "after": "00:00"})["ok"]                        # passed
     r = s.handle(None, {**base, "until": "12/31 15:00"})  # removed: refused, not ignored
     assert not r["ok"] and "until" in r["error"] and not sent
-    r = s.handle(None, {**base, "type": "Auto Mid", "after": "12/31 10:00"})
-    assert not r["ok"] and "auto mid" in r["error"]
+    for kind, code in (("Stop", "stp"), ("Stop Limit", "stl")):  # they rest at tastytrade as they are
+        r = s.handle(None, {**base, "type": kind, "stop": "1", "after": "12/31 10:00"})
+        assert not r["ok"] and r["error"].startswith(f"{code}: no send time") and not sent
     r = s.handle(None, {**base, "after": "12/31 10:00"})
-    assert r["ok"] and set(sent[-1]["rules"]) == {"route-after"}
+    assert r["ok"] and "rules" not in sent[-1]  # (a dry run: the order itself; the server holds it until then, nothing of that is tastytrade's)
 
 
 def test_empty_price_is_refused_by_name(lookups):

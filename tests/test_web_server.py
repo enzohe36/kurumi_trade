@@ -214,3 +214,31 @@ def test_an_order_through_the_server_is_sent(tmp_path, monkeypatch, lookups):
     with running(tmp_path, monkeypatch) as (hub, url):
         r = hub.handle(None, {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Limit", "price": "1.00", "tif": "Day"})
         assert r["ok"] and r["order"]["id"] == 1 and len(placed) == 1
+
+
+def test_a_conditional_order_through_the_server_is_held_kept_and_shown(tmp_path, monkeypatch, lookups):
+    import json
+    from decimal import Decimal
+    from kurumi_trade import orders
+    placed = []
+    monkeypatch.setattr(orders, "place", lambda body: placed.append(body))
+    monkeypatch.setattr(orders, "position", lambda inst: (Decimal(0), None))
+    monkeypatch.setattr(orders, "last_price", lambda sym, kind: Decimal("310"))
+    monkeypatch.setattr(orders, "load_hours", lambda: None)
+    with running(tmp_path, monkeypatch) as (hub, url):
+        msg = {"op": "order", "symbol": "F", "side": "buy", "quantity": 1, "type": "Market", "tif": "GTC",
+               "if_symbol": "AAPL", "if_cmp": "lte", "if_price": "300"}
+        r = hub.handle(None, msg)
+        assert not r["ok"] and "aren't watched" in r["error"]  # (a server whose main didn't start the watch takes none)
+        hub.conds.started = True
+        hub.feed.store.answer([], time.time())
+        r = hub.handle(None, msg)
+        assert r["ok"] and r["conditional"][0]["order_id"] == "if-1" and not placed
+        kept = json.loads((tmp_path / "conditions.json").read_text())  # in the server's data folder: there after a restart
+        assert [(x["id"], x["status"], x["life"]) for x in kept["items"]] == [("if-1", "waiting", "gtc")]
+        assert [o["order_id"] for o in hub.feed.list()] == ["if-1"]
+        hub.conds.note("if-9 sell 1 F mkt if F ≤ 10: rejected: no")  # its notes are board lines with an x
+        line, = [x for x in hub.board_lines() if "if-9" in x["text"]]
+        hub.browser_event(None, {"op": "dismiss", "key": line["key"]})
+        assert not [x for x in hub.board_lines() if "if-9" in x["text"]]
+        assert hub.handle(None, {"op": "cancel", "order_id": "if-1"}) == {"ok": True} and hub.feed.list()[0]["status"] == "Cancelled"

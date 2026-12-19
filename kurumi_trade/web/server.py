@@ -88,7 +88,7 @@ class Browser:
 
 class Hub(Session):
     def __init__(self):
-        super().__init__(self.spawn_panel)
+        super().__init__(self.spawn_panel, DATA_DIR / "conditions.json")
         self.panels = {}       # id -> its running panel
         self.prefetch = False  # main() turns it on (fetch_ahead; tests are offline)
         self.browsers = set()
@@ -158,7 +158,7 @@ class Hub(Session):
         """The active problems for the page: when each began (the page shows it in its own time zone), its text, and the key to dismiss it by (an order's unknown outcome)."""
         self.problems()
         with self.lock:
-            return [{"t": t0, "text": m, **({"key": k} if k in self.unsure else {})}
+            return [{"t": t0, "text": m, **({"key": k} if k in self.unsure or k in self.conds.notes else {})}
                     for k, (m, t0) in sorted(self.seen.items(), key=lambda kv: (kv[1][1], kv[0]))]
 
     def late(self, seen):
@@ -357,6 +357,7 @@ def main(argv=None):
     hub.prefetch = True
     control = ipc.serve(CONTROL_SOCK, hub.handle)
     hub.account.start()
+    hub.conds.start()
     threading.Thread(target=hub.watch_sleep, daemon=True).start()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: hub.stop.set())

@@ -24,7 +24,7 @@ python3 -m kurumi_trade --host 10.0.0.1   # a VPN interface's address
 - The widgets are panels on a grid in the page. The controller panel's box lists them: click it (or type part of a name), Enter or a click opens one.
 - Panels open last time are reopened in the same places, with the same symbols (`data/layout.json`), in every browser that has the page open.
 - Starting it again while it runs does nothing: the second one exits.
-- Stop it with Ctrl-C in the terminal (or `python3 -m kurumi_trade.client quit`). Auto mid runs stop; the layout is kept for next time.
+- Stop it with Ctrl-C in the terminal (or `python3 -m kurumi_trade.client quit`). Auto mid runs stop; the layout and the conditional orders are kept for next time (a conditional order is only watched while the server runs).
 - There is no encryption of its own: it is meant to be reached only through a VPN (or on this machine). Never bind it to a public address.
 
 To keep the terminal free, start it in the background:

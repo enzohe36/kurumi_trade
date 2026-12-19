@@ -144,6 +144,7 @@ export default class Trade extends View {
       if (e.input.disabled === v.on) setEnabled(e, v.on);
       for (const b of e.steps || []) b.classList.toggle('off', !v.on);
     }
+    if (this.cond.input.disabled === F.rows.if) setEnabled(this.cond, F.rows.if);  // (stp, stl: no condition)
     this.tif.set({ value: F.tif.value, demo: F.tif.demo });
     this.sess.set({ value: F.sess.value, demo: F.sess.demo, off: F.sess.off, enabled: F.rows.session });
     for (const [side, s] of Object.entries(this.sides)) {
