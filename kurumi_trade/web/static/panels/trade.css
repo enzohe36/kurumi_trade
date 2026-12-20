@@ -1,13 +1,14 @@
-/* The trade panel's form (static/panels/trade.js). Heights as panels/trade.py counts them (FORM_PX): a button row 18 px, a box row 24 px, 1 px under each, buy / sell 34 px, 1 px more above it. */
+/* The trade panel's form (static/panels/trade.js). Heights as panels/trade.py counts them (FORM_PX): a button row 18 px, a box row 20 px, buy / sell 34 px. A group is a name's rows (bid / mid / ask with price, pos / avail with qty): 1 px inside a group, 5 px between groups, 1 px more above buy / sell. */
 .trade .tform { flex: 0 0 auto; padding: 0 4px; display: flex; flex-direction: column; }
-.trade .trow { display: flex; align-items: center; margin-bottom: 1px; }
-.trade .trow .btn { height: 18px; line-height: 18px; }
+.trade .trow { display: flex; align-items: center; margin-bottom: 5px; }
+.trade .trow[data-row="quote"], .trade .trow[data-row="shares"] { margin-bottom: 1px; }
 .trade .trow.sides { margin-top: 1px; margin-bottom: 0; }
 .trade .tname { flex: 0 0 calc(var(--cw) * 6); color: var(--fg); white-space: pre; }
 .trade .tname.off { color: var(--dim); }
-.trade .tcell { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px; }
+.trade .tcell { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 1px; }  /* buttons 1 px apart, as everywhere; two boxes 4 px (below); their widths in whole px: trade.js even */
 .trade .tcell > .btn { flex: 1 1 0; min-width: 0; }
 .trade .tcell > .box { flex: 1 1 0; width: auto; margin-left: 0; }
+.trade .tcell > .box + .box { margin-left: 3px; }
 .trade .box > input:focus::placeholder { color: transparent; }
 .trade .steps { flex: 0 0 auto; display: flex; }
 .trade .steps > .btn { width: calc(var(--cw) * 3); }

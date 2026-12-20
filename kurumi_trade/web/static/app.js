@@ -156,6 +156,7 @@ class Controller extends View {
     this.chip.el.remove();
     win.setTitle('kurumi trade');
     const { box, input } = entry(this.left, 'w-list', 'widget');
+    box.style.marginLeft = '4px';  // (no chip before it: its border 8 px from the panel's edge, as every visible thing)
     this.arrow = h('div', 'arrow', '▾');
     box.append(this.arrow);
     this.addBox = box; this.input = input; this.list = null; this.matches = [];

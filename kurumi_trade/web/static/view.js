@@ -2,6 +2,8 @@
 import { net } from './net.js';
 import { h, Chip, SymbolBox, Buttons, Table, note, CW } from './ui.js';
 
+const EDGE = 4;  // what a visible thing (a box's border) keeps from a top row's ends, the panel's own 4 px margin more: 8 px from the panel's edge
+
 export class View {
   constructor(win) {
     this.win = win; this.id = win.id; this.body = win.body;
@@ -55,7 +57,7 @@ export class View {
     }
     if (g && wanted) {
       const min = g.offsetWidth, max = 20 * CW + 4;
-      g.style.width = Math.max(min, Math.min(max, min + Math.floor(w - left - taken))) + 'px';
+      g.style.width = Math.max(min, Math.min(max, min + Math.floor(w - left - taken - (this.buttons ? 0 : EDGE)))) + 'px';  // (a box's border stays EDGE px inside the row: 8 px from the panel's edge, as every visible thing; a button's outline may reach the row's end)
     }
   }
 

@@ -4,7 +4,7 @@
   --sel: #4f4f4f; --sel-hover: #6a6a6a; --up: #39ff88; --dn: #ff5c57; --edge: #333333;
   --g1: #027ff5; --g2: #f58800; --g3: #ff5a87;
   --rh: 18px;      /* a list row */
-  --top: 24px;     /* a top row: a box's height */
+  --top: 20px;     /* a top row: a box's height, a row of text (--rh) and its border above and under it, so a button (--rh) is as tall as a box's inside */
   --bar: 24px;     /* a panel's title bar: a row of text (--rh), 3 px above and under it (the line under it included) */
   --cw: 7px;       /* a char: the font's own width evened out to whole px by letter spacing (ui.js measure), so columns line up the same in every browser */
 }
@@ -67,10 +67,10 @@ input::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .box > .arrow { flex: 0 0 auto; padding: 0 3px 0 calc(var(--cw) * 1); color: var(--fg); }
 .box.off > .arrow { color: var(--dim); }
 .w-default { width: calc(calc(var(--cw) * 20) + 4px); } .w-long { width: calc(calc(var(--cw) * 25) + 4px); } .w-list { width: calc(calc(var(--cw) * 12) + 5px); }
-.w-watch { width: calc(calc(var(--cw) * 13) + 6px); } .w-chart { width: calc(calc(var(--cw) * 9) + 6px); }
+.w-watch { width: calc(calc(var(--cw) * 13) + 6px); } .w-chart { width: calc(calc(var(--cw) * 9) + 8px); }
 .txt.red { color: var(--dn); padding-left: 0; }
 .txt { padding: 0 calc(var(--cw) * 1); color: var(--fg); } .txt.dim { color: var(--dim); }
-.btn { text-align: center; line-height: 20px; height: 20px; white-space: pre; color: var(--fg); flex: 0 0 auto; overflow: hidden; }
+.btn { text-align: center; line-height: var(--rh); height: var(--rh); white-space: pre; color: var(--fg); flex: 0 0 auto; overflow: hidden; }
 .btn:hover { background: var(--hover); color: var(--hi); }
 .btn.sel { background: var(--sel); color: var(--hi); } .btn.sel:hover { background: var(--sel-hover); }
 .btn.off, .btn.off:hover { background: var(--bg); color: var(--dim); }

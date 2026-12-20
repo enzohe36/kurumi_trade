@@ -259,7 +259,7 @@ def test_a_new_panel_shows_the_default_form_and_reports_its_symbol(desk):
 
 
 def test_least_height_is_the_form_the_rule_and_three_status_rows():
-    assert trade.FORM_PX == 292 and trade.LEAST_PX == 420  # (whole cells: exactly 3 status rows at the least height)
+    assert trade.FORM_PX == 296 and trade.LEAST_PX == 420  # (whole cells: exactly 3 status rows at the least height)
     assert trade.Trade.CELLS == (5, 14) and trade.Trade.LEAST == (5, 14)  # 420 px: whole cells
 
 
@@ -804,7 +804,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
     assert wait(lambda: p.quote)
     with browser_page(url) as page:
         sel = f'.panel[data-id="{wid}"]'
-        assert wait(lambda: shown(page, wid)["cells"].get("mid") == "11.705")
+        assert wait(lambda: shown(page, wid)["cells"].get("mid") == "11.705" and shown(page, wid)["widths"][:3] == [62, 62, 61])  # (the buttons' shares follow the cell's width a frame later)
         s = shown(page, wid)
         assert s["title"] == "F" and s["reset"] == "reset"
         assert [n for n, _ in s["names"]] == ["type", "", "price", "stop", "", "qty", "time", "sess", "after", "if", "last", ""]
@@ -820,7 +820,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         assert s["status"] == "no order status"
         # sizes: the form's height as the panel counts it (its least height), the rest the status section's; bid / mid / ask fill the value column
         assert s["formH"] == p.parts["conf"]["form_px"] == trade.FORM_PX and s["statusH"] == 420 - (trade.LEAST_PX - 54)
-        assert s["valueW"] == 5 * 49 - 58 and s["pad"] in ("", "0px") and all(abs(w - (187 - 8) / 3) < 0.05 for w in s["widths"][:3]), s["widths"]
+        assert s["valueW"] == 5 * 49 - 58 and s["pad"] in ("", "0px") and s["widths"][:3] == [62, 62, 61], s["widths"]  # (1 px apart, in whole px: the px left over to the first ones)
         assert page.locator(f"{sel} .tstatus .board").evaluate("e => getComputedStyle(e).userSelect") == "text"  # to select and copy
 
         # a type click: the panel grays the boxes the type doesn't use; the dim price is the mid now

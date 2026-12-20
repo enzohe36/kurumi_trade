@@ -203,7 +203,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert rows(page, pf)[:2] == [["symbol", "qty", "avg", "mark", "p/l"], ["F", "100", "11.50", "11.91", "+41.00"]]
         assert page.locator(f'.panel[data-id="{pf}"] .top .txt').inner_text() == "net 12345.67      bp 2345.60"
         heights = page.evaluate(f"[...document.querySelectorAll('.panel[data-id=\"{pf}\"] .sec')].map(s => s.getBoundingClientRect().height)")
-        assert heights[1] == 54 and heights[0] == 420 - 24 - 4 - 24 - 9 - 4 - 9 - 54  # 3 rows of reminders at the bottom, the rest the positions'
+        assert heights[1] == 54 and heights[0] == 420 - 24 - 4 - 20 - 9 - 4 - 9 - 54  # 3 rows of reminders at the bottom, the rest the positions'
         assert page.locator(f'.panel[data-id="{pf}"] .sec').nth(1).inner_text() == "no reminders"
         # taller than 14 cells, a new one: the positions stay as they are, the reminders take the rest (as trade's status)
         sizes = lambda: page.evaluate(f"[...document.querySelectorAll('.panel[data-id=\"{pf}\"] .sec')].map(s => s.getBoundingClientRect().height)")
@@ -214,7 +214,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert wait(lambda: sizes() == [heights[0], 54 + 150])
         # the least height: 6 cells hold 3 rows of positions and 3 of reminders
         hub.set_cell(pf, [*hub.widgets[pf].state["cell"][:2], 6, 6])
-        assert wait(lambda: page.evaluate(f"[...document.querySelectorAll('.panel[data-id=\"{pf}\"] .sec')].map(s => s.getBoundingClientRect().height)") == [52, 54])
+        assert wait(lambda: page.evaluate(f"[...document.querySelectorAll('.panel[data-id=\"{pf}\"] .sec')].map(s => s.getBoundingClientRect().height)") == [56, 54])
         # the list box, the symbol box grown into what is left, an x click deletes
         deleted = []
         hub.panels[wl].delete = lambda sym: deleted.append(sym)
@@ -222,7 +222,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert wait(lambda: deleted == ["QQQ"])
         d, s = box(page, f'.panel[data-id="{wl}"] .w-list'), box(page, f'.panel[data-id="{wl}"] .w-watch')
         px = hub.widgets[wl].state["cell"][0] * 49
-        assert d[2] == 89 and s[0] == d[0] + d[2] + 12 and s[0] + s[2] == px + 245 - 4
+        assert d[2] == 89 and s[0] == d[0] + d[2] + 12 and s[0] + s[2] == px + 245 - 8  # (the box's border 8 px from the panel's edge, as everything visible)
         assert not page.errors
 
 

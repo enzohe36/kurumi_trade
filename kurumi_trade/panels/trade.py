@@ -47,13 +47,13 @@ QTY_CHARS = 5  # pos / avail are sized for quantities up to 5 chars ("pos 10000"
 TICK = 0.1     # s between looks at what changed (the clock, the quote's age, what the threads brought)
 TEXT_MAX = 64  # chars of a typed box that are kept
 FIELDS = ("price", "stop", "qty", "after", "gte", "lte")  # the boxes the user types in, as the page names them
-DEFAULT_COLS, DEFAULT_ROWS = 5, 14  # a new panel's size in grid cells: its least height too (the form and 3 status rows)
-# The form's height in the page, px (static/panels/trade.css has the same numbers; tests/test_web_trade.py checks them against the page): its 3 button rows (type, bid / mid / ask, pos / avail) and 8 box rows (price, stop, qty, time, sess, after, if, last), ROW_GAP under each, then buy / sell (two lines), ROW_GAP more above it.
-BTN_PX, BOX_PX, ROW_GAP, SIDE_PX = 18, 24, 1, 34  # (kept tight: button rows a row of text, rows 1 px apart, buy / sell just its two lines, so the form and exactly 3 status rows fill 14 cells, 420 px, every panel's default height)
-FORM_PX = 3 * BTN_PX + 8 * BOX_PX + 11 * ROW_GAP + ROW_GAP + SIDE_PX
-# The panel's least height (CLAUDE.md, Messages): the form (the main section, not scrollable: never compressed), the rule and 3 status rows, under the title bar (24 px), the body's padding (2 x 4), the top row (24) and its rule (9); rounded to the nearest whole cells (30 px), not up: what that takes comes off the status section.
+DEFAULT_COLS, DEFAULT_ROWS = 5, 14  # a new panel's size in grid cells its least height too (the form and 3 status rows)
+# The form's height in the page, px (static/panels/trade.css has the same numbers; tests/test_web_trade.py checks them against the page): its 3 button rows (type, bid / mid / ask, pos / avail) and 8 box rows (price, stop, qty, time, sess, after, if, last), in groups, a name's rows (bid / mid / ask with price, pos / avail with qty): ROW_GAP inside a group, GROUP_GAP between groups (9 of them), then buy / sell (two lines), ROW_GAP more above it.
+BTN_PX, BOX_PX, ROW_GAP, GROUP_GAP, SIDE_PX = 18, 20, 1, 5, 34  # (button rows a row of text, a box a row of text in its border, buy / sell just its two lines; the groups GROUP_GAP apart, so the form and exactly 3 status rows fill 14 cells, 420 px, every panel's default height: its status section starts level with the portfolio's reminders)
+FORM_PX = 3 * BTN_PX + 8 * BOX_PX + 2 * ROW_GAP + 9 * GROUP_GAP + ROW_GAP + SIDE_PX
+# The panel's least height (CLAUDE.md, Messages): the form (the main section, not scrollable: never compressed), the rule and 3 status rows, under the title bar (24 px), the body's padding (2 x 4), the top row (a box's height) and its rule (9); rounded to the nearest whole cells (30 px), not up: what that takes comes off the status section.
 GRID_PX = (49, 30)  # a grid cell of the page
-LEAST_PX = 24 + 2 * 4 + 24 + 9 + FORM_PX + 9 + 3 * 18
+LEAST_PX = 24 + 2 * 4 + BOX_PX + 9 + FORM_PX + 9 + 3 * 18
 LEAST_ROWS = int(LEAST_PX / GRID_PX[1] + 0.5)
 
 

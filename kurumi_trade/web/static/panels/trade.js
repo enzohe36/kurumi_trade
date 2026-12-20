@@ -38,6 +38,7 @@ export default class Trade extends View {
       r.append(lab, cell);
       this.form.append(r);
       this.rows[name] = { r, lab, cell };
+      queueMicrotask(() => this.cellRo.observe(cell));
       return cell;
     };
     // a row of buttons of one text each, together as wide as the boxes, one width, GAP apart, text centered
@@ -70,6 +71,7 @@ export default class Trade extends View {
     };
 
     this.typeCell = row('type', 'type');  // (its buttons: the conf part)
+    this.cellRo = new ResizeObserver(() => this.even());  // (a cell's width changes with the panel's and with the value column's steps: its buttons' shares follow)
     for (const b of valueButtons(row('quote', ''), ['bid', 'mid', 'ask'], k => this.send('use', { k }))) this.cellsEl[b.dataset.k] = b;
     valueBox(row('price', 'price'), 'price', true);
     valueBox(row('stop', 'stop'), 'stop', true);
@@ -198,8 +200,20 @@ export default class Trade extends View {
     }
   }
 
+  // A value cell's buttons (or its two boxes) share its width in whole px: equal, the px left over one each to the first ones.
+  even() {
+    for (const { cell } of Object.values(this.rows)) {
+      const kids = [...cell.children];
+      if (kids.length < 2) continue;
+      const gaps = kids.slice(1).reduce((a, k) => a + (k.classList.contains('box') ? 4 : 1), 0);
+      const room = cell.clientWidth - gaps, base = Math.floor(room / kids.length), over = room - base * kids.length;
+      kids.forEach((k, i) => { k.style.flex = `0 0 ${base + (i < over ? 1 : 0)}px`; });
+    }
+  }
+
   resize() {
     this.stepWidth();
+    this.even();
     this.draw();
   }
 
