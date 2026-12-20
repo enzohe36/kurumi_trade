@@ -14,7 +14,7 @@ from ..timing import LATE
 FULL_SYMBOL_CHARS = 24  # the long box: the longest symbols, futures options ("./ESZ6 EW2Z6 261211C6040"), in full (trade's value boxes)
 BOX_SYMBOL = ".GOOGL261209C282.5"  # the symbol a symbol search box shows in full: an equity option
 BOX_CHARS = len(BOX_SYMBOL) + 1     # the box: BOX_SYMBOL and a char more
-LIST_CHARS = 10  # a list box: the text it holds in full ("minicharts", the longest widget kind)
+LIST_CHARS = 9  # a list box: the text it holds in full ("watchlist", "portfolio"; a longer one, "minicharts", is cut with "…" in the box and in full in its list)
 KINDS = {"Index": "index", "Future": "future", "Cryptocurrency": "crypto"}
 
 
@@ -31,12 +31,6 @@ def exact_first(q, items):
         return items
     return [{"symbol": d.get("symbol") or Q, "description": d.get("description"),
              "instrument-type": "Index" if d.get("is-index") else "Equity", "etf": d.get("is-etf")}] + items
-
-
-def date_text(iso):
-    """A date with its year, as the project writes one: MM/DD/YYYY ("2026-12-18" -> "12/18/2026")."""
-    s = str(iso or "")
-    return f"{s[5:7]}/{s[8:10]}/{s[:4]}" if len(s) >= 10 else s
 
 
 def _root_of(sym):
@@ -68,7 +62,7 @@ def futures_listed(q, items, access=None):
         return items
     head = next((it for it in items if it["symbol"].upper() == root),
                 {"symbol": root, "description": None, "instrument-type": "Future"})
-    contracts = [{"symbol": f["symbol"], "description": date_text(f.get("expiration-date"))
+    contracts = [{"symbol": f["symbol"], "description": (orders.future_label(f) or "")
                   + (" closing only" if f.get("is-closing-only") else ""), "instrument-type": "Future"}
                  for f in sorted(listed, key=lambda f: f.get("expiration-date", ""))
                  if f["symbol"].upper().startswith(Q)]

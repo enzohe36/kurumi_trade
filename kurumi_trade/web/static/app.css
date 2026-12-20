@@ -66,7 +66,7 @@ input::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .box > .val.dim, .box.off > .val { color: var(--dim); }
 .box > .arrow { flex: 0 0 auto; padding: 0 3px 0 calc(var(--cw) * 1); color: var(--fg); }
 .box.off > .arrow { color: var(--dim); }
-.w-default { width: calc(calc(var(--cw) * 20) + 4px); } .w-long { width: calc(calc(var(--cw) * 25) + 4px); } .w-list { width: calc(calc(var(--cw) * 13) + 5px); }
+.w-default { width: calc(calc(var(--cw) * 20) + 4px); } .w-long { width: calc(calc(var(--cw) * 25) + 4px); } .w-list { width: calc(calc(var(--cw) * 12) + 5px); }
 .w-watch { width: calc(calc(var(--cw) * 13) + 6px); } .w-chart { width: calc(calc(var(--cw) * 9) + 6px); }
 .txt.red { color: var(--dn); padding-left: 0; }
 .txt { padding: 0 calc(var(--cw) * 1); color: var(--fg); } .txt.dim { color: var(--dim); }
@@ -102,6 +102,8 @@ input::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 /* a message section's text: whole rows only (what is left of a row stays empty under it), so at the panel's least height it is 3 rows in every panel */
 .board { position: absolute; inset: 0; height: round(down, 100%, var(--rh)); overflow-y: auto; scrollbar-width: none; padding: 0 4px; line-height: var(--rh); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; cursor: text; color: var(--fg); }
 .board::-webkit-scrollbar { display: none; }
+/* a selection stays in the message section it started in (app.js): dragged on over other windows it took their message sections and boxes too */
+body.picking .board:not(.picking), body.picking input { user-select: none; -webkit-user-select: none; }
 .board ::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .board > .line { padding-left: calc(var(--cw) * 9); text-indent: calc(var(--cw) * -9); }  /* a wrapped line continues under the text after its time stamp */
 .board .x { color: var(--fg); user-select: none; -webkit-user-select: none; cursor: default; } .board .x:hover { color: var(--hi); }

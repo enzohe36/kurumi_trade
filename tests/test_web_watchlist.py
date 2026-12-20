@@ -115,7 +115,7 @@ def test_a_futures_search_lists_the_root_then_its_contracts_by_expiration(monkey
               {"symbol": "ESS", "instrument-type": "Equity"}]
     got = symbolbox.futures_listed("/es", search, access="t")
     assert [i["symbol"] for i in got] == ["/ES", "/ESZ6", "/ESH7", "/ESH0", "ESS"]  # (tastytrade's /ESH1: not listed)
-    assert got[0]["description"] == "E-Mini S&P 500" and got[3]["description"].endswith("closing only")
+    assert [i["description"] for i in got[:4]] == ["E-Mini S&P 500", "/ES 12/18/2026", "/ES 03/19/2027", "/ES 03/15/2030 closing only"]  # a contract in words (orders.future_label)
     assert [i["symbol"] for i in symbolbox.futures_listed("/ESH", search, access="t")] == ["/ES", "/ESH7", "/ESH0", "ESS"]
     assert symbolbox.futures_listed("ES", search, access="t") is search  # (no slash: tastytrade's order)
 
@@ -151,7 +151,7 @@ def test_futures_and_options_show_their_last_trading_date(monkeypatch):
     with pytest.raises(OSError):  # (the failed one is raised: the dates dim, the board says why)
         w.fetch_last_trade(ents)
     assert w.date_text("/ES", "Future") == "12/18"                  # a root: its front contract's
-    assert w.date_text("/ESZ8", "Future") == "12/15/2028"           # a year or more ahead: with the year
+    assert w.date_text("/ESZ8", "Future") == "12/15"                # always MM/DD, a far one too
     assert w.date_text("SPX   261218C06000000", "Equity Option") == "12/17"
     assert w.date_text("SPY   261218C00700000", "Equity Option") == ""  # failed: blank, tried again
     n = len(calls)

@@ -7,6 +7,7 @@ from decimal import Decimal
 
 import pytest
 
+from kurumi_trade import orders
 from kurumi_trade.market import Calendar
 from kurumi_trade.panels import chart
 
@@ -30,11 +31,15 @@ def test_fills_missing_minutes_inside_session():
     assert s.changed == set(s.times)  # (all of them new to the page)
 
 
-def test_no_fill_across_weekend():
+def test_stocks_fill_through_the_weekend_and_futures_do_not():
     s = series()
-    s.update(ms(2026, 12, 4, 19, 59), (1, 1, 1, 1, 1))   # Friday, last minute of the session
-    s.update(ms(2026, 12, 6, 20, 0), (1, 1, 1, 1, 1))    # Sunday overnight open
-    assert len(s.times) == 2
+    s.update(ms(2026, 12, 4, 19, 59), (1, 1, 1, 1, 1))   # Friday, last minute of the weekday session
+    s.update(ms(2026, 12, 6, 20, 0), (1, 1, 1, 1, 1))    # Sunday 20:00: the weekend session in between
+    assert len(s.times) == 2 + 48 * 60 and len(s.filled) == 48 * 60
+    f = series("future")
+    f.update(ms(2026, 12, 4, 16, 59), (1, 1, 1, 1, 1))   # Friday's close
+    f.update(ms(2026, 12, 6, 18, 0), (1, 1, 1, 1, 1))    # Sunday's open
+    assert len(f.times) == 2
 
 
 def test_fill_to_now_while_open_after_a_trade():
@@ -51,9 +56,9 @@ def test_fill_to_now_while_open_after_a_trade():
 
 def test_fill_to_now_only_inside_the_hours():
     s = series()
-    s.update(ms(2026, 12, 4, 19, 58), (1, 1, 1, 1, 1))  # Friday 19:58
-    assert s.fill_to(ms(2026, 12, 5, 10, 0)) and s.times[-1] == ms(2026, 12, 4, 19, 59)  # Saturday: up to 20:00
-    assert not s.fill_to(ms(2026, 12, 5, 11, 0))
+    s.update(ms(2026, 12, 24, 16, 58), (1, 1, 1, 1, 1))  # the half day, 16:58
+    assert s.fill_to(ms(2026, 12, 25, 10, 0)) and s.times[-1] == ms(2026, 12, 24, 16, 59)  # Christmas: up to 17:00
+    assert not s.fill_to(ms(2026, 12, 25, 11, 0))
     t = series()
     t.update(ms(2026, 12, 7, 19, 50), (1, 1, 1, 1, 1))  # Monday 19:50: on into Tuesday's block, traded or not
     assert t.fill_to(ms(2026, 12, 7, 20, 30)) and t.times[-1] == ms(2026, 12, 7, 20, 30)
@@ -75,12 +80,29 @@ def test_futures_without_a_row_take_the_default_hours():
     assert not any(ms(2026, 12, 7, 17, 0) <= t < ms(2026, 12, 7, 18, 0) for t in s.filled)
 
 
-def test_an_index_keeps_its_closing_value_and_drops_the_resends():
+def test_an_index_drops_the_resent_close_and_draws_a_new_value_after_hours():
+    at = lambda h, m: ms(2026, 12, 7, h, m)
     s = series("index")
-    s.update(ms(2026, 12, 7, 15, 59), (1, 1, 1, 1, 0))
-    s.update(ms(2026, 12, 7, 16, 0), (2, 2, 2, 2, 0))   # the closing value
-    s.update(ms(2026, 12, 7, 16, 30), (2, 2, 2, 2, 0))  # re-sent after hours: dropped
-    assert s.times == [ms(2026, 12, 7, 15, 59), ms(2026, 12, 7, 16, 0)]
+    s.update(at(16, 3), (1, 1, 1, 1, 0))
+    s.update(at(16, 4), (2, 2, 2, 2, 0))    # the close, settled (a stock index's hours end 16:05)
+    s.update(at(16, 5), (2, 2, 2, 2, 0))    # sent again after hours: dropped
+    s.update(at(16, 30), (2, 2, 2, 2, 0))
+    assert s.times == [at(16, 3), at(16, 4)]
+    s.update(at(16, 31), (2, 2, 2, 3, 0))   # another value: a corrected close, drawn, nothing filled around it
+    s.update(at(16, 32), (3, 3, 3, 3, 0))   # and that one sent again: dropped
+    assert s.times == [at(16, 3), at(16, 4), at(16, 31)] and not s.filled
+    s.update(at(16, 31), (2, 2, 2, 3, 0))   # (the same bar again: still drawn)
+    assert s.times[-1] == at(16, 31)
+    first = series("index")
+    first.update(at(17, 0), (5, 5, 5, 5, 0))  # nothing before it to compare with: not drawn
+    assert first.times == []
+    b = series("index")                      # history in one pass: the same
+    b.load([(at(16, 3), (1, 1, 1, 1, 0)), (at(16, 4), (2, 2, 2, 2, 0)), (at(16, 5), (2, 2, 2, 2, 0)), (at(16, 30), (2, 2, 2, 2, 0)),
+            (at(16, 31), (2, 2, 2, 3, 0)), (at(16, 32), (3, 3, 3, 3, 0))])
+    assert (b.times, b.bars, b.filled) == (s.times, s.bars, s.filled)
+    day = chart.Series("SPX", Calendar("index", HOL), "1d")  # daily bars: never dropped
+    day.update(ms(2026, 12, 5, 0, 0), (1, 1, 1, 1, 0))
+    assert len(day.times) == 1
 
 
 def test_a_batch_makes_the_series_its_bars_make_one_by_one():
@@ -184,6 +206,8 @@ def fake_lookups(monkeypatch):
         fut = raw.startswith("/")
         return sym, Cal("future" if fut else "equity", HOL), 2 if fut else None, Decimal("0.25") if fut else None, "/ESZ6" if fut else raw
     monkeypatch.setattr(chart, "instrument", instrument)
+    monkeypatch.setattr(orders, "futures_contract", lambda sym, access: {"symbol": "/ESZ6", "last-trade-date": "2026-12-18"})  # (the title's: orders.spelled)
+    monkeypatch.setattr(orders, "access_token", lambda: "t")
     monkeypatch.setattr(chart, "access_token", lambda: "t")
     monkeypatch.setattr(chart, "load_holidays", lambda access: HOL)
 
@@ -353,7 +377,7 @@ def test_bar_size_and_symbol_changes_start_a_new_series(panel):
     pump(p, lambda: p.sym == "/ESZ26:XCME")
     assert hub.ops("candles")[-1]["series"] == [("/ESZ26:XCME", "1h")]
     assert hub.part("box:box") == {"symbol": "/ESZ6", "picked": None, "hint": "symbol", "size": "chart", "clearable": False}
-    assert hub.ops("state")[-1]["state"] == {"symbol": "/ESZ6"} and hub.part("title") == "/ESZ6"
+    assert hub.ops("state")[-1]["state"] == {"symbol": "/ESZ6"} and hub.part("title") == "/ES 12/18/2026"  # (the box: the symbol; the title: the contract in words)
     p.tick()
     assert hub.part("status")["tick"] == 0.25 and hub.part("status")["dec"] == 2 and hub.emits("bars")[-1]["vid"] != v1["vid"]
 
@@ -457,7 +481,7 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         box = page.locator(f"{sel} canvas").bounding_box()
         page.mouse.move(box["x"] + box["width"] - 66, box["y"] + box["height"] / 2)
         st = shows(lambda st: st["cross"])
-        assert re.fullmatch(r"\d\.\d\d", st["cross"]["price"]) and re.fullmatch(r"12/0[78] \d\d:\d\d", st["cross"]["when"])
+        assert re.fullmatch(r"\d\.\d\d", st["cross"]["price"]) and re.fullmatch(r"12/0[78]/2026 \d\d:\d\d", st["cross"]["when"])
         assert st["cross"]["i"] == 5 and st["header"] == "O 1.50  H 2.00  L 1.00  C 1.20  V 7"
         page.mouse.move(box["x"] + box["width"] - 66 - 8, box["y"] + box["height"] / 2)
         st = state()
@@ -489,7 +513,7 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         st = shows(lambda st: st["n"] > 300)
         fits = st["shown"]
         assert st["n"] == 6 + 399 - 1 and fits < st["n"] and not st["buttons"]["-"]["off"] and st["follow"]
-        assert st["dates"] and all(re.fullmatch(r"12/0\d", d) for d in st["dates"]) and st["labels"][0] == st["dates"][0]
+        assert st["dates"] and all(re.fullmatch(r"12/0\d/2026", d) for d in st["dates"]) and st["labels"][0] == st["dates"][0]
         page.mouse.move(box["x"] + 100, box["y"] + box["height"] / 2)
         page.mouse.wheel(-41, 0)  # fingers to the right: 10 bars older
         st = shows(lambda st: not st["follow"])
@@ -535,7 +559,7 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         until(lambda: p.sym == "/ESZ26:XCME" and wanted[-1] == [("/ESZ26:XCME", "1d")])
         p.on_bars({"op": "bars", "key": "/ESZ26:XCME{=1d}", "reset": True, "bars": [[d0, 7000, 7010.25, 6990, 7005.5, 9]]})
         st = shows(lambda st: st["n"] == 1 and st["last"] == "7005.50")
-        assert page.text_content(f"{sel} .bar span") == "/ESZ6" and page.input_value(f"{sel} .box input") == "/ESZ6"
+        assert page.text_content(f"{sel} .bar span") == "/ES 12/18/2026" and page.input_value(f"{sel} .box input") == "/ESZ6"
         assert re.fullmatch(r"\d+\.(00|25|50|75)", st["cross"]["price"])  # the crosshair's price on the 0.25 tick
         assert hub.widgets[wid].state["symbol"] == "/ESZ6" and not hub.widgets[wid].state.get("period")
         assert not page.errors, page.errors

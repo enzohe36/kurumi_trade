@@ -55,7 +55,8 @@ def day_volume(bars, day):
 
 
 def mmdd(iso):
-    return f"{iso[5:7]}/{iso[8:10]}"
+    """A date as the app writes one, with its year: MM/DD/YYYY."""
+    return f"{iso[5:7]}/{iso[8:10]}/{iso[:4]}"
 
 
 def future_lines(item, items, bars, cal, today):

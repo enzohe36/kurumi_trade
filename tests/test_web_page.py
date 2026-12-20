@@ -222,7 +222,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert wait(lambda: deleted == ["QQQ"])
         d, s = box(page, f'.panel[data-id="{wl}"] .w-list'), box(page, f'.panel[data-id="{wl}"] .w-watch')
         px = hub.widgets[wl].state["cell"][0] * 49
-        assert d[2] == 96 and s[0] == d[0] + d[2] + 12 and s[0] + s[2] == px + 245 - 4
+        assert d[2] == 89 and s[0] == d[0] + d[2] + 12 and s[0] + s[2] == px + 245 - 4
         assert not page.errors
 
 
@@ -290,6 +290,65 @@ def test_the_page_scrolls_only_when_a_panel_lies_past_its_edge(served):
         assert wait(lambda: room() == [0, 35 * 30 - 800, 0])
 
 
+def test_a_selection_stays_in_the_message_section_it_started_in(served):
+    """Dragged on from the controller's board over another window: that window's message section and its boxes aren't selected too."""
+    hub, url = served
+    wid = hub.open("orders")
+    hub.set_cell(wid, [8, 0, 5, 14])
+    hub.unsure["u"] = "sent, outcome unknown: buy 1 F: check orders"
+    with browser_page(url) as page:
+        a = '.panel[data-id="0"] .board'
+        assert wait(lambda: page.locator(a).count() and "check orders" in page.locator(a).inner_text())
+        # (another message section, as trade's status: a board of its own, to the right; and a box with text in it)
+        page.evaluate("""() => { const d = document.createElement('div'); d.className = 'board'; d.id = 'other'; d.textContent = 'no order status';
+                                 d.style.cssText = 'position: fixed; inset: auto; left: 700px; top: 200px; width: 200px; height: 18px;'; document.body.append(d); }""")
+        inp = page.locator(f'.panel[data-id="{wid}"] .box input')
+        inp.evaluate("e => { e.value = 'SPY'; }")
+        ax, ay, _, _ = box(page, a)
+        page.mouse.move(ax + 6, ay + 9)
+        page.mouse.down()
+        page.mouse.move(ax + 200, ay + 9, steps=8)
+        # while it is being made (and until the next press): nothing else can be selected, so a drag on over other windows takes nothing of theirs
+        assert page.evaluate("[getComputedStyle(document.querySelector('#other')).userSelect, getComputedStyle(document.querySelector('.panel[data-id=\"%d\"] .box input')).userSelect]" % wid) == ["none", "none"]
+        assert page.evaluate(f"getComputedStyle(document.querySelector('{a}')).userSelect") == "text"
+        page.mouse.up()
+        assert "sent, outcome" in page.evaluate("getSelection().toString()")
+        assert page.evaluate("[getComputedStyle(document.querySelector('#other')).userSelect, getComputedStyle(document.querySelector('.panel[data-id=\"%d\"] .box input')).userSelect]" % wid) == ["none", "none"]
+        page.mouse.move(706, 209)  # the next press, in the other one: its own text, selectable again
+        page.mouse.down()
+        page.mouse.move(890, 209, steps=8)
+        page.mouse.up()
+        assert page.evaluate("getSelection().toString().trim()") == "no order status"
+        inp.click()  # anywhere else: everything as before
+        assert page.evaluate("document.body.classList.contains('picking')") is False and inp.evaluate("e => getComputedStyle(e).userSelect") == "text"
+
+
+def test_a_changed_page_file_reloads_the_open_pages(served, monkeypatch, tmp_path):
+    """Page files copied over a running server (no restart): once the copy is done (two looks a second apart the same), every open page loads itself again."""
+    import shutil
+    from kurumi_trade.web import server
+    hub, url = served
+    static = tmp_path / "static"
+    shutil.copytree(server.STATIC, static)
+    monkeypatch.setattr(server, "STATIC", static)
+    hub.static_seen = hub.static_new = server.static_mark()
+
+    def mine(page):
+        try:
+            return page.evaluate("[window.mine, !!document.querySelector('.panel')]")
+        except Exception:  # (loading itself again just now)
+            return None
+    with browser_page(url) as page:
+        page.evaluate("window.mine = 1")
+        time.sleep(2.5)  # the server looks every second
+        assert mine(page) == [1, True]  # nothing changed: nothing happens
+        hub.check_static()
+        (static / "app.css").write_text((static / "app.css").read_text() + "\n/* changed */\n")
+        assert hub.check_static() is None and hub.static_seen != server.static_mark()  # seen changed: not told yet (the copy may still be going on)
+        assert wait(lambda: mine(page) == [None, True], 5)  # the same at the next look: the page loads itself again
+        assert "/* changed */" in page.evaluate("fetch('/app.css').then(r => r.text())")
+
+
 def test_the_grid_has_its_coordinates_while_unlocked(served):
     hub, url = served
     with browser_page(url) as page:  # 1470 x 800: 30 columns, 27 rows (the last ones cut)
@@ -299,10 +358,17 @@ def test_the_grid_has_its_coordinates_while_unlocked(served):
         assert wait(lambda: page.evaluate("getComputedStyle(document.getElementById('coords')).display") == "none")
 
 
-def test_symbol_search_lists_a_table_as_wide_as_its_content(served, monkeypatch):
+def test_symbol_search_lists_a_table_of_set_columns(served, monkeypatch):
+    """Symbol 7 at least (as wide as the longest beyond that, never cut), description 29, kind 6, 2 chars apart: one width for every list of stocks, indexes and futures, wider only for options; a longer name cut with "…"."""
     from kurumi_trade.panels import symbols
-    monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "AAPL", "description": "Apple Inc. - Common Stock, a long description that is cut", "kind": "stock"},
-                                                       {"symbol": "AAPU", "description": "Direxion Daily AAPL Bull 2X ETF", "kind": "etf"}])
+
+    def line(sym, desc, kind, ws=7):
+        return f"{sym:<{ws}}  {desc:<29}  {kind:<6}"
+    width = lambda ws: (ws + 2 + 29 + 2 + 6 + 2) * 7 + 2  # (a char before and after the text, the list's border)
+    shown = lambda page: page.evaluate("[...document.querySelectorAll('.drop > div')].map(d => d.textContent)")
+    long = "Apple Inc. - Common Stock, a long description that is cut"
+    monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "AAPL", "description": long, "kind": "stock"},
+                                                       {"symbol": "/NDOWH7", "description": "/NDOW 03/19/2027 closing only", "kind": "future"}])
     hub, url = served
     wid = hub.open("orders", front=True)
     with browser_page(url) as page:
@@ -311,29 +377,66 @@ def test_symbol_search_lists_a_table_as_wide_as_its_content(served, monkeypatch)
             assert wait(lambda: box(page, f'.panel[data-id="{wid}"]')[0] == col * 49)
             inp = page.locator(f'.panel[data-id="{wid}"] .box input')
             inp.click()
+            page.wait_for_timeout(50)
             inp.fill("")
             inp.type("aap")
             page.wait_for_selector(".drop")
             x, y, w, hh = box(page, ".drop")
-            texts = page.locator(".drop > div").all_inner_texts()
-            long = "Apple Inc. - Common Stock, a long description that is cut"
-            # a table as wide as what it holds: the symbols (4 chars), the descriptions (40 at most: the long one cut), the kinds, 2 chars apart; plain text
-            assert texts == ["AAPL  " + long[:39] + "…  stock", "AAPU  " + "Direxion Daily AAPL Bull 2X ETF".ljust(40) + "  etf"]
-            assert w == (4 + 2 + 40 + 2 + 5 + 2) * 7 + 2 and page.locator(".drop span").count() == 0
+            # the long name cut; the longest futures contract and its note in full
+            assert shown(page) == [line("AAPL", long[:28] + "…", "stock"), line("/NDOWH7", "/NDOW 03/19/2027 closing only", "future")]
+            assert w == width(7) == 338 and page.locator(".drop span").count() == 0
             assert x == (col * 49 + 29 if col == 6 else 1470 - 4 - w)
             inp.press("Escape")
             page.locator(f'.panel[data-id="{wid}"] > .bar').click()
-        # every row says its kind, also when they are all the same (one product's contracts, options); short rows: as wide as the box at least
-        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "/MBTZ6", "description": "12/24/2026", "kind": "future"}, {"symbol": "/MBTF7", "description": "01/29/2027 closing only", "kind": "future"}])
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "F", "description": "Ford", "kind": "stock"}])  # a short row: as wide as any list without options
         inp.click()
-        inp.fill("")
-        inp.type("/mbt")
-        assert wait(lambda: page.locator(".drop > div").all_inner_texts() == ["/MBTZ6  12/24/2026               future", "/MBTF7  01/29/2027 closing only  future"])
-        assert box(page, ".drop")[2] == 41 * 7 + 2
-        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "F", "description": "Ford", "kind": "stock"}])
+        page.wait_for_timeout(50)
         inp.fill("")
         inp.type("f")
-        assert wait(lambda: page.locator(".drop > div").all_inner_texts() == ["F  Ford  stock"]) and box(page, ".drop")[2] == 144
+        assert wait(lambda: shown(page) == [line("F", "Ford", "stock")]) and box(page, ".drop")[2] == width(7)
+        # options: the symbol column as wide as the longest of them, a futures option's too
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".SPY261221C727", "description": "SPY 12/21/2026 call 727", "kind": "option"}])
+        inp.fill("")
+        inp.type(".spy")
+        assert wait(lambda: shown(page) == [line(".SPY261221C727", "SPY 12/21/2026 call 727", "option", 14)]) and box(page, ".drop")[2] == width(14)
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".MELI261224C1447.5", "description": "MELI 12/24/2026 call 1447.5", "kind": "option"},
+                                                           {"symbol": "./ESZ6 EW2Z6 261211C6040", "description": "/ESZ6 12/11/2026 call 6040", "kind": "option"}])
+        inp.fill("")
+        inp.type(".meli")
+        want = [line(".MELI261224C1447.5", "MELI 12/24/2026 call 1447.5", "option", 24), line("./ESZ6 EW2Z6 261211C6040", "/ESZ6 12/11/2026 call 6040", "option", 24)]
+        assert wait(lambda: shown(page) == want) and box(page, ".drop")[2] == width(24)
+
+
+def test_enter_takes_what_was_typed_while_the_suggestions_are_an_earlier_texts(served, monkeypatch):
+    """RVX typed over the list for "RV" and Enter at once: RVX, not that list's top row (RVMD)."""
+    from kurumi_trade.panels import symbols
+    slow, asked = {"s": 0.0}, []
+
+    def search(q):
+        time.sleep(slow["s"])
+        asked.append(q)
+        return [{"symbol": "RVMD", "description": "Revolution Medicines", "kind": "stock"}] if q.upper() == "RV" else [{"symbol": "RVX", "description": "RVX", "kind": "index"}]
+    monkeypatch.setattr(symbols, "search", search)
+    hub, url = served
+    wid = hub.open("orders", front=True)
+    with browser_page(url) as page:
+        inp = page.locator(f'.panel[data-id="{wid}"] .box input')
+        inp.click()
+        page.wait_for_timeout(50)  # (a focused box selects its text a moment later: a key typed before that is typed over)
+        inp.fill("")
+        inp.type("rv")
+        assert wait(lambda: [t.split() for t in page.locator(".drop > div").all_inner_texts()] == [["RVMD", "Revolution", "Medicines", "stock"]]), (asked, page.locator(".drop > div").all_inner_texts())
+        slow["s"] = 1.0  # the next search answers late
+        inp.type("x")
+        inp.press("Enter")
+        assert inp.input_value() == "RVX"  # (the orders filter: what was picked stands in its box)
+        slow["s"] = 0.0  # the list for the text in the box: its top row, as before
+        inp.click()
+        inp.fill("")
+        inp.type("rv")
+        assert wait(lambda: [t.split() for t in page.locator(".drop > div").all_inner_texts()] == [["RVMD", "Revolution", "Medicines", "stock"]])
+        inp.press("Enter")
+        assert inp.input_value() == "RVMD"
 
 
 def test_an_option_being_typed_lists_the_options_it_could_become(monkeypatch):
@@ -366,7 +469,7 @@ def test_an_option_being_typed_lists_the_options_it_could_become(monkeypatch):
     assert syms(".SPX26", limit=3) == [".SPX261221C7200", ".SPX261221P7200", ".SPX261221C7000"]  # (.SPXW... doesn't start with it)
     assert syms(".SPXW261218P7") == [".SPXW261218P7200", ".SPXW261218P7100", ".SPXW261218P7300", ".SPXW261218P7000"]  # the side and the strike typed so far
     assert syms(".SPXW261218C73") == [".SPXW261218C7300"]
-    assert symbols.search(".SPXW261218C73") == [{"symbol": ".SPXW261218C7300", "description": "SPXW 12/18 call 7300", "kind": "option"}]
+    assert symbols.search(".SPXW261218C73") == [{"symbol": ".SPXW261218C7300", "description": "SPXW 12/18/2026 call 7300", "kind": "option"}]
     assert syms(".ZZZ") == [] and syms(".SPXW27") == []  # no chain; none listed
     monkeypatch.setattr(symbols.orders, "last_price", lambda sym, kind: None)  # no last price (an index overnight): from the middle strike
     assert syms(".SPX2612", limit=2) == [".SPX261221C7200", ".SPX261221P7200"]

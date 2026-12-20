@@ -7,7 +7,9 @@ from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
+from . import hours
 from .api import ApiError, reads, request
+from .hours import DEFAULT_HOURS, FUTURE_TYPE, INDEX_TYPE, SECTOR_TYPE
 from .timing import KEEP, age
 
 NY = ZoneInfo("America/New_York")
@@ -111,6 +113,15 @@ def symbol_kind(sym, access):
     return "index" if d.get("is-index") else "equity"
 
 
+def indexes(symbols, access, per=50):
+    """Which of these symbols are indexes (tastytrade's is-index), `per` of them a request (kept, api.Reads): an account's lists have some indexes as stocks (SOX and XAU come as "Equity"), and a list may not cost a request per symbol. A symbol tastytrade doesn't list is just not among them."""
+    out, symbols = set(), sorted(set(symbols))
+    for i in range(0, len(symbols), per):
+        qs = "&".join("symbol[]=" + urllib.parse.quote(s, safe="") for s in symbols[i:i + per])
+        out |= {d["symbol"] for d in request("GET", "/instruments/equities?" + qs, access)["data"]["items"] if d.get("is-index")}
+    return out
+
+
 FUT_ROOT = re.compile(r"^/([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}(:|$)")  # /6JZ26:XCME -> 6J
 
 
@@ -164,36 +175,6 @@ def load_holidays(access):
     return {"equity": got["equity"], "cme": got["cme"]}
 
 
-# Trading hours for bar filling (CLAUDE.md, Style): one row per product type, one set of blocks per date type, each covering the widest hours any product of the type trades in (slight overfilling is accepted, underfilling isn't). Blocks: (open "HH:MM", days before the trade date it opens, close "HH:MM"), New York time. Checked 12/2026 against the feed (1h bars since 03/2026, 15m / 5m since 09/2026) and the exchanges' calendars (CME, Cboe, NYSE, Nasdaq).
-HOURS = {
-    #                  trading day                                 half day                                  holiday
-    "stock":          ((("20:00", 1, "20:00"),),                    (("20:00", 1, "17:00"),),                  ()),
-    "opt_1600":       ((("09:30", 0, "16:00"),),                    (("09:30", 0, "13:00"),),                  ()),
-    "opt_1615":       ((("09:30", 0, "16:15"),),                    (("09:30", 0, "13:15"),),                  ()),
-    "opt_extended":   ((("07:30", 0, "09:25"), ("09:30", 0, "16:15")), (("07:30", 0, "09:25"), ("09:30", 0, "13:15")), ()),
-    "opt_overnight":  ((("20:15", 1, "09:25"), ("09:30", 0, "17:00")), (("20:15", 1, "09:25"), ("09:30", 0, "13:15")),
-                       (("20:15", 1, "11:30"),)),
-    "stock_index":    ((("09:30", 0, "16:00"),),                    (("09:30", 0, "13:00"),),                  ()),
-    "vol_index":      ((("03:15", 0, "09:25"), ("09:30", 0, "16:15")), (("03:15", 0, "09:25"), ("09:30", 0, "13:15")),
-                       (("03:15", 0, "11:30"),)),
-    "cur_index":      ((("08:00", 0, "17:15"),),                    (("08:00", 0, "14:15"),),                  ()),
-    "fut_eqrates":    ((("18:00", 1, "17:00"),),                    (("18:00", 1, "13:15"),),                  (("18:00", 1, "13:00"),)),
-    "fut_vix":        ((("18:00", 1, "17:00"),),                    (("18:00", 1, "13:15"),),                  (("18:00", 1, "11:30"),)),
-    "fut_energy_metals": ((("18:00", 1, "17:00"),),                 (("18:00", 1, "14:45"),),                  (("18:00", 1, "14:30"),)),
-    "fut_fx":         ((("18:00", 1, "17:00"),),                    (("18:00", 1, "14:45"),),                  (("18:00", 1, "17:00"),)),
-    "fut_grains":     ((("20:00", 1, "08:45"), ("09:30", 0, "14:20")), (("20:00", 1, "08:45"), ("09:30", 0, "13:05")), ()),
-    "fut_livestock":  ((("09:30", 0, "14:05"),),                    (("09:30", 0, "13:15"),),                  ()),
-}
-ALWAYS = ("fut_247", "crypto")  # CME 24/7 futures: closed Mon-Fri 17:00-17:02 and Sat 03:00-05:00; coins: never
-DEFAULT_HOURS = {"equity": "stock", "option": "opt_1615", "index": "stock_index", "future": "fut_eqrates",
-                 "crypto": "crypto"}
-INDEX_TYPE = {"VIX": "vol_index", **{s: "cur_index" for s in ("XDB", "XDC", "XDE", "XDN")}}
-FUTURE_TYPE = {"VX": "fut_vix", "VXM": "fut_vix", "LE": "fut_livestock", "HE": "fut_livestock",
-               "1OZ": "fut_247", "SIC": "fut_247"}
-SECTOR_TYPE = {"Equity Index": "fut_eqrates", "Interest Rates": "fut_eqrates", "Energy": "fut_energy_metals",
-               "Metals": "fut_energy_metals", "FX": "fut_fx", "Agriculture": "fut_grains", "Cryptocurrencies": "fut_247"}
-
-
 def future_product(symbol):
     """/ESZ26:XCME, /ESZ6, /ES -> ES."""
     s = str(symbol).upper()
@@ -203,18 +184,18 @@ def future_product(symbol):
 
 
 def index_type(symbol):
-    """An index's row of HOURS."""
-    return INDEX_TYPE.get(str(symbol).strip().upper().split(":")[0], "stock_index")
+    """An index's row of hours.HOURS."""
+    return INDEX_TYPE.get(str(symbol).strip().upper().split(":")[0], DEFAULT_HOURS["index"])
 
 
 def future_type(symbol, access):
-    """A futures product's row of HOURS: a stored symbol, else its sector (tastytrade's listing, cached), else the default futures row."""
+    """A futures product's row of hours.HOURS: a stored symbol, else its sector (tastytrade's listing, cached), else the default futures row."""
     code = future_product(symbol)
     if code in FUTURE_TYPE:
         return FUTURE_TYPE[code]
     items = futures_contracts([code], access).get(code) or [] if code else []
     sector = next(((it.get("future-product") or {}).get("market-sector") for it in items), None)
-    return SECTOR_TYPE.get(sector, "fut_eqrates")
+    return SECTOR_TYPE.get(sector, DEFAULT_HOURS["future"])
 
 
 def contract_stop(item):
@@ -225,7 +206,7 @@ def contract_stop(item):
 
 
 def hours_of(sym, kind, access, opt=None):
-    """(row of HOURS, stop ms or None) for a resolved symbol of kind (symbol_kind), or for an option's Instrument opt (orders.option_instrument). Network: on a worker thread."""
+    """(row of hours.HOURS, stop ms or None) for a resolved symbol of kind (symbol_kind), or for an option's Instrument opt (orders.option_instrument). Network: on a worker thread."""
     if opt is not None:
         stop = int(opt.stops.timestamp() * 1000) if opt.stops else None
         if opt.type == "Future Option":
@@ -243,12 +224,8 @@ def hours_of(sym, kind, access, opt=None):
     return DEFAULT_HOURS.get(kind, "stock"), None
 
 
-def _hm(x):
-    return tuple(map(int, x.split(":")))
-
-
 class Calendar:
-    """The trading hours a symbol's bars are filled in: blocks of its HOURS row per trade date D. Date types from tastytrade's two calendars: closed (a stock market holiday that is also a CME holiday; futures: any CME holiday), holiday (a stock market holiday that is a CME half day: Monday holidays, Thanksgiving, Juneteenth, July 3), half day (stock market half day; futures: a CME half day that isn't a stock market holiday), else a trading day; weekends have none. kind (equity, index, option, future, crypto) also gives the stock market's regular session (shading, earnings). stop: ms after which nothing is filled (the contract stops trading)."""
+    """The trading hours a symbol's bars are filled in: the blocks of its row (hours.HOURS) on each date, by the date's tags (hours.tags). Date types from tastytrade's two calendars: closed (a stock market holiday that is also a CME holiday; futures: any CME holiday), holiday (a stock market holiday that is a CME half day: Monday holidays, Thanksgiving, Juneteenth, July 3), half day (stock market half day; futures: a CME half day that isn't a stock market holiday), else a trading day; weekends have none. kind (equity, index, option, future, crypto) also gives the stock market's regular session (shading, earnings). stop: ms after which nothing is filled (the contract stops trading)."""
 
     def __init__(self, kind, holidays, hours=None, stop=None):
         self.kind, self.stop = kind, stop
@@ -298,21 +275,12 @@ class Calendar:
 
     @lru_cache(maxsize=4096)
     def sessions(self, d):
-        """((start, end), ...) ms of the blocks that belong to trade date d."""
-        if self.hours == "crypto":
-            return ((self._ms(d, 0, 0), self._ms(d, 0, 0, 1)),)
-        if self.hours == "fut_247":  # Sat 05:00 -> Mon 17:00, then 17:02 -> 17:00 daily, Fri 17:02 -> Sat 03:00
-            wd = d.weekday()
-            if wd == 6:
-                return ()
-            if wd == 5:
-                return ((self._ms(d, 17, 2, -1), self._ms(d, 3, 0)),)
-            return ((self._ms(d, 5, 0, -2) if wd == 0 else self._ms(d, 17, 2, -1), self._ms(d, 17, 0)),)
-        dt = self.day_type(d)
-        if dt in (None, "closed"):
-            return ()
-        blocks = HOURS[self.hours][("trading", "half", "holiday").index(dt)]
-        return tuple((self._ms(d, *_hm(o), -back), self._ms(d, *_hm(c))) for o, back, c in blocks)
+        """((start, end), ...) ms of the blocks that belong to date d: its row's cell for the date's tags (hours.py)."""
+        return tuple((self._at(d, o), self._at(d, c)) for o, c in hours.blocks(self.hours, hours.tags(d, self.day_type)))
+
+    def _at(self, d, minutes):
+        days, rest = divmod(minutes, 1440)
+        return self._ms(d, rest // 60, rest % 60, days)
 
     def _near(self, t):
         d = datetime.fromtimestamp(t / 1000, NY).date()
@@ -331,9 +299,9 @@ class Calendar:
         end = t + pmin * 60_000
         return any(s < end and e > t for s, e in self._near(t))
 
-    def keeps(self, t, pmin):
-        """An index value's bar is kept: it overlaps a block, or starts exactly at a block's end (the closing value); outside them the feed only re-sends the close."""
-        return self.in_session(t, pmin) or any(e == t for _, e in self._near(t))
+    def resent(self, t, pmin, values, last):
+        """Whether an index's bar at t is only the feed sending its last value again: outside the hours (it goes on sending the close there, without a volume to tell by), and every value of the bar (values) the last kept one (last; None: nothing to compare with, so nothing says it is new). Such a bar is dropped; one with another value is drawn as any trade outside the hours, nothing filled around it (a corrected close). Measured 12/2026 on 11 indexes (5m over 64 days, 1m over 20): every bar outside the hours was an exact copy but 5."""
+        return self.kind == "index" and not self.in_session(t, pmin) and (last is None or all(v == last for v in values))
 
 
 def coming_regular_day(cal, now_ms):

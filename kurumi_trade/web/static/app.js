@@ -242,6 +242,7 @@ function handle(m) {
   net.last = performance.now();
   switch (m.op) {
     case 'beat': net.seen = m.n; break;
+    case 'reload': return location.reload();  // the page's files changed under the running server: this page is an old one
     case 'init': {
       if (run != null && m.run !== run) return location.reload();  // the server was started again: its page may be another one too, so this one loads itself again
       run = m.run;
@@ -316,4 +317,11 @@ function login() {
 
 document.fonts.ready.then(() => { measure(); connect(); });
 addEventListener('contextmenu', e => e.target.closest('.board, input') || e.preventDefault());
+// A selection stays in the message section it started in: while one is being made (and until the next press anywhere) every other message section and box can't be selected (app.css body.picking)
+addEventListener('mousedown', e => {
+  for (const b of document.querySelectorAll('.board.picking')) b.classList.remove('picking');
+  const board = e.target.closest && e.target.closest('.board');
+  document.body.classList.toggle('picking', !!board);
+  if (board) board.classList.add('picking');
+}, true);
 void [Buttons, clip, CW];

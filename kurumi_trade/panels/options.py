@@ -1,6 +1,6 @@
 """Options panel: the option chain of an underlying (stock, ETF, index, or futures product), one expiration at a time: calls left, strikes in the middle, puts right.
 
-- Top bar: link-group chip, symbol box for the underlying, the expiration ("SPY 12/08 Tue 0d": option root, date, weekday, days left; exp_label). The underlying's price is the spot button on the chain.
+- Top bar: link-group chip, symbol box for the underlying, the expiration ("SPY 12/08/2026 Tue 0d": option root, date with its year (as a contract spelled out: orders.option_label), weekday, days left; exp_label). The underlying's price is the spot button on the chain.
 - Dragged onto a chart, options or trade panel, a call / put side gives it the option, and its link group follows (static/ui.js carry, session op drop; clicks act on release).
 - Link group: a call or put side is one button (as a watchlist row): clicking it selects it, the group takes that option (charts chart it, trade panels open it, auto mid by default), and so does every ungrouped trade panel (none: nothing opens). An option from the group opens its underlying at its expiration, the option selected. Calls / puts light up only while hovered (as orders / portfolio rows); nothing stays highlighted; a plain symbol from the group (or typed) opens its chain with nothing selected, and the group takes it as it came (a contract, /MCLF7, stays that contract: the chain's own name, /MCL, would switch the group to the front contract). A symbol without options (from the group or typed) empties the chain: "no options", nothing of the last chain kept.
 - Spot (the price line's button, in the money shading, P(T)): the underlying's own price; an index's own value is old while it isn't calculated (SPX outside 09:30-16:00 while its options trade overnight), so then the options' implied price (implied_spot: put-call parity at the strike where the call and put mids are closest; far expirations: the forward), shown with "~"; without one, the index's old value dim, and no P(T) or shading from it.
@@ -107,12 +107,12 @@ WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]  # (not %a: it foll
 
 
 def exp_label(e, today, futures=False):
-    """An expiration in the contract dropdown: option root, MM/DD, weekday, days left ("SPY 12/08 Tue 0d"; the root tells SPXW from SPX, EW2 from ES)."""
+    """An expiration in the contract dropdown: option root, the date with its year (as a contract spelled out, orders.option_label), weekday, days left ("SPY 12/08/2026 Tue 0d"; the root tells SPXW from SPX, EW2 from ES)."""
     d = date.fromisoformat(e["date"])
-    return f"{e['root']} {d:%m/%d} {WEEKDAYS[d.weekday()]} {(d - today).days}d"
+    return f"{e['root']} {d:%m/%d/%Y} {WEEKDAYS[d.weekday()]} {(d - today).days}d"
 
 
-CONTRACT_LABEL = "GOOGL 12/09 Wed 374d"  # the contract box shows this in full (a 5-letter root, 3-digit days): static/panels/options.css w-contract
+CONTRACT_LABEL = "GOOGL 12/09/2027 Wed 374d"  # the contract box shows this in full: 25 chars, the longest a stock or index option's expiration gets (a 5-letter root with 3-digit days, LEAPS staying under 1000; 4-digit days come with roots of 4 at most, "NDX 12/20/2030 Fri 1461d"): static/panels/options.css w-contract
 
 
 def link_of(strike, side, ch):

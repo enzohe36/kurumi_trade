@@ -126,8 +126,8 @@ def test_open_expirations():
 
 def test_labels_and_cells():
     e = {**exp("2026-12-11", "AM"), "root": "EW2", "underlying": "/ESZ6"}
-    assert O.exp_label(e, date(2026, 12, 7), True) == "EW2 12/11 Fri 4d"
-    assert O.exp_label({**exp("2026-12-08", "PM"), "root": "SPY"}, date(2026, 12, 8)) == "SPY 12/08 Tue 0d"
+    assert O.exp_label(e, date(2026, 12, 7), True) == "EW2 12/11/2026 Fri 4d"
+    assert O.exp_label({**exp("2026-12-08", "PM"), "root": "SPY"}, date(2026, 12, 8)) == "SPY 12/08/2026 Tue 0d"
     c = O.side_cells({"bid": "0", "ask": "3.1", "volatility": "0.1867", "delta": "-0.5", "open-interest": 0,
                       "volume": None}, SPXW)
     assert c == {"bid": "-", "ask": "3.10", "P(T)": "-", "oi": "0", "vol": "-"}  # no spot: no P(T)
@@ -297,7 +297,7 @@ def test_the_strikes_go_once_and_only_those_on_screen_are_quoted(opened):
     ch = p.parts["chain"]
     assert [s[0] for s in ch["strikes"][:3]] == ["579", "578", "577"] and ch["strikes"][-1][0] == "500"  # the largest first
     assert ch["strikes"][0][1:] == [".SPY990116C579", ".SPY990116P579"]  # each side's link symbol
-    assert p.parts["exps"]["value"] == f"{FAR} SPY" and p.parts["exps"]["choices"][0][1].startswith("SPY 01/16 Fri ")
+    assert p.parts["exps"]["value"] == f"{FAR} SPY" and p.parts["exps"]["choices"][0][1].startswith("SPY 01/16/2099 Fri ")
     want = hub.sent("quotes")[-1]["want"]  # price unknown yet, nothing on a screen: the middle strikes
     assert want["equity"] == ["SPY"] and len(want["equity-option"]) == 40 and occ("SPY", "C", 540) in want["equity-option"]
     see(p, 30, 3)  # a page shows 549, 548, 547
@@ -469,8 +469,8 @@ def test_the_page_draws_the_chain_and_says_which_strikes_it_shows(tmp_path, monk
                 page.wait_for_selector(f"{sel} .orow.head")
                 assert wait(lambda: (d := drawn(page, wid))[2] == "540.40" and any(r and r[0] != "-" for r in d[1]))
                 assert page.evaluate(f"(r => [r.width, r.height])(document.querySelector('{sel}').getBoundingClientRect())") == [539, 420]  # 11 x 14 cells
-                assert page.evaluate(f"document.querySelector('{sel} .w-contract').getBoundingClientRect().width") == 170
-                assert page.evaluate(f"document.querySelector('{sel} .w-contract .val').textContent").startswith("SPY 01/16 Fri ")
+                assert page.evaluate(f"document.querySelector('{sel} .w-contract').getBoundingClientRect().width") == 201
+                assert page.evaluate(f"document.querySelector('{sel} .w-contract .val').textContent").startswith("SPY 01/16/2099 Fri ")
                 head, rows, spot = drawn(page, wid)
                 assert head == ["vol", "oi", "P(T)", "bid", "ask", "strike", "bid", "ask", "P(T)", "oi", "vol"]
                 strikes = [int(r[5]) for r in rows if r]
@@ -510,7 +510,7 @@ def test_the_page_draws_the_chain_and_says_which_strikes_it_shows(tmp_path, monk
                 page.locator(f"{sel} .w-contract").click()
                 page.locator("#pop .drop > div").nth(1).click()
                 assert wait(lambda: hub.widgets[wid].state.get("expiration") == "2099-02-20 SPY")
-                assert wait(lambda: page.evaluate(f"document.querySelector('{sel} .w-contract .val').textContent").startswith("SPY 02/20 "))
+                assert wait(lambda: page.evaluate(f"document.querySelector('{sel} .w-contract .val').textContent").startswith("SPY 02/20/2099 "))
                 assert not page.errors
         finally:
             p.post({"op": "close"})

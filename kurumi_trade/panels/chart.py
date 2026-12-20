@@ -64,7 +64,7 @@ class Series:
             self._fill(self.times[j - 1], self.times[j])
 
     def _fill(self, a, b):
-        """Flat bars (O=H=L=C = previous close, volume 0) for missing periods between a and b that fall inside the symbol's trading hours (market.HOURS); outside them gaps."""
+        """Flat bars (O=H=L=C = previous close, volume 0) for missing periods between a and b that fall inside the symbol's trading hours (hours.HOURS); outside them gaps."""
         if b - a <= self.step:
             return
         c, pmin = self.bars[a][3], PMIN[self.period]
@@ -78,10 +78,17 @@ class Series:
     def load(self, rows):
         """Many bars at once ([(t, bar)]: history coming in), in one pass: the series update() would make of them bar by bar, in any order. Bar by bar an older part arriving after a newer one cost seconds (its first bar filled the whole gap up to the newer part flat, and each bar after it rewrote what was left of that fill: 2.6 s for 8000 bars in two parts, with every other panel waiting). The flat bars after the last real one (fill_to) come back at the next tick."""
         pmin = PMIN[self.period]
-        keeps = self.cal.kind != "index" or not self.step  # (as update(): an index's values outside its hours are dropped)
         real = {t: self.bars[t] for t in self.times if t not in self.filled}
-        real.update((t, bar) for t, bar in rows if keeps or self.cal.keeps(t, pmin))
+        real.update(rows)
         ts = sorted(real)
+        if self.cal.kind == "index" and self.step:  # (as update(): the close the feed sends again after hours is dropped)
+            last = None
+            for t in ts:
+                if self.cal.resent(t, pmin, real[t][:4], last):
+                    del real[t]
+                else:
+                    last = real[t][3]
+            ts = sorted(real)
         self.bars, self.filled = real, set()
         if self.step:
             for a, b in zip(ts, ts[1:]):
@@ -106,9 +113,11 @@ class Series:
         return len(self.times) != n
 
     def update(self, t, bar):
-        # cash indices: drop the closing value the feed re-sends after hours (flat, no volume); the bar starting at a block's end holds the closing value, kept
-        if self.cal.kind == "index" and self.step and not self.cal.keeps(t, PMIN[self.period]):
-            return
+        # a cash index outside its hours: the feed sends the close again (flat, no volume), dropped; a bar with another value is drawn (Calendar.resent)
+        if self.step and self.cal.kind == "index":
+            i = bisect.bisect_left(self.times, t)
+            if self.cal.resent(t, PMIN[self.period], bar[:4], self.bars[self.times[i - 1]][3] if i else None):
+                return
         self._put(t, bar)
 
 
@@ -160,6 +169,7 @@ class Chart(Panel):
         self.lock = threading.Lock()  # the series: its bars come on the thread that reads them (on_bars)
         # the series shown: when it was asked for (s), up to when its bars are complete (ms: the feed's last sign of life), why there is no more, whether its history has all come (none and complete: it has never traded)
         self.net = {"asked": 0.0, "seen": 0, "error": None, "complete": False}
+        self.words = None  # the symbol in words, for the title (open_symbol)
         self.opening, self.busy = 0, False  # symbols opened so far; one is being looked up
         # what the page has: gen names the Series object its bars are of (another: every bar is sent again), vid the symbol and bar size (another: the page's zoom and place in history start over)
         self.gen = self.vid = 0
@@ -225,8 +235,11 @@ class Chart(Panel):
         self.busy = True
 
         def work():
-            return self.until_answered(lambda: instrument(raw, self.sym), lambda: gen == self.opening,
-                                       "symbol", f"opening {raw}")
+            got = self.until_answered(lambda: instrument(raw, self.sym), lambda: gen == self.opening,
+                                      "symbol", f"opening {raw}")
+            if got and got[4]:
+                self.words = orders.spelled(got[4])  # the title's (an option or a futures contract in words), read here, off the panel's thread
+            return got
 
         def done(got, e):
             if gen != self.opening:  # (another one picked meanwhile)
@@ -243,7 +256,7 @@ class Chart(Panel):
                 self.new_series()
             self.show()
             # title + symbol box follow the current symbol
-            self.title(orders.option_label(self.name) or self.name)
+            self.title(orders.option_label(self.name) or (gen == self.opening and self.words) or self.name)
             self.box.show(self.name)
             self.link.report(symbol=self.name)  # the session syncs the link group
         self.work(work, done)

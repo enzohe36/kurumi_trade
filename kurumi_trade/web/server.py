@@ -42,6 +42,11 @@ GRID = (49, 30)        # px: a grid cell of the page (30 columns on a 1470 px wi
 BEAT = 0.5             # s between beats to a browser
 OUT_MAX = 5000         # messages waiting for a browser that doesn't read: then its connection is closed
 RUN = f"{os.getpid()}-{int(time.time())}"  # this run of the server: a page that reconnects to another one loads itself again (the page's code may have changed with the server's)
+
+
+def static_mark():
+    """The page's files as they are now (name, time written, size of each): another mark, another page."""
+    return tuple(sorted((str(f.relative_to(STATIC)), f.stat().st_mtime_ns, f.stat().st_size) for f in STATIC.rglob("*") if f.is_file()))
 CONTROLLER = {"cells": [5, 14], "least": [5, 4]}
 
 
@@ -265,6 +270,21 @@ class Hub(Session):
             self.open(w["kind"], restored=True, **w.get("state", {}))
 
     # ---- its loop ----
+    def check_static(self):
+        """The page's files changed under the running server (copied over it, no restart): every open page loads itself again, so the page is never an older one than the server serves. Looked at every second; told once two looks in a row are the same (a copy still going on isn't half a page)."""
+        try:
+            mark = static_mark()
+        except OSError:  # (a file going away mid-copy: the next look)
+            return
+        seen = getattr(self, "static_seen", None)
+        if seen is None:
+            self.static_seen = self.static_new = mark
+        elif mark != seen:
+            if mark == self.static_new:
+                self.static_seen = mark
+                self.cast({"op": "reload"})
+            self.static_new = mark
+
     def run(self):
         """Until quit: closed panels dropped, the board and a beat to the browsers."""
         n = 0
@@ -280,6 +300,7 @@ class Hub(Session):
             self.beats.pop(self.beat_n - 40, None)
             self.cast({"op": "beat", "n": self.beat_n})
             if n % round(PACE / BEAT) == 0:
+                self.check_static()
                 lines = self.board_lines()
                 if lines != self.board:
                     self.board = lines

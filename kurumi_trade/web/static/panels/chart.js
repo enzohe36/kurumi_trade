@@ -32,7 +32,7 @@ function blend(fg, bg, a) {
 
 const unitOk = ([kind, n], pmin) => kind === 'm' ? pmin < 1440 && n % pmin === 0 : kind === 'd' ? pmin < 1440 : true;
 const unitKey = ([kind, n], tm) => kind === 'm' ? tm.day * 1440 + Math.floor(tm.min / n) * n : kind === 'd' ? tm.day : kind === 'M' ? tm.y * 12 + Math.floor(tm.mo / n) : Math.floor(tm.y / n);
-const mmdd = tm => `${p2(tm.mo + 1)}/${p2(tm.d)}`;
+const mmdd = tm => `${p2(tm.mo + 1)}/${p2(tm.d)}/${tm.y}`;  // a date, as everywhere but the watchlist's column: with its year
 function unitText([kind, n], tm) {
   if (kind === 'm') { const b = Math.floor(tm.min / n) * n; return b === 0 ? mmdd(tm) : `${p2(Math.floor(b / 60))}:${p2(b % 60)}`; }
   if (kind === 'd') return mmdd(tm);
@@ -331,8 +331,9 @@ export default class Chart extends View {
       const price = clip(fp(xh.price), axis);
       this.text(w - padR + 4, my, price, C.bg);
       // (dates: MM/DD, with the year MM/DD/YYYY)
-      const when = this.pmin >= 1440 ? `${mmdd(tm)}/${tm.y}` : `${mmdd(tm)} ${p2(Math.floor(tm.min / 60))}:${p2(tm.min % 60)}`;
-      this.rect(xc - 50, h - PAD_B, xc + 51, h, XH_BG);
+      const when = this.pmin >= 1440 ? mmdd(tm) : `${mmdd(tm)} ${p2(Math.floor(tm.min / 60))}:${p2(tm.min % 60)}`;
+      const hw = Math.ceil(when.length * CW / 2) + 6;
+      this.rect(xc - hw, h - PAD_B, xc + hw + 1, h, XH_BG);
       this.text(xc + 0.5, h - PAD_B / 2, when, C.bg, true);
       D.cross = { price, when, i: i0 + xh.i };
     }
@@ -355,13 +356,15 @@ export default class Chart extends View {
     const placed = new Map();  // bar index -> text
     const place = (i, text) => {
       const xc = sx[i] + 0.5;
-      if (loX <= xc && xc <= hiX && [...placed.keys()].every(j => Math.abs(xc - (sx[j] + 0.5)) >= LABEL_GAP)) placed.set(i, text);
+      const apart = j => Math.max(LABEL_GAP, (text.length + placed.get(j).length) / 2 * CW + 12);  // (a date is wider than a time: their texts 12 px apart at least)
+      if (loX <= xc && xc <= hiX && [...placed.keys()].every(j => Math.abs(xc - (sx[j] + 0.5)) >= apart(j))) placed.set(i, text);
     };
     if (intraday) for (let i = 1; i < n; i++) if (tms[i].day !== tms[i - 1].day) place(i, mmdd(tms[i]));  // first bar of each new day (midnight or after a session break): the date
     for (let i = 1; i < n; i++) if (keys[i] !== keys[i - 1] && !placed.has(i)) place(i, unitText(u, tms[i]));  // regular unit boundaries fill the remaining space
     if (intraday && placed.size) {  // the left-most label always says which day the frame starts on
       const first = Math.min(...placed.keys());
       placed.set(first, mmdd(tms[first]));
+      for (const j of [...placed.keys()]) if (j !== first && Math.abs(sx[j] - sx[first]) < (placed.get(first).length + placed.get(j).length) / 2 * CW + 12) placed.delete(j);  // (the date is wider than the time it replaced: a label it would run into goes)
     }
     for (const [i, text] of [...placed].sort((a, b) => a[0] - b[0])) {
       const date = intraday && text.includes('/');  // MM/DD labels: boxed as selected text

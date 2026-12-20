@@ -153,7 +153,7 @@ class Conditions:
     def what(r):
         words = [r["side"], str(r["quantity"]), orders.short_symbol(r["symbol"]), orders.TYPE_CODE[r["type"]]]
         if r.get("after"):
-            words.append(f"after {datetime.fromtimestamp(r['after'], NY):%m/%d %H:%M:%S}")
+            words.append(f"after {datetime.fromtimestamp(r['after'], NY):%m/%d/%Y %H:%M:%S}")
         if r.get("cond"):
             words.append(orders.condition_text(r["cond"]))
         return " ".join(words)

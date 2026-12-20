@@ -57,6 +57,7 @@ class Instrument:
         self.ticks = ticks
         self.underlying = self.expiration = None  # options: chain key (SPX, /ES), "date root"
         self.stops = None  # options: when it stops trading (datetime), if known
+        self.label = None  # a futures contract in words (future_label), from its listing
 
     @property
     def option(self):
@@ -66,6 +67,11 @@ class Instrument:
     def display(self):
         """How the symbol is shown and typed: equity options in their short (streamer) form."""
         return self.streamer if self.type == "Equity Option" else self.symbol
+
+    @property
+    def words(self):
+        """The contract spelled out (window titles, the search list), None for what has nothing to spell (a stock): "SPY 12/18/2026 call 700", "/ES 03/19/2027"."""
+        return option_label(self.symbol) or self.label
 
     @property
     def link(self):
@@ -116,6 +122,7 @@ def _future(f):
     s = f["symbol"]
     if s not in _instruments:
         _instruments[s] = Instrument("Future", s, Decimal(f["tick-size"]), f["streamer-symbol"])
+        _instruments[s].label = future_label(f)
     return _instruments[s]
 
 
@@ -203,8 +210,14 @@ def short_symbol(s):
     return f".{root}{d}{cp}{(Decimal(k) / 1000).normalize():f}"
 
 
+def full_date(iso):
+    """A date with its year, as the project writes one: MM/DD/YYYY ("2026-12-18" -> "12/18/2026")."""
+    s = str(iso or "")
+    return f"{s[5:7]}/{s[8:10]}/{s[:4]}" if len(s) >= 10 else s
+
+
 def option_label(s):
-    """An option symbol in words for window titles: "SPY 12/08 call 730" (equity options: their root, so SPXW stays apart from SPX; futures options: the underlying contract, /ESZ6 12-11 call 6040). None if s isn't an option symbol."""
+    """An option symbol spelled out, for window titles and the search list: "SPY 12/08/2026 call 730": the underlying, the date, what else tells contracts apart (equity options: their root, so SPXW stays apart from SPX; futures options: the underlying contract, "/ESZ6 12/11/2026 call 6040"). The date is the symbol's (the expiration), always with its year: nothing is left to work out. None if s isn't an option symbol."""
     s = str(s).strip()
     m = EQ_STREAMER.match(s) or OCC.match(s)
     if m:
@@ -215,7 +228,26 @@ def option_label(s):
         strike = Decimal(k)
     else:
         return None
-    return f"{root} {d[2:4]}/{d[4:6]} {'call' if cp == 'C' else 'put'} {strike.normalize():f}"
+    return f"{root} {d[2:4]}/{d[4:6]}/20{d[:2]} {'call' if cp == 'C' else 'put'} {strike.normalize():f}"
+
+
+def future_label(f):
+    """A futures contract (tastytrade's contract item) spelled out, as an option (option_label): its root and its date, "/ES 03/19/2027". The symbol has no date: the last trading date, the day to act by, as the watchlist's (the expiration date when the listing has none). None without either."""
+    root, day = future_root(f.get("symbol")), f.get("last-trade-date") or f.get("expiration-date")
+    return f"{root} {full_date(day)}" if root and day else None
+
+
+def spelled(symbol):
+    """A symbol's contract spelled out, or None when it has nothing to spell (a stock, an index, a futures root) or its listing can't be read now: options from the symbol, a futures contract (/ESH7, the feed's /ESH27:XCME) from its product's listing (market.futures_contract: kept, usually read already)."""
+    s = str(symbol or "").strip().upper()
+    if (o := option_label(s)):
+        return o
+    if FUT_ROOT.match(s.split(":")[0]):
+        try:
+            return future_label(futures_contract(s, access_token()))
+        except (ApiError, OSError, LookupError, KeyError):
+            return None
+    return None
 
 
 _chains = {}       # underlying -> (the answer it was made from, chain())
@@ -359,17 +391,28 @@ def _option_sessions(d, itype):
 
 
 def option_hours(inst):
-    """An equity option's row of market.HOURS (its bars' trading hours): "opt_overnight" or "opt_extended" where tastytrade's rules for its underlying take equity options then (SPX, XSP, VIX, RUT overnight; AAPL-like extended), else by its close (stops-trading-at): "opt_1600" for a stock / ETF option that stops at 16:00, or 13:00 expiring on a half day (SOFI, GDX), "opt_1615" otherwise (SPY, IWM; index options never 16:00). Unknown sessions: "opt_1615", the wider of the regular two."""
+    """An equity option's row of hours.HOURS (its bars' trading hours): "opt_overnight" or "opt_extended" where tastytrade's rules for its underlying take equity options then (SPX, XSP, VIX, RUT overnight; AAPL-like extended), else by its close (stops-trading-at): "opt_1600" for one that stops at 16:00, or 13:00 expiring on a half day (SOFI, GDX; the PHLX index options: XAU, OSX, XDE), "opt_1615" otherwise (SPY, IWM). Not by its stop when the underlying is one of tastytrade's "Equity Index" class (SPX, NDX, XND, DJX, OEX): those trade until 16:15 and stop at 16:00 only on their expiration day. Unknown sessions: "opt_1615", the wider of the regular two."""
     found = sessions(inst) or ["regular"]
     if "overnight" in found:
         return "opt_overnight"
     if "extended" in found:
         return "opt_extended"
     stops = getattr(inst, "stops", None)
-    if stops is not None and inst.underlying and symbol_kind(inst.underlying, access_token()) != "index":
-        if stops.astimezone(NY).strftime("%H:%M") in ("16:00", "13:00"):  # (13:00: expiring on a half day)
+    if stops is not None and inst.underlying and stops.astimezone(NY).strftime("%H:%M") in ("16:00", "13:00"):  # (13:00: expiring on a half day)
+        if not equity_index(inst.underlying):
             return "opt_1600"
     return "opt_1615"
+
+
+def equity_index(sym):
+    """Whether tastytrade classes sym as an "Equity Index" (market-time-instrument-collection: SPX, NDX, XND, DJX, OEX, RUT, VIX), or that can't be told (no answer: the wider hours). Not one: a stock, an ETF, a PHLX sector or currency index (XAU, HGX, XDE: "Equity") and an underlying tastytrade has no instrument for (OSX, UTY, BKX: its options are listed, the index isn't)."""
+    try:
+        d = request("GET", f"/instruments/equities/{urllib.parse.quote(sym, safe='')}", access_token())["data"]
+    except ApiError as e:
+        return not e.definite
+    except (OSError, KeyError):
+        return True
+    return d.get("market-time-instrument-collection") == "Equity Index"
 
 
 OVERNIGHT = ((20, 0), (4, 0))  # stocks' overnight session, ET: the night before a trading day
@@ -632,20 +675,20 @@ def _iso(t):
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-_TIME = re.compile(r"^(?:(\d{1,2})/(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?$")
+_TIME = re.compile(r"^(?:(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 
 
 def order_time(text, now=None):
-    """A send / cancel time as typed, in ET: "09:45", "09:45:30" (today) or "12/11 09:45" (the next such date: a date before today is next year's) -> an aware datetime; None for "". ValueError when it isn't one, or is already past (a time meant for today that has passed is a mistake, not tomorrow's)."""
+    """A send / cancel time as typed, in ET: "09:45", "09:45:30" (today), "12/11/2026 09:45" (as the app writes it: the date with its year) or "12/11 09:45" (typed short: the next such date, a date before today is next year's) -> an aware datetime; None for "". ValueError when it isn't one, or is already past (a time meant for today that has passed is a mistake, not tomorrow's)."""
     text = str(text or "").strip()
     if not text:
         return None
     m = _TIME.match(text)
     if not m:
-        raise ValueError(f"time {text!r}: HH:MM or MM/DD HH:MM (ET)")
+        raise ValueError(f"time {text!r}: HH:MM or MM/DD/YYYY HH:MM (ET)")
     now = now or datetime.now(NY)
-    mo, d, h, mi, sec = m.groups()
-    year = now.year + 1 if mo and (int(mo), int(d)) < (now.month, now.day) else now.year  # 01/02 in December
+    mo, d, y, h, mi, sec = m.groups()
+    year = int(y) if y else now.year + 1 if mo and (int(mo), int(d)) < (now.month, now.day) else now.year  # 01/02 in December
     try:
         t = datetime(year, int(mo) if mo else now.month, int(d) if d else now.day, int(h), int(mi),
                      int(sec or 0), tzinfo=NY)
@@ -657,9 +700,9 @@ def order_time(text, now=None):
 
 
 def time_text(iso):
-    """An order's rule time (API ISO, UTC) as the trade window takes it: "12/11 09:45" ET."""
+    """An order's rule time (API ISO, UTC) as the trade window takes it: "12/11/2026 09:45" ET."""
     t = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(NY)
-    return t.strftime("%m/%d %H:%M") + (t.strftime(":%S") if t.second else "")
+    return t.strftime("%m/%d/%Y %H:%M") + (t.strftime(":%S") if t.second else "")
 
 
 def new_tag():

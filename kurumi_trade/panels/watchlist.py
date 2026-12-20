@@ -26,7 +26,7 @@ from .table import column_max
 HEAD = ["symbol", "last", "%", "date"]
 DEFAULT_CHARS = [7, 8, 7, 5]  # symbol, last, %, date (MM/DD): at least; a new panel's (5 cells)
 KINDS = ["symbol", "price", "other", "other"]
-MAX_CHARS = [column_max(k, m) for k, m in zip(KINDS, [None, None, 8, 10])]  # %: +123.45%; date: MM/DD/YYYY
+MAX_CHARS = [column_max(k, m) for k, m in zip(KINDS, [None, None, 8, 5])]  # %: +123.45%; date: MM/DD
 MIN_CHARS = [4, 4, 4, 5]      # narrower than a new panel
 RIGHT = [1, 2]
 CHUNK = 100                 # symbols per market-data request
@@ -263,9 +263,7 @@ class Watchlist(Panel):
         d = self.last_trade.get(sym)
         if not d:
             return ""
-        today = datetime.now(ET).date()
-        day = datetime.strptime(d[:10], "%Y-%m-%d").date()
-        return f"{d[5:7]}/{d[8:10]}" if 0 <= (day - today).days < 365 else f"{d[5:7]}/{d[8:10]}/{d[:4]}"
+        return f"{d[5:7]}/{d[8:10]}"  # always MM/DD here, the one short date in the app (the column is 5 chars; the year: the contract in words, a title or the search list)
 
     def earnings_date(self, sym):
         """sym's next earnings report date as MM/DD, or "" (none, or tastytrade's date has

@@ -75,7 +75,9 @@ def test_order_times(lookups):
     for bad, why in (("12:00", "passed"), ("9.45", "HH:MM"), ("02/30 09:45", "no such")):
         with pytest.raises(ValueError, match=why):
             orders.order_time(bad, now)
-    assert orders.time_text("2026-12-10T18:05:00.000Z") == "12/10 13:05"
+    assert orders.time_text("2026-12-10T18:05:00.000Z") == "12/10/2026 13:05"
+    assert orders.order_time("12/11/2026 09:45", now) == orders.order_time(orders.time_text("2026-12-11T14:45:00.000Z"), now) == datetime(2026, 12, 11, 9, 45, tzinfo=NY)  # as the app writes it
+    assert orders.order_time("01/02/2028 09:45", now).year == 2028
     o = {"id": 1, "legs": [{"symbol": "F", "action": "Buy to Open", "quantity": 1}], "order-type": "Limit",
          "time-in-force": "Day", "status": "Contingent", "size": 1, "price": "1.0",
          "rules": {"route-after": "2026-12-10T17:47:07.000Z", "conditions": []}}  # as tastytrade returned it

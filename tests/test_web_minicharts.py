@@ -31,8 +31,8 @@ def test_an_interval_without_trades_in_a_session_is_flat():
 
 
 def test_closed_hours_break_the_line():
-    cal = Calendar("index", HOL)  # SPX: regular hours only
-    a, b = ms(15, 55), ms(9, 30, day=10)
+    cal = Calendar("index", HOL)  # SPX: 09:30-16:05
+    a, b = ms(16, 0), ms(9, 30, day=10)
     segs = M.line_points([(a, 1.0, 2.0), (b, 3.0, 4.0)], cal, a - 3600_000, b + 10 * BAR)
     assert segs == [[(a, 1.0), (a + BAR, 2.0)], [(b, 3.0), (b + BAR, 4.0)]]
 
@@ -81,6 +81,25 @@ def test_streamer_symbols_of_list_entries():
     assert M.streamer({"symbol": "AAPL", "instrument-type": "Equity"}, {}, {}) == "AAPL"
 
 
+def test_an_index_the_list_has_as_a_stock_follows_the_index_hours(monkeypatch):
+    """The account's lists have SOX and XAU as "Equity": as stocks their lines were flat through the night and the weekend, while their charts (which ask what a symbol is) had no bars."""
+    from kurumi_trade import market
+    asked = []
+
+    def request(method, path, access=None, **k):
+        asked.append(path)
+        return {"data": {"items": [{"symbol": "SOX", "is-index": True}, {"symbol": "AAPL", "is-index": False}]}}  # (ZZZ: not listed, not in the answer)
+    monkeypatch.setattr(market, "request", request)
+    monkeypatch.setattr(M, "access_token", lambda: "tok")
+    assert market.indexes(["SOX", "AAPL", "ZZZ"], "tok") == {"SOX"} and len(asked) == 1 and "symbol[]=AAPL&symbol[]=SOX&symbol[]=ZZZ" in asked[0]  # one request for the list
+    e = {"symbol": "SOX", "instrument-type": "Equity"}
+    sat = int(datetime(2026, 12, 19, 12, 0, tzinfo=NY).timestamp() * 1000)
+    assert M.calendar(e, "SOX", {}, HOL).in_session(sat, 5)  # a stock: open on a Saturday
+    cal = M.calendar(e, "SOX", {}, HOL, index=True)
+    assert (cal.kind, cal.hours) == ("index", "stock_index") and not cal.in_session(sat, 5)
+    assert M.calendar({"symbol": "RVX", "instrument-type": "Index"}, "RVX", {}, HOL).hours == "vol_index_day"
+
+
 def test_vix_keeps_its_early_session_and_closes_at_1615():
     vix, spx = Calendar("index", HOL, "vol_index"), Calendar("index", HOL)
     early, late, night = ms(5, 0), ms(16, 10), ms(20, 0)
@@ -98,7 +117,7 @@ def test_vol_previous_tick_returns_and_gap_jumps(monkeypatch):
     import statistics
     monkeypatch.setattr(M, "HV_MIN", 1)
     monkeypatch.setattr(M, "GAP_MIN", 2)
-    cal = Calendar("index", HOL)  # 09:30-16:00: each day a run, each open a gap
+    cal = Calendar("option", HOL, "opt_1600")  # 09:30-16:00: each day a run, each open a gap
     bars = [(ms(9, 30, 7), 99.0, 100.0),                                   # then 77 quiet intervals to 16:00
             (ms(9, 30, 8), 100.0, 101.0), (ms(9, 45, 8), 101.0, 100.0),    # opens where it closed: a 0 jump
             (ms(9, 30, 9), 102.0, 103.0)]                                  # opens 2% up: the gap's
@@ -154,39 +173,45 @@ def test_gap_fit_opening_jump_and_per_interval_part():
 
 
 def test_runs_join_touching_blocks():
-    eq = Calendar("equity", HOL)  # 20:00 -> 20:00 every weekday: one run Sunday night to Friday night
-    assert M.runs(eq, ms(12, 0, 8), ms(12, 0, 10)) == [(ms(20, 0, 6), ms(20, 0, 11))]
+    eq = Calendar("equity", HOL)  # 20:00 -> 20:00 every day, the weekend too: one run (as far as it was looked at)
+    assert M.runs(eq, ms(12, 0, 8), ms(12, 0, 10)) == [(ms(20, 0, 5), ms(20, 0, 12))]
+    sat, sun = ms(12, 0, 12), ms(12, 0, 13)
+    assert [(st <= sat, en >= sun) for st, en in M.runs(eq, sat, sun)] == [(True, True)]
+    eve = M.runs(eq, ms(12, 0, 24), ms(12, 0, 26))  # Christmas: closed from the half day's 17:00 to Friday 20:00 (Saturday's block)
+    assert len(eve) == 2 and (eve[0][1], eve[1][0]) == (ms(17, 0, 24), ms(20, 0, 25))
     idx = Calendar("index", HOL)
-    assert M.runs(idx, ms(12, 0, 8), ms(12, 0, 9)) == [(ms(9, 30, 8), ms(16, 0, 8)), (ms(9, 30, 9), ms(16, 0, 9))]
+    assert M.runs(idx, ms(12, 0, 8), ms(12, 0, 9)) == [(ms(9, 30, 8), ms(16, 5, 8)), (ms(9, 30, 9), ms(16, 5, 9))]
 
 
-def test_the_cone_widens_slowly_while_closed_and_steps_at_each_open():
+def test_the_cone_stops_at_a_gap_marks_its_edges_and_goes_on_wider_after_it():
     import math
     vol = M.Vol(0.001, 0.01 ** 2, 0.0001 ** 2)  # an opening jump and a little per closed interval
-    idx = Calendar("index", HOL)
+    idx = Calendar("option", HOL, "opt_1600")  # a day session, 09:30-16:00
     up = lambda x: 100 * math.exp(math.sqrt(x))
     n = lambda a, b: (b - a) / M.BAR_MS
-    start, now = ms(4, 0), ms(10, 0)  # SPX at 10:00: the window starts inside the overnight gap
-    b = M.cone(vol, idx, 100.0, start + 0.25, now + 0.5)  # (floats, as time.time())
-    c2, close = vol.closed2, ms(16, 0, 8)
-    assert b[0][0] == start and math.isclose(b[0][2], up(c2 * n(close, start)))  # open already: the closed time since the close before (P0)
-    at = [hi for t, lo, hi in b if t == ms(9, 30)]
-    assert math.isclose(at[0], up(c2 * n(close, ms(9, 30)))) and math.isclose(at[-1], up(vol.gap_var(n(close, ms(9, 30)))))  # widening to the open, then the opening jump: the gap's whole variance
-    his = [hi for t, lo, hi in b if t <= ms(9, 30)][:-1]
-    assert his == sorted(his) and len(his) > 10 and his[0] < his[-1]                  # a curve, not a step
-    assert math.isclose(b[-1][2], up(vol.gap_var(n(close, ms(9, 30))) + 6 * 0.001 ** 2))  # then 6 intervals of trading
+    start, now = ms(4, 0), ms(10, 0)  # at 10:00: the window starts inside the overnight gap
+    segs, marks = M.cone(vol, idx, 100.0, start + 0.25, now + 0.5)  # (floats, as time.time())
+    close, gap = ms(16, 0, 8), lambda a, b: vol.gap_var(n(a, b))
+    b, = segs
+    assert marks == [ms(9, 30)]  # the gap's end (its start: before the window)
+    assert b[0][0] == ms(9, 30) and math.isclose(b[0][2], up(gap(close, ms(9, 30))))  # nothing before the open; there the gap's whole variance, from the close before (P0)
+    assert b[-1][0] == now and math.isclose(b[-1][2], up(gap(close, ms(9, 30)) + 6 * 0.001 ** 2))  # then 6 intervals of trading
     assert all(math.isclose(lo * hi, 100.0 ** 2) for _, lo, hi in b) and [t for t, _, _ in b] == sorted(t for t, _, _ in b)
-    mid = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(10, 0, 9))  # a gap inside the window: the same rule
+    (a, b), marks = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(10, 0, 9))  # a gap inside the window: two stretches, a line at each of its edges
     v0 = 12 * 0.001 ** 2
-    at = [hi for t, lo, hi in mid if t == ms(9, 30, 9)]
-    assert math.isclose(at[0], up(v0 + c2 * n(close, ms(9, 30, 9)))) and math.isclose(at[-1], up(v0 + vol.gap_var(n(close, ms(9, 30, 9)))))
-    assert math.isclose(mid[-1][2], up(v0 + vol.gap_var(n(close, ms(9, 30, 9))) + 6 * 0.001 ** 2))
-    night = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(21, 0, 8))  # a gap going on at now: its closed time so far, the opening jump still to come
-    assert math.isclose(night[-1][2], up(v0 + c2 * n(close, ms(21, 0, 8))))
-    flat = M.cone(M.Vol(0.001, 0.01 ** 2, 0.0), idx, 100.0, start, now)  # gaps that couldn't be told apart (no per-interval part): flat while closed, the whole gap at the open
-    assert all(hi == 100.0 for t, lo, hi in flat if t < ms(9, 30)) and math.isclose([hi for t, lo, hi in flat if t == ms(9, 30)][-1], up(0.01 ** 2))
+    assert marks == [close, ms(9, 30, 9)]
+    assert (a[0][0], a[-1][0], b[0][0], b[-1][0]) == (ms(15, 0, 8), close, ms(9, 30, 9), ms(10, 0, 9))
+    assert a[0][2] == 100.0 and math.isclose(a[-1][2], up(v0)) and math.isclose(b[0][2], up(v0 + gap(close, ms(9, 30, 9))))
+    assert math.isclose(b[-1][2], up(v0 + gap(close, ms(9, 30, 9)) + 6 * 0.001 ** 2))
+    (a,), marks = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(21, 0, 8))  # a gap going on at now: its start, nothing after it
+    assert marks == [close] and a[-1][0] == close and math.isclose(a[-1][2], up(v0))
+    assert M.cone(vol, idx, 100.0, ms(20, 0, 8), ms(23, 0, 8)) == ([], [])  # closed all through the window: nothing
+    vix = Calendar("index", HOL, "vol_index")  # the 5-minute pause at 09:25: its two edges, the opening jump after it
+    (a, b), marks = M.cone(vol, vix, 100.0, ms(9, 0), ms(10, 0))
+    assert marks == [ms(9, 25), ms(9, 30)] and math.isclose(b[0][2], up(5 * 0.001 ** 2 + vol.gap_var(1)))
     eq = Calendar("equity", HOL)  # trading all 6 h: 72 intervals, no gap
-    assert math.isclose(M.cone(vol, eq, 100.0, ms(10, 0), ms(16, 0))[-1][2], 100 * math.exp(0.001 * math.sqrt(72)))
+    (a,), marks = M.cone(vol, eq, 100.0, ms(10, 0), ms(16, 0))
+    assert marks == [] and math.isclose(a[-1][2], 100 * math.exp(0.001 * math.sqrt(72)))
     assert M.cone(None, eq, 100.0, ms(10, 0), ms(16, 0)) is None and M.cone(vol, eq, None, ms(10, 0), ms(16, 0)) is None
 
 

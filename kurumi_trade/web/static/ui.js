@@ -110,7 +110,8 @@ export function closeNote() {
   if (openNote) { openNote.off(); openNote.remove(); openNote = null; }
 }
 
-const SUGG_DESC = 40, SUGG_GAP = 2;  // a search suggestion's description: chars at most (longer: cut with "…"); chars between its columns
+// A search suggestion's columns, in chars: each at least what a stock, an index and a futures contract need, so their lists are all one width, and wider only for the rest. Symbol: SUGG_SYMBOL at least (the longest futures contract, "/NDOWH7"), as wide as the longest beyond that and never cut (it is what is picked): options, 14 to 18, a futures option 24. Description, fixed: the longest the app writes itself, a futures contract with its note, "/NDOW 03/19/2027 closing only" (an option in words: 27); tastytrade's names have no bound (median 37 chars), so they are cut with "…" there (mostly their " - Common Stock"). (Also tried: 16 at least, the contract without its note, wider only for the app's own text, names cut at the width it has.) Kind, fixed: "future". SUGG_GAP chars apart.
+const SUGG_SYMBOL = 7, SUGG_DESC = 29, SUGG_KIND = 6, SUGG_GAP = 2;
 
 // The one dropdown list: texts under anchor; the selected row as selected text. A click anywhere else closes it without picking (onOutside). The pointer leaving it leaves no row selected.
 export function dropList(anchor, texts, onPick, { sel = null, off = [], width = null, onOutside = null } = {}) {
@@ -261,7 +262,7 @@ export class SymbolBox {
     clearTimeout(this.job);
     const q = this.input.value.trim();
     if (!q || q === '.' || q.includes(':')) return this.show([]);  // (full feed symbols aren't searchable)
-    this.job = setTimeout(() => { this.seq++; this.view.send('search', { box: this.name, q, seq: this.seq }); }, 200);
+    this.job = setTimeout(() => { this.seq++; this.asked = q; this.view.send('search', { box: this.name, q, seq: this.seq }); }, 200);
   }
 
   sugg(m) {
@@ -269,17 +270,17 @@ export class SymbolBox {
     if (m.error) { this.show([]); note(this.box, 'search failed: ' + m.error); return; }
     closeNote();  // (a late answer after "no answer")
     this.show(m.items);
+    this.shownFor = this.asked;  // the text these suggestions answer
   }
 
   show(items) {
     this.results = items.slice(0, 10);
     if (this.list) { this.list.close(); this.list = null; }
     if (!this.results.length) return;
-    // The list is a small table sized by what it holds, nothing fixed: the symbol column as wide as its longest symbol, the description as its longest (SUGG_DESC chars at most, longer ones cut with "…"), the kind (every row has one: stock, etf, index, future, crypto, option) as its longest; SUGG_GAP chars apart. Plain text, as every dropdown list: one color, the selected row as selected text (dim and bright mean something elsewhere: old or default values, a selection). dropList places it: under the box, its left edge on the box's, as wide as the box at least, kept on the page.
-    const R = this.results, wide = f => Math.max(0, ...R.map(it => f(it).length));
-    const ws = [wide(it => it.symbol), Math.min(SUGG_DESC, wide(it => it.description))];
-    const gap = ' '.repeat(SUGG_GAP);
-    const lines = R.map(it => it.symbol.padEnd(ws[0]) + gap + (ws[1] ? clip(it.description, ws[1]).padEnd(ws[1]) + gap : '') + it.kind);
+    // A small table: symbol (as wide as the longest here, SUGG_SYMBOL at least), description (fixed, SUGG_DESC; a longer name cut) and kind (fixed; every row has one: stock, etf, index, future, crypto, option). Plain text in one color, the selected row as selected text, as every dropdown list.
+    const ws = [Math.max(SUGG_SYMBOL, ...this.results.map(it => it.symbol.length)), SUGG_DESC, SUGG_KIND];
+    const gap = ' '.repeat(SUGG_GAP), cell = (text, k) => clip(text, ws[k]).padEnd(ws[k]);
+    const lines = this.results.map(it => cell(it.symbol, 0) + gap + cell(it.description, 1) + gap + cell(it.kind, 2));
     this.list = dropList(this.box, lines, k => { this.list.select(k, true); this.pick(); }, { onOutside: () => this.dismiss() });
   }
 
@@ -287,6 +288,8 @@ export class SymbolBox {
     const typed = this.input.value.trim();
     if (this.results.length && this.list && this.list.navigated && this.list.sel != null) return this.results[this.list.sel].symbol;
     if (this.results.some(it => it.symbol.toUpperCase() === typed.toUpperCase())) return typed;
+    // Suggestions still those of an earlier text (typed on and Enter before the search for it came back: "RVX" over the list for "RV"): what was typed, never their top row (RVMD)
+    if (this.results.length && (this.shownFor || '').toUpperCase() !== typed.toUpperCase()) return typed;
     if (!this.results.length || typed[0] === '/' || typed.includes(':')) return typed;  // (an option being typed, ".SPY2612": the top suggestion, as a name)
     return this.results[0].symbol;
   }

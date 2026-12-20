@@ -37,7 +37,7 @@ SESSION_CHOICES = [("regular", "regular"), ("extended", "extended"), ("overnight
 TIF_API = orders.SESSION_TIF  # (tif, session) -> API time-in-force
 OPTION_MULT = 100  # equity options: shares per contract (only standard 100-share chains are listed)
 OPTION_FEE = Decimal("1.12")  # equity options: fees per contract opened (dry run SPY: commission 1.00, clearing 0.10, regulatory 0.02; the commission's 10-contract cap per leg left out: avail errs low)
-TIME_FMT = "%m/%d %H:%M:%S"  # the after box's dim time now (ET), as orders.order_time reads it
+TIME_FMT = "%m/%d/%Y %H:%M:%S"  # the after box's dim time now (ET), as orders.order_time reads it
 DRY_WAIT = 0.5  # s after the last form change before the buying power effect's dry runs
 DEFAULT_TIF = ("day", None)  # (time, session picked); None: the session now (session_now)
 NO_STATUS = "no order status"  # the status section while no order has been placed from here
@@ -128,6 +128,7 @@ class Trade(Panel):
         self.margin = None          # futures / futures options: (buying power one contract uses, at price)
         self.margin_busy = False    # a margin dry run is out (one at a time)
         self.margin_wait = Backoff()  # a failed one isn't tried again before
+        self.margin_no = False      # tastytrade refused the margin dry run (a contract that is closing only: nothing can be opened): no margin, no avail, not asked again
         self.pos = None             # (signed shares, average open price) once loaded
         self.bp = None              # buying power for this kind of order (Decimal) once loaded
         self.last_oids = []         # orders placed from here (conditional ones: both), followed on the status line
@@ -357,13 +358,15 @@ class Trade(Panel):
     def show_symbol(self, inst):
         switching = self.inst is not None  # the first symbol keeps its saved state
         self.inst, self.symbol, self.pos, self.margin = inst, inst.symbol, None, None
+        self.margin_no, self.margin_wait = False, Backoff()
+        self.bp_err.set(None)  # (the last symbol's margin problem isn't this one's: /MBTF7's stayed on the board under GOOGL)
         self.bpe = {}  # (the last symbol's effect isn't this one's)
         self.allowed = getattr(inst, "sessions", None)
         if self.session and self.allowed and self.session not in self.allowed:
             self.session = None  # (a choice this symbol can't use: the session now)
         if switching:
             self.reset_inputs()
-        self.title(orders.option_label(inst.symbol) or inst.display)  # just the symbol (options in words)
+        self.title(getattr(inst, "words", None) or inst.display)  # just the symbol (an option or a futures contract in words)
         self.box.show(inst.display)
         self.cond_box.conf["hint"] = orders.short_symbol(self.cond_default())  # (dim: the condition's symbol unless another is picked)
         self.cond_box.send()
@@ -418,7 +421,7 @@ class Trade(Panel):
         """Futures and futures options: the buying power one contract uses, from a dry run of one at the mid (tastytrade's margin, not derivable from the price: a long /MES option used 22.71 for a 17.50 premium), once per symbol, as soon as the first quote is in (tick). Equity options need none: premium x 100 and fees (available)."""
         inst = self.inst
         if (inst is None or inst.type not in ("Future", "Future Option") or self.margin is not None
-                or self.margin_busy or self.margin_wait.left()
+                or self.margin_busy or self.margin_no or self.margin_wait.left()
                 or not (mid := self.quote_price("mid"))):
             return
         self.margin_busy = True
@@ -427,12 +430,19 @@ class Trade(Panel):
             try:
                 p = inst.to_tick(mid)
                 m = (orders.margin(inst, "buy", p), p)
-                self.margin_wait.ok()
-                self.bp_err.set(None)
+                if inst is self.inst:
+                    self.margin_wait.ok()
+                    self.bp_err.set(None)
             except (ApiError, OSError, KeyError, InvalidOperation, ValueError) as e:
-                self.bp_err.set(why(e))
-                self.margin_wait.failed(e)  # (tried again then)
                 m = None
+                if inst is not self.inst:  # (another symbol since: not its problem)
+                    pass
+                elif isinstance(e, ApiError) and e.definite:  # tastytrade's "no" (closing only): an answer, not a problem; not asked again
+                    self.margin_no = True
+                    self.bp_err.set(None)
+                else:
+                    self.bp_err.set(why(e))
+                    self.margin_wait.failed(e)  # (tried again then)
             if inst is self.inst and m is not None:
                 self.margin = m
             self.margin_busy = False
