@@ -115,9 +115,26 @@ def test_a_futures_search_lists_the_root_then_its_contracts_by_expiration(monkey
               {"symbol": "ESS", "instrument-type": "Equity"}]
     got = symbolbox.futures_listed("/es", search, access="t")
     assert [i["symbol"] for i in got] == ["/ES", "/ESZ6", "/ESH7", "/ESH0", "ESS"]  # (tastytrade's /ESH1: not listed)
-    assert [i["description"] for i in got[:4]] == ["E-Mini S&P 500", "/ES 12/18/2026", "/ES 03/19/2027", "/ES 03/15/2030 closing only"]  # a contract in words (orders.future_label)
+    assert [i["description"] for i in got[:4]] == ["E-Mini S&P 500", "/ES 12/18", "/ES 03/19", "/ES 03/15"]  # a contract in words (orders.future_label)
     assert [i["symbol"] for i in symbolbox.futures_listed("/ESH", search, access="t")] == ["/ES", "/ESH7", "/ESH0", "ESS"]
     assert symbolbox.futures_listed("ES", search, access="t") is search  # (no slash: tastytrade's order)
+    # every futures contract in words, another product's too (/VXM27 is the June /VX, listed by tastytrade under /VXM): one request for their listings; one not listed stays as it is
+    asked = []
+    lists = {"VX": [{"symbol": "/VXM27", "last-trade-date": "2027-06-16", "is-closing-only": True}], "VXM": [{"symbol": "/VXMF27", "last-trade-date": "2027-01-20"}]}
+    monkeypatch.setattr(market, "futures_contracts", lambda codes, access: asked.append(codes) or {c: lists.get(c, []) for c in codes})
+    rows = [{"symbol": "/VXM", "description": "Mini Volatility Index", "instrument-type": "Future"}, {"symbol": "/VXMF27", "description": "Mini Volatility Index January 2027", "instrument-type": "Future"},
+            {"symbol": "/VXM27", "description": "Volatility Index June 2027", "instrument-type": "Future"}, {"symbol": "/VXMZ29", "description": "far", "instrument-type": "Future"}, {"symbol": "VXX", "description": "an ETN", "instrument-type": "Equity"}]
+    by_symbol = []
+
+    def request(method, path, access=None, **k):  # (the one the listings leave out: asked for by symbol)
+        by_symbol.append(path)
+        return {"data": {"items": [{"symbol": "/VXMZ29", "last-trade-date": "2029-12-19"}] if "VXMZ29" in path else []}}
+    monkeypatch.setattr(symbolbox, "request", request)
+    got = symbolbox.in_words(rows, "t")
+    assert [(i["symbol"], i["description"]) for i in got] == [("/VXM", "Mini Volatility Index"), ("/VXMF27", "/VXM 01/20"), ("/VXM27", "/VX 06/16"), ("/VXMZ29", "/VXM 12/19"), ("VXX", "an ETN")]
+    assert asked == [["VX", "VXM"]] and by_symbol == ["/instruments/futures?symbol[]=%2FVXMZ29"]
+    monkeypatch.setattr(symbolbox, "request", lambda *a, **k: {"data": {"items": []}})  # tastytrade doesn't answer for it: as it was
+    assert symbolbox.in_words(rows, "t")[3]["description"] == "far"
 
 
 def test_futures_and_options_show_their_last_trading_date(monkeypatch):

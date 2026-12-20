@@ -253,7 +253,7 @@ def test_a_new_panel_shows_the_default_form_and_reports_its_symbol(desk):
     assert p.parts["box:if"]["symbol"] == "" and p.parts["box:if"]["hint"] == "F"  # the if box's default, dim: the traded symbol
     assert f["cells"] == {"bid": "11.70", "mid": "11.705", "ask": "11.71", "pos": "pos -", "avail": "avail -"}
     assert f["tif"] == {"value": "day", "demo": True} and f["sess"] == {"value": "regular", "demo": True, "off": []}
-    assert all(v["text"] == "" for v in f["f"].values()) and f["f"]["price"]["hint"] == "" and len(f["f"]["after"]["hint"]) == 19
+    assert all(v["text"] == "" for v in f["f"].values()) and f["f"]["price"]["hint"] == "" and len(f["f"]["after"]["hint"]) == 14
     assert p.parts["msgs"] == {"lines": [], "empty": "no order status"}
     assert f["busy"] is False and f["bp"]["buy"] == {"text": "-", "dim": True}
 
@@ -308,7 +308,7 @@ def test_dim_values_follow_the_quote_the_clock_and_the_account(desk):
     ev(p, "type", t="Limit")
     f = p.parts["form"]
     assert f["f"]["price"]["hint"] == "11.705"  # the mid now, exact
-    assert len(f["f"]["after"]["hint"]) == len("12/18/2026 09:45:00") and f["f"]["qty"]["hint"] == ""  # (the position isn't loaded)
+    assert len(f["f"]["after"]["hint"]) == len("12/18 09:45:00") and f["f"]["qty"]["hint"] == ""  # (the position isn't loaded)
     account(p, qty=30)
     assert p.parts["form"]["f"]["qty"]["hint"] == "30" and p.parts["form"]["cells"]["pos"] == "pos 30"
     account(p, qty=None)
@@ -828,7 +828,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         assert wait(lambda: shown(page, wid)["types"][2] == ["lmt", True, False])
         s = shown(page, wid)
         assert [n for n, off in s["names"] if off] == ["stop"] and [k for k, v in s["f"].items() if v["off"]] == ["stop"]
-        assert s["f"]["price"]["hint"] == "11.705" and s["stepsOff"] == ["stop-", "stop+"] and len(s["f"]["after"]["hint"]) == 19
+        assert s["f"]["price"]["hint"] == "11.705" and s["stepsOff"] == ["stop-", "stop+"] and len(s["f"]["after"]["hint"]) == 14
         page.locator(f'{sel} [data-type="stp"]').click()
         assert wait(lambda: [k for k, v in shown(page, wid)["f"].items() if v["off"]] == ["price", "after", "gte", "lte"])  # (stp: no send time, no condition)
 

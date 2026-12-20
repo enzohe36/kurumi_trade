@@ -70,7 +70,7 @@ class Instrument:
 
     @property
     def words(self):
-        """The contract spelled out (window titles, the search list), None for what has nothing to spell (a stock): "SPY 12/18/2026 call 700", "/ES 03/19/2027"."""
+        """The contract spelled out (window titles, the search list), None for what has nothing to spell (a stock): "SPY 12/18/2026 call 700", "/ES 03/19"."""
         return option_label(self.symbol) or self.label
 
     @property
@@ -210,14 +210,14 @@ def short_symbol(s):
     return f".{root}{d}{cp}{(Decimal(k) / 1000).normalize():f}"
 
 
-def full_date(iso):
-    """A date with its year, as the project writes one: MM/DD/YYYY ("2026-12-18" -> "12/18/2026")."""
+def short_date(iso):
+    """A date as the app writes one: MM/DD ("2026-12-18" -> "12/18"). No year anywhere on screen: the symbol beside it has it (/ESH7, .SPY261218C700)."""
     s = str(iso or "")
-    return f"{s[5:7]}/{s[8:10]}/{s[:4]}" if len(s) >= 10 else s
+    return f"{s[5:7]}/{s[8:10]}" if len(s) >= 10 else s
 
 
 def option_label(s):
-    """An option symbol spelled out, for window titles and the search list: "SPY 12/08/2026 call 730": the underlying, the date, what else tells contracts apart (equity options: their root, so SPXW stays apart from SPX; futures options: the underlying contract, "/ESZ6 12/11/2026 call 6040"). The date is the symbol's (the expiration), always with its year: nothing is left to work out. None if s isn't an option symbol."""
+    """An option symbol spelled out, for window titles and the search list: "SPY 12/08 call 730": the underlying, the date, what else tells contracts apart (equity options: their root, so SPXW stays apart from SPX; futures options: the underlying contract, "/ESZ6 12/11 call 6040"). The date is the symbol's (the expiration), always with its year: nothing is left to work out. None if s isn't an option symbol."""
     s = str(s).strip()
     m = EQ_STREAMER.match(s) or OCC.match(s)
     if m:
@@ -228,13 +228,13 @@ def option_label(s):
         strike = Decimal(k)
     else:
         return None
-    return f"{root} {d[2:4]}/{d[4:6]}/20{d[:2]} {'call' if cp == 'C' else 'put'} {strike.normalize():f}"
+    return f"{root} {d[2:4]}/{d[4:6]} {'call' if cp == 'C' else 'put'} {strike.normalize():f}"
 
 
 def future_label(f):
-    """A futures contract (tastytrade's contract item) spelled out, as an option (option_label): its root and its date, "/ES 03/19/2027". The symbol has no date: the last trading date, the day to act by, as the watchlist's (the expiration date when the listing has none). None without either."""
+    """A futures contract (tastytrade's contract item) spelled out, as an option (option_label): its root and its date, "/ES 03/19". The symbol has no date: the last trading date, the day to act by, as the watchlist's (the expiration date when the listing has none). None without either."""
     root, day = future_root(f.get("symbol")), f.get("last-trade-date") or f.get("expiration-date")
-    return f"{root} {full_date(day)}" if root and day else None
+    return f"{root} {short_date(day)}" if root and day else None
 
 
 def spelled(symbol):
@@ -702,7 +702,7 @@ def order_time(text, now=None):
 def time_text(iso):
     """An order's rule time (API ISO, UTC) as the trade window takes it: "12/11/2026 09:45" ET."""
     t = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(NY)
-    return t.strftime("%m/%d/%Y %H:%M") + (t.strftime(":%S") if t.second else "")
+    return t.strftime("%m/%d %H:%M") + (t.strftime(":%S") if t.second else "")
 
 
 def new_tag():

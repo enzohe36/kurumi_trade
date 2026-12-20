@@ -377,7 +377,7 @@ def test_bar_size_and_symbol_changes_start_a_new_series(panel):
     pump(p, lambda: p.sym == "/ESZ26:XCME")
     assert hub.ops("candles")[-1]["series"] == [("/ESZ26:XCME", "1h")]
     assert hub.part("box:box") == {"symbol": "/ESZ6", "picked": None, "hint": "symbol", "size": "chart", "clearable": False}
-    assert hub.ops("state")[-1]["state"] == {"symbol": "/ESZ6"} and hub.part("title") == "/ES 12/18/2026"  # (the box: the symbol; the title: the contract in words)
+    assert hub.ops("state")[-1]["state"] == {"symbol": "/ESZ6"} and hub.part("title") == "/ES 12/18"  # (the box: the symbol; the title: the contract in words)
     p.tick()
     assert hub.part("status")["tick"] == 0.25 and hub.part("status")["dec"] == 2 and hub.emits("bars")[-1]["vid"] != v1["vid"]
 
@@ -481,7 +481,7 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         box = page.locator(f"{sel} canvas").bounding_box()
         page.mouse.move(box["x"] + box["width"] - 66, box["y"] + box["height"] / 2)
         st = shows(lambda st: st["cross"])
-        assert re.fullmatch(r"\d\.\d\d", st["cross"]["price"]) and re.fullmatch(r"12/0[78]/2026 \d\d:\d\d", st["cross"]["when"])
+        assert re.fullmatch(r"\d\.\d\d", st["cross"]["price"]) and re.fullmatch(r"12/0[78] \d\d:\d\d", st["cross"]["when"])
         assert st["cross"]["i"] == 5 and st["header"] == "O 1.50  H 2.00  L 1.00  C 1.20  V 7"
         page.mouse.move(box["x"] + box["width"] - 66 - 8, box["y"] + box["height"] / 2)
         st = state()
@@ -513,7 +513,7 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         st = shows(lambda st: st["n"] > 300)
         fits = st["shown"]
         assert st["n"] == 6 + 399 - 1 and fits < st["n"] and not st["buttons"]["-"]["off"] and st["follow"]
-        assert st["dates"] and all(re.fullmatch(r"12/0\d/2026", d) for d in st["dates"]) and st["labels"][0] == st["dates"][0]
+        assert st["dates"] and all(re.fullmatch(r"12/0\d", d) for d in st["dates"]) and st["labels"][0] == st["dates"][0]
         page.mouse.move(box["x"] + 100, box["y"] + box["height"] / 2)
         page.mouse.wheel(-41, 0)  # fingers to the right: 10 bars older
         st = shows(lambda st: not st["follow"])
@@ -552,14 +552,14 @@ def _browser(hub, url, p, wid, wanted, browser_page):
         assert st["bands"] == 0 and st["last"] == "703.00" and st["prices"][-1] == "7479629…" and all(len(x) <= 8 for x in st["prices"])  # a long price is cut, never rounded
         page.mouse.move(box["x"] + box["width"] - 66, box["y"] + box["height"] / 2)
         st = shows(lambda st: st["cross"])
-        assert st["cross"]["when"] == "12/08/2026" and st["header"] == "O 702.…  H 71234567…  L 701.…  C 703.…  V 2000…"  # the fields shrink to the width, with "…"
+        assert st["cross"]["when"] == "12/08" and st["header"] == "O 702.…  H 71234567…  L 701.…  C 703.…  V 2000…"  # the fields shrink to the width, with "…"
 
         # a symbol from the session (the link group): the box, the title and the bars follow; its tick for the prices
         p.post({"op": "set", "symbol": "/ES"})
         until(lambda: p.sym == "/ESZ26:XCME" and wanted[-1] == [("/ESZ26:XCME", "1d")])
         p.on_bars({"op": "bars", "key": "/ESZ26:XCME{=1d}", "reset": True, "bars": [[d0, 7000, 7010.25, 6990, 7005.5, 9]]})
         st = shows(lambda st: st["n"] == 1 and st["last"] == "7005.50")
-        assert page.text_content(f"{sel} .bar span") == "/ES 12/18/2026" and page.input_value(f"{sel} .box input") == "/ESZ6"
+        assert page.text_content(f"{sel} .bar span") == "/ES 12/18" and page.input_value(f"{sel} .box input") == "/ESZ6"
         assert re.fullmatch(r"\d+\.(00|25|50|75)", st["cross"]["price"])  # the crosshair's price on the 0.25 tick
         assert hub.widgets[wid].state["symbol"] == "/ESZ6" and not hub.widgets[wid].state.get("period")
         assert not page.errors, page.errors

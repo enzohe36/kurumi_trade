@@ -359,16 +359,16 @@ def test_the_grid_has_its_coordinates_while_unlocked(served):
 
 
 def test_symbol_search_lists_a_table_of_set_columns(served, monkeypatch):
-    """Symbol 7 at least (as wide as the longest beyond that, never cut), description 29, kind 6, 2 chars apart: one width for every list of stocks, indexes and futures, wider only for options; a longer name cut with "…"."""
+    """Symbol 7 at least (never cut), description 22 (the longest option in words; a longer name cut with "…"), kind 6, 2 chars apart: one width for every list but those with options, whose symbols widen it."""
     from kurumi_trade.panels import symbols
 
     def line(sym, desc, kind, ws=7):
-        return f"{sym:<{ws}}  {desc:<29}  {kind:<6}"
-    width = lambda ws: (ws + 2 + 29 + 2 + 6 + 2) * 7 + 2  # (a char before and after the text, the list's border)
+        return f"{sym:<{ws}}  {desc:<22}  {kind:<6}"
+    width = lambda ws: (ws + 2 + 22 + 2 + 6 + 2) * 7 + 2  # (a char before and after the text, the list's border)
     shown = lambda page: page.evaluate("[...document.querySelectorAll('.drop > div')].map(d => d.textContent)")
     long = "Apple Inc. - Common Stock, a long description that is cut"
     monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "AAPL", "description": long, "kind": "stock"},
-                                                       {"symbol": "/NDOWH7", "description": "/NDOW 03/19/2027 closing only", "kind": "future"}])
+                                                       {"symbol": "/NDOWH7", "description": "/NDOW 03/19", "kind": "future"}])
     hub, url = served
     wid = hub.open("orders", front=True)
     with browser_page(url) as page:
@@ -382,28 +382,27 @@ def test_symbol_search_lists_a_table_of_set_columns(served, monkeypatch):
             inp.type("aap")
             page.wait_for_selector(".drop")
             x, y, w, hh = box(page, ".drop")
-            # the long name cut; the longest futures contract and its note in full
-            assert shown(page) == [line("AAPL", long[:28] + "…", "stock"), line("/NDOWH7", "/NDOW 03/19/2027 closing only", "future")]
-            assert w == width(7) == 338 and page.locator(".drop span").count() == 0
+            assert shown(page) == [line("AAPL", long[:21] + "…", "stock"), line("/NDOWH7", "/NDOW 03/19", "future")]  # the name cut to the column, the longest futures contract in full
+            assert w == width(7) == 289 and page.locator(".drop span").count() == 0
             assert x == (col * 49 + 29 if col == 6 else 1470 - 4 - w)
             inp.press("Escape")
             page.locator(f'.panel[data-id="{wid}"] > .bar').click()
-        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "F", "description": "Ford", "kind": "stock"}])  # a short row: as wide as any list without options
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "F", "description": "Ford", "kind": "stock"}])  # a short row: as wide as any
         inp.click()
         page.wait_for_timeout(50)
         inp.fill("")
         inp.type("f")
         assert wait(lambda: shown(page) == [line("F", "Ford", "stock")]) and box(page, ".drop")[2] == width(7)
-        # options: the symbol column as wide as the longest of them, a futures option's too
-        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".SPY261221C727", "description": "SPY 12/21/2026 call 727", "kind": "option"}])
+        # options: the symbol as wide as the longest of them (a futures option's too); the longest in words fills the description
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".SPY261221C727", "description": "SPY 12/21 call 727", "kind": "option"}])
         inp.fill("")
         inp.type(".spy")
-        assert wait(lambda: shown(page) == [line(".SPY261221C727", "SPY 12/21/2026 call 727", "option", 14)]) and box(page, ".drop")[2] == width(14)
-        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".MELI261224C1447.5", "description": "MELI 12/24/2026 call 1447.5", "kind": "option"},
-                                                           {"symbol": "./ESZ6 EW2Z6 261211C6040", "description": "/ESZ6 12/11/2026 call 6040", "kind": "option"}])
+        assert wait(lambda: shown(page) == [line(".SPY261221C727", "SPY 12/21 call 727", "option", 14)]) and box(page, ".drop")[2] == width(14)
+        monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": ".MELI261224C1447.5", "description": "MELI 12/24 call 1447.5", "kind": "option"},
+                                                           {"symbol": "./ESZ6 EW2Z6 261211C6040", "description": "/ESZ6 12/11 call 6040", "kind": "option"}])
         inp.fill("")
         inp.type(".meli")
-        want = [line(".MELI261224C1447.5", "MELI 12/24/2026 call 1447.5", "option", 24), line("./ESZ6 EW2Z6 261211C6040", "/ESZ6 12/11/2026 call 6040", "option", 24)]
+        want = [line(".MELI261224C1447.5", "MELI 12/24 call 1447.5", "option", 24), line("./ESZ6 EW2Z6 261211C6040", "/ESZ6 12/11 call 6040", "option", 24)]
         assert wait(lambda: shown(page) == want) and box(page, ".drop")[2] == width(24)
 
 
@@ -469,7 +468,7 @@ def test_an_option_being_typed_lists_the_options_it_could_become(monkeypatch):
     assert syms(".SPX26", limit=3) == [".SPX261221C7200", ".SPX261221P7200", ".SPX261221C7000"]  # (.SPXW... doesn't start with it)
     assert syms(".SPXW261218P7") == [".SPXW261218P7200", ".SPXW261218P7100", ".SPXW261218P7300", ".SPXW261218P7000"]  # the side and the strike typed so far
     assert syms(".SPXW261218C73") == [".SPXW261218C7300"]
-    assert symbols.search(".SPXW261218C73") == [{"symbol": ".SPXW261218C7300", "description": "SPXW 12/18/2026 call 7300", "kind": "option"}]
+    assert symbols.search(".SPXW261218C73") == [{"symbol": ".SPXW261218C7300", "description": "SPXW 12/18 call 7300", "kind": "option"}]
     assert syms(".ZZZ") == [] and syms(".SPXW27") == []  # no chain; none listed
     monkeypatch.setattr(symbols.orders, "last_price", lambda sym, kind: None)  # no last price (an index overnight): from the middle strike
     assert syms(".SPX2612", limit=2) == [".SPX261221C7200", ".SPX261221P7200"]

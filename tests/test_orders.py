@@ -114,16 +114,16 @@ def test_a_futures_contract_in_words(monkeypatch):
     """As an option: the root and the date, with its year; the date the last trading date (the symbol has none)."""
     from kurumi_trade import orders
     f = {"symbol": "/ESH7", "streamer-symbol": "/ESH27:XCME", "tick-size": "0.25", "expiration-date": "2027-03-19", "last-trade-date": "2027-03-18"}
-    assert orders.future_label(f) == "/ES 03/18/2027"
-    assert orders.future_label({"symbol": "/ESH7", "expiration-date": "2027-03-19"}) == "/ES 03/19/2027"  # (no last trading date listed)
+    assert orders.future_label(f) == "/ES 03/18"
+    assert orders.future_label({"symbol": "/ESH7", "expiration-date": "2027-03-19"}) == "/ES 03/19"  # (no last trading date listed)
     assert orders.future_label({"symbol": "/ESH7"}) is None
     monkeypatch.setattr(orders, "access_token", lambda: "t")
     monkeypatch.setattr(orders, "futures_contract", lambda sym, access: f)
-    assert orders.spelled("/ESH7") == orders.spelled("/ESH27:XCME") == "/ES 03/18/2027"
-    assert orders.spelled(".SPY281215C700") == "SPY 12/15/2028 call 700"  # (a far one says its year, as every one)
+    assert orders.spelled("/ESH7") == orders.spelled("/ESH27:XCME") == "/ES 03/18"
+    assert orders.spelled(".SPY281215C700") == "SPY 12/15 call 700"  # (a far one says its year, as every one)
     assert orders.spelled("SPY") is None and orders.spelled("/ES") is None and orders.spelled("") is None
     monkeypatch.setattr(orders, "_instruments", {})
-    assert orders._future(f).words == "/ES 03/18/2027" and orders.Instrument("Equity", "F").words is None
+    assert orders._future(f).words == "/ES 03/18" and orders.Instrument("Equity", "F").words is None
 
     def down(sym, access):
         raise OSError("offline")
@@ -133,10 +133,10 @@ def test_a_futures_contract_in_words(monkeypatch):
 
 def test_option_label():
     from kurumi_trade.orders import option_label
-    assert option_label(".SPY261208C730") == "SPY 12/08/2026 call 730"
-    assert option_label("SPY   261208P00730500") == "SPY 12/08/2026 put 730.5"
-    assert option_label(".SPXW261218P6000") == "SPXW 12/18/2026 put 6000"
-    assert option_label("./ESZ6 EW2Z6 261211C6040") == "/ESZ6 12/11/2026 call 6040"
+    assert option_label(".SPY261208C730") == "SPY 12/08 call 730"
+    assert option_label("SPY   261208P00730500") == "SPY 12/08 put 730.5"
+    assert option_label(".SPXW261218P6000") == "SPXW 12/18 put 6000"
+    assert option_label("./ESZ6 EW2Z6 261211C6040") == "/ESZ6 12/11 call 6040"
     assert option_label("SPY") is None and option_label("/ESZ6") is None
 
 
@@ -157,7 +157,7 @@ def test_futures_option_symbols_with_full_fields():
     assert fut_option("./6EH7 EUUF7 270108C1.13") == ("/6EH7", "/6E", "270108", "C", "1.13")
     assert fut_option("./CLF7 NL2Z6 261208P86.5")[1] == "/CL"
     assert fut_option("/MNQZ6") is None and fut_option("SPY   261218C00600000") is None
-    assert option_label("./MNQZ6MN2BZ6261208C26600") == "/MNQZ6 12/08/2026 call 26600"
+    assert option_label("./MNQZ6MN2BZ6261208C26600") == "/MNQZ6 12/08 call 26600"
     assert future_product("./MNQZ6MN2BZ6261208C26600") == "MNQ"
     assert future_product("./ESZ6 E2BZ6 261208C7045") == "ES"
 

@@ -173,8 +173,8 @@ def test_a_send_time_alone_is_held_and_sent_when_it_comes(desk):
     rec = desk.c.items[row["order_id"]]
     at = rec["after"]
     assert datetime.fromtimestamp(at, NY).strftime("%m/%d %H:%M:%S") == "12/31 23:59:30" and rec["cond"] is None
-    assert (row["status"], row["condition"], orders.time_text(row["after"])) == ("Contingent", None, "12/31/2026 23:59:30")
-    assert Conditions.what(rec) == "buy 1 F lmt after 12/31/2026 23:59:30" and desk.c not in desk.s.books.rest.lists  # (no quote needed)
+    assert (row["status"], row["condition"], orders.time_text(row["after"])) == ("Contingent", None, "12/31 23:59:30")
+    assert Conditions.what(rec) == "buy 1 F lmt after 12/31 23:59:30" and desk.c not in desk.s.books.rest.lists  # (no quote needed)
     for i in ("if-1", "if-2"):
         desk.s.cancel(i)
     desk.c.step(now=at - 1)

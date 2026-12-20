@@ -48,10 +48,10 @@ def test_closing_only_within_5_trading_days_or_already():
     mbt, nxt = item("/MBTZ6", "2026-12-24"), item("/MBTF7", "2027-01-29")
     bars = {"/MBTZ6:X": {ms(2026, 12, 17): 55578}, "/MBTF7:X": {ms(2026, 12, 17): 4274}}
     assert R.future_lines(mbt, [mbt, nxt], bars, CAL, date(2026, 12, 18)) == [
-        ("2026-12-24", "closing only 12/24/2026", "/MBTF7")]  # 4 trading days ahead; still the more traded
+        ("2026-12-24", "closing only 12/24", "/MBTF7")]  # 4 trading days ahead; still the more traded
     far = item("/MBTF7", "2027-01-29")
     assert R.future_lines(far, [far], {}, CAL, date(2026, 12, 18)) == []
-    assert R.future_lines(far, [far], {}, CAL, date(2027, 1, 22)) == [("2027-01-29", "closing only 01/29/2027", "/MBTF7")]
+    assert R.future_lines(far, [far], {}, CAL, date(2027, 1, 22)) == [("2027-01-29", "closing only 01/29", "/MBTF7")]
     cl = item("/CLF7", "2026-12-21", "2026-12-14", closing=True)
     assert R.future_lines(cl, [cl], {}, CAL, date(2026, 12, 18)) == [("2026-12-14", "closing only", "/CLF7")]
 

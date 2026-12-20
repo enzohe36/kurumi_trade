@@ -32,7 +32,7 @@ function blend(fg, bg, a) {
 
 const unitOk = ([kind, n], pmin) => kind === 'm' ? pmin < 1440 && n % pmin === 0 : kind === 'd' ? pmin < 1440 : true;
 const unitKey = ([kind, n], tm) => kind === 'm' ? tm.day * 1440 + Math.floor(tm.min / n) * n : kind === 'd' ? tm.day : kind === 'M' ? tm.y * 12 + Math.floor(tm.mo / n) : Math.floor(tm.y / n);
-const mmdd = tm => `${p2(tm.mo + 1)}/${p2(tm.d)}/${tm.y}`;  // a date, as everywhere but the watchlist's column: with its year
+const mmdd = tm => `${p2(tm.mo + 1)}/${p2(tm.d)}`;  // a date, as everywhere in the app: MM/DD
 function unitText([kind, n], tm) {
   if (kind === 'm') { const b = Math.floor(tm.min / n) * n; return b === 0 ? mmdd(tm) : `${p2(Math.floor(b / 60))}:${p2(b % 60)}`; }
   if (kind === 'd') return mmdd(tm);

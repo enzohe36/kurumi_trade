@@ -110,8 +110,8 @@ export function closeNote() {
   if (openNote) { openNote.off(); openNote.remove(); openNote = null; }
 }
 
-// A search suggestion's columns, in chars: each at least what a stock, an index and a futures contract need, so their lists are all one width, and wider only for the rest. Symbol: SUGG_SYMBOL at least (the longest futures contract, "/NDOWH7"), as wide as the longest beyond that and never cut (it is what is picked): options, 14 to 18, a futures option 24. Description, fixed: the longest the app writes itself, a futures contract with its note, "/NDOW 03/19/2027 closing only" (an option in words: 27); tastytrade's names have no bound (median 37 chars), so they are cut with "…" there (mostly their " - Common Stock"). (Also tried: 16 at least, the contract without its note, wider only for the app's own text, names cut at the width it has.) Kind, fixed: "future". SUGG_GAP chars apart.
-const SUGG_SYMBOL = 7, SUGG_DESC = 29, SUGG_KIND = 6, SUGG_GAP = 2;
+// A search suggestion's columns, in chars. Symbol: SUGG_SYMBOL at least (the longest futures contract, "/NDOWH7"), as wide as the longest beyond that and never cut (it is what is picked): options 14 to 18, a futures option 24. Description: fixed at SUGG_DESC, the longest the app writes (an option in words, "MELI 12/24 call 1447.5"; a futures contract's is 11, "/NDOW 03/19"); tastytrade's names have no bound (median 37 chars) and are cut with "…" there. Kind, fixed: "future". SUGG_GAP chars apart. (Also tried: the description by its content, within 16 and 29.)
+const SUGG_SYMBOL = 7, SUGG_DESC = 22, SUGG_KIND = 6, SUGG_GAP = 2;
 
 // The one dropdown list: texts under anchor; the selected row as selected text. A click anywhere else closes it without picking (onOutside). The pointer leaving it leaves no row selected.
 export function dropList(anchor, texts, onPick, { sel = null, off = [], width = null, onOutside = null } = {}) {
@@ -277,8 +277,9 @@ export class SymbolBox {
     this.results = items.slice(0, 10);
     if (this.list) { this.list.close(); this.list = null; }
     if (!this.results.length) return;
-    // A small table: symbol (as wide as the longest here, SUGG_SYMBOL at least), description (fixed, SUGG_DESC; a longer name cut) and kind (fixed; every row has one: stock, etf, index, future, crypto, option). Plain text in one color, the selected row as selected text, as every dropdown list.
-    const ws = [Math.max(SUGG_SYMBOL, ...this.results.map(it => it.symbol.length)), SUGG_DESC, SUGG_KIND];
+    // A small table: symbol (as wide as the longest here, SUGG_SYMBOL at least), description (fixed, SUGG_DESC; a longer one cut) and kind (fixed; every row has one: stock, etf, index, future, crypto, option). Plain text in one color, the selected row as selected text, as every dropdown list.
+    const R = this.results;
+    const ws = [Math.max(SUGG_SYMBOL, ...R.map(it => it.symbol.length)), SUGG_DESC, SUGG_KIND];
     const gap = ' '.repeat(SUGG_GAP), cell = (text, k) => clip(text, ws[k]).padEnd(ws[k]);
     const lines = this.results.map(it => cell(it.symbol, 0) + gap + cell(it.description, 1) + gap + cell(it.kind, 2));
     this.list = dropList(this.box, lines, k => { this.list.select(k, true); this.pick(); }, { onOutside: () => this.dismiss() });

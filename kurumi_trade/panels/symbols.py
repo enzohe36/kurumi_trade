@@ -61,14 +61,36 @@ def futures_listed(q, items, access=None):
     if not listed:
         return items
     head = next((it for it in items if it["symbol"].upper() == root),
-                {"symbol": root, "description": None, "instrument-type": "Future"})
-    contracts = [{"symbol": f["symbol"], "description": (orders.future_label(f) or "")
-                  + (" closing only" if f.get("is-closing-only") else ""), "instrument-type": "Future"}
-                 for f in sorted(listed, key=lambda f: f.get("expiration-date", ""))
-                 if f["symbol"].upper().startswith(Q)]
+                {"symbol": root, "description": (listed[0].get("future-product") or {}).get("description"), "instrument-type": "Future"})  # (the product's name, as tastytrade's own root row has it)
+    contracts = [contract_row(f) for f in sorted(listed, key=lambda f: f.get("expiration-date", "")) if f["symbol"].upper().startswith(Q)]
     rest = [it for it in items if not (it.get("instrument-type") == "Future"
                                        and _root_of(it["symbol"]) == root)]
     return [head] + contracts + rest
+
+
+def contract_row(f):
+    """A listed futures contract as a suggestion: in words (orders.future_label). Nothing says that it is closing only (the list's description is a fixed width): the portfolio's reminders do for a position, tastytrade's refusal for an order."""
+    return {"symbol": f["symbol"], "description": orders.future_label(f) or "", "instrument-type": "Future"}
+
+
+def in_words(items, access):
+    """Search results with every futures contract in words (orders.future_label), whichever product it is of and whatever was typed: tastytrade's own text for one ("Volatility Index June 2027") stood among rows that read "/VXM 01/20/2027" (typing /VXM lists the mini's contracts, and tastytrade adds /VXM27, the June /VX), and a text that names no product (/M) listed only tastytrade's. Their listings in one request (kept), the ones those leave out in one more; one tastytrade doesn't answer for, or a listing that can't be read, stays as tastytrade has it."""
+    codes = sorted({m.group(1) for it in items if it.get("instrument-type") == "Future" and (m := market.FUT_ROOT.match(str(it["symbol"]).upper()))})
+    if not codes:
+        return items
+    try:
+        listed = market.futures_contracts(codes, access)
+    except (ApiError, OSError, KeyError):
+        return items
+    by = {f["symbol"].upper(): f for fs in listed.values() for f in fs or []}
+    more = sorted({it["symbol"].upper() for it in items if it.get("instrument-type") == "Future" and market.FUT_ROOT.match(str(it["symbol"]).upper())} - set(by))
+    if more:  # contracts tastytrade's search has that its product listings leave out (the far ones, not active yet: /MNQH8): asked for by symbol, together
+        try:
+            got = request("GET", "/instruments/futures?" + "&".join("symbol[]=" + s.replace("/", "%2F") for s in more), access)["data"]["items"]
+            by.update({f["symbol"].upper(): f for f in got})
+        except (ApiError, OSError, KeyError):
+            pass
+    return [contract_row(by[it["symbol"].upper()]) if it.get("instrument-type") == "Future" and it["symbol"].upper() in by else it for it in items]
 
 
 def option_chain(q):
@@ -122,7 +144,7 @@ def search(q):
     items = exact_first(q, request("GET", f"/symbols/search/{q.replace('/', '%2F')}", access_token())["data"]["items"])
     return [{"symbol": it["symbol"], "description": it.get("description") or "",
              "kind": "etf" if it.get("etf") else KINDS.get(it.get("instrument-type"), "stock")}  # (every row says what it is)
-            for it in futures_listed(q, items)[:10]]
+            for it in in_words(futures_listed(q, items)[:10], access_token())]
 
 
 class Box:
