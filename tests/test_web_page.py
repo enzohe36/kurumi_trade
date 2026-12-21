@@ -222,7 +222,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert wait(lambda: deleted == ["QQQ"])
         d, s = box(page, f'.panel[data-id="{wl}"] .w-list'), box(page, f'.panel[data-id="{wl}"] .w-watch')
         px = hub.widgets[wl].state["cell"][0] * 49
-        assert d[2] == 89 and s[0] == d[0] + d[2] + 12 and s[0] + s[2] == px + 245 - 8  # (the box's border 8 px from the panel's edge, as everything visible)
+        assert d[2] == 89 and s[0] == d[0] + d[2] + 4 and s[0] + s[2] == px + 245 - 8  # (the box's border 8 px from the panel's edge, as everything visible)
         assert not page.errors
 
 

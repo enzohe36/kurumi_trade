@@ -23,7 +23,7 @@ from datetime import datetime
 
 from .. import market, orders
 from ..orders import TIF_LABEL, TYPE_LABEL
-from ..api import ApiError, unanswered, why
+from ..api import ApiError, why
 from ..timing import LATE, PACE, Backoff, Trouble, age
 from .base import Panel
 from .symbols import Box
@@ -752,9 +752,10 @@ class Trade(Panel):
                             d = json.loads(e.body)["data"]
                             d["buying-power-effect"]
                         except (ValueError, KeyError, TypeError):
-                            err, again = why(e), unanswered(e)
-                            self.bpe_wait.failed(e)
-                            vals = []
+                            if not e.definite:  # no answer: a problem, asked again
+                                err, again = why(e), True
+                                self.bpe_wait.failed(e)
+                            vals = []  # (tastytrade's "no" without an effect, a contract that is closing only: an answer, not a problem: no estimate, "-")
                             break
                     except OSError as e:
                         err, again = why(e), True

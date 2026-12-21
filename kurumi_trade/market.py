@@ -46,11 +46,19 @@ def futures_contracts(codes, access):
     return {c: out.get(c, []) for c in codes}
 
 
+def opens(f):
+    """Whether tastytrade takes an opening order in this listed contract, as far as its listing tells: not closing only, and not flagged is-fraud-risk. The flag isn't documented; tastytrade refuses a new position in a flagged contract with its closing only text (checked 12/20/2026 by dry runs on 15 contracts of 8 products: every flagged one refused, no other), and it sits on the months nobody trades yet, but also on the crypto products' active month while the month before it still trades (/MBTF7 on 12/20: 432 contracts traded against /MBTZ6's 22240)."""
+    return not f.get("is-closing-only") and not f.get("is-fraud-risk")
+
+
 def pick_contract(items):
-    """The front contract of one product's listed contracts: tastytrade's active month, else the nearest expiration still trading. None if there is none."""
-    return (next((f for f in items if f.get("active-month")), None)
-            or min((f for f in items if not f.get("is-closing-only")),
-                   key=lambda f: f["expiration-date"], default=None))
+    """The front contract of one product's listed contracts: tastytrade's active month when a position can be opened in it (opens), else the nearest expiration where one can; none such: the active month anyway, else the nearest not closing only. None if there is none."""
+    active = next((f for f in items if f.get("active-month")), None)
+    if active and opens(active):
+        return active
+    nearest = lambda fs: min(fs, key=lambda f: f["expiration-date"], default=None)
+    return (nearest([f for f in items if opens(f)]) or active
+            or nearest([f for f in items if not f.get("is-closing-only")]))
 
 
 def futures_contract(sym, access):

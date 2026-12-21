@@ -761,6 +761,22 @@ def test_a_failed_dry_run_goes_to_the_board(desk, monkeypatch):
     assert "bpe" not in p.parts["form"] and p.parts["form"]["bp"]["buy"]["text"] == "-"  # (never as text in the panel)
 
 
+def test_a_refused_dry_run_is_an_answer_not_a_problem(desk, monkeypatch):
+    """tastytrade's "no" without an effect (a contract it takes no opening order in: /MBTF7 on 12/20/2026): no estimate, nothing on the board, not asked again."""
+    from kurumi_trade.api import ApiError
+
+    def refused(body):
+        raise ApiError(422, "closing only", '{"error": {"code": "preflight_check_failure"}}')
+    monkeypatch.setattr(orders, "preview", refused)
+    p, hub = opened()
+    account(p, qty=None)
+    p.tick()
+    assert wait(lambda: p.bpe_done)
+    p.tick()
+    assert not p.bpe_err.error and p.bpe_due is None and not p.bpe_wait.left()
+    assert p.parts["form"]["bp"]["buy"]["text"] == "-"
+
+
 # ---- the page (a headless browser; skipped without playwright) ----
 @pytest.fixture
 def served(tmp_path, monkeypatch, desk):

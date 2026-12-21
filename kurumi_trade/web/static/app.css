@@ -53,7 +53,7 @@ body:not(.locked) .chip:hover { background: var(--hover); }
 .chipmenu > div:hover { background: var(--hover); } .chipmenu > div.on, .chipmenu > div.on:hover { background: var(--sel); }
 .g0 { color: var(--dim); } .g1 { color: var(--g1); } .g2 { color: var(--g2); } .g3 { color: var(--g3); }
 .box { height: var(--top); border: 1px solid var(--fg); display: flex; align-items: center; flex: 0 0 auto; min-width: 0; background: var(--bg); }
-.box + .box { margin-left: 12px; }
+.box + .box { margin-left: 4px; }  /* visible things in a row (boxes, filled buttons, texts): 4 px apart at least, 8 px from the panel's edge */
 .box.off { border-color: var(--dim); }
 .box > input { flex: 1 1 0; min-width: 0; width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--hi); padding: 0 0 0 calc(var(--cw) * 1); text-overflow: ellipsis; caret-color: var(--hi); }
 .box > input::placeholder { color: var(--dim); opacity: 1; }

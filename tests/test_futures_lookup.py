@@ -247,3 +247,17 @@ def test_both_holiday_lists_are_asked_for_together_and_a_failure_is_raised(monke
     monkeypatch.setattr(market, "request", down)
     with pytest.raises(OSError):
         market.load_holidays("tok")
+
+
+def test_the_front_contract_is_one_a_position_can_be_opened_in():
+    """tastytrade's active month, unless its listing says an opening order would be refused there (is-fraud-risk, closing only): /MBTF7 on 12/20/2026, flagged while /MBTZ6 still traded."""
+    def mbt(month, exp, active=False, flagged=False, closing=False):
+        return dict(contract("MBT", month, exp, active=active, closing=closing), **{"is-fraud-risk": flagged})
+    pick = lambda items: (market.pick_contract(items) or {}).get("symbol")
+    z, f, g, h = ("Z6", "2026-12-24"), ("F7", "2027-01-29"), ("G7", "2027-02-26"), ("H7", "2027-03-25")
+    assert pick([mbt(*z), mbt(*f, active=True, flagged=True), mbt(*g, flagged=True), mbt(*h)]) == "/MBTZ6"
+    assert pick([mbt(*z), mbt(*f, active=True), mbt(*g, flagged=True)]) == "/MBTF7"                  # the active month, open: it
+    assert pick([mbt(*z, closing=True), mbt(*f, active=True, flagged=True), mbt(*h)]) == "/MBTH7"   # the nearest that opens
+    assert pick([mbt(*z, closing=True), mbt(*f, active=True, flagged=True)]) == "/MBTF7"            # none opens: the active month
+    assert pick([mbt(*z, closing=True), mbt(*f, flagged=True)]) == "/MBTF7"                         # none active either: not closing only
+    assert pick([mbt(*z), mbt(*f)]) == "/MBTZ6" and pick([]) is None

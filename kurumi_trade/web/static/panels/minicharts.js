@@ -96,7 +96,7 @@ export default class MiniCharts extends View {
     return blk;
   }
 
-  // The chart of a block, at x in it, cw x bh px: the band (its two lines, the gaps' edges) under the line; time from the window's start to its now across the width, the scale's low to high from 2 px above the bottom to 2 px under the top; no line: the word in its place, centered.
+  // The chart of a block, at x in it, cw x bh px: the band (its two lines, dashed through a gap) under the line; time from the window's start to its now across the width, the scale's low to high from 2 px above the bottom to 2 px under the top; no line: the word in its place, centered.
   paint(blk, b, l, x, cw, bh) {
     const dpr = window.devicePixelRatio || 1, cv = blk.cv;
     const was = blk.drawn, now = [b, l, x, cw, bh, dpr, blk.on];
@@ -125,14 +125,20 @@ export default class MiniCharts extends View {
       g.strokeStyle = fg;
       g.stroke();
     };
-    // the band: its two lines over each stretch of trading hours; nothing through a gap, a vertical line where one starts and where it ends
-    const col = xx => (Math.min(Math.floor(xx * W / cw), W - 1) + 0.5) * cw / W;  // (on the middle of a pixel column)
-    for (const t of l.cone ? l.cone.marks : []) stroke([col(px(t)), 0, col(px(t)), bh], color('edge'));  // (the color of a panel's edge: quieter than the band's lines)
-    for (const seg of l.cone ? l.cone.segs : []) for (const i of [1, 2]) {
-      const pts = [];
-      for (let k = 0; k < seg.length; k += 3) pts.push(px(seg[k]), py(seg[k + i]));
-      stroke(pts, color('dim'));
-    }
+    // the band: its two lines over each stretch of trading hours; through a gap, a straight dashed line from each side's end before it to its start after it
+    const band = l.cone ? l.cone.segs : [];
+    band.forEach((seg, n) => {
+      for (const i of [1, 2]) {
+        const pts = [];
+        for (let k = 0; k < seg.length; k += 3) pts.push(px(seg[k]), py(seg[k + i]));
+        stroke(pts, color('dim'));
+        const nx = band[n + 1];
+        if (!nx) continue;
+        g.setLineDash([2, 3]);
+        stroke([pts[pts.length - 2], pts[pts.length - 1], px(nx[0]), py(nx[i])], color('dim'));
+        g.setLineDash([]);
+      }
+    });
     const fg = color(b.line === 'fg' && blk.on ? 'hi' : b.line);
     l.segs.forEach((seg, k) => {
       const pts = [];
