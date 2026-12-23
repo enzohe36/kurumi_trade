@@ -196,11 +196,11 @@ def five_min_vol(bars, cal, now=None, days=HV_DAYS):
 
 
 def cone(vol, cal, p0, start, now):
-    """The band: one [(t, low, high)] per stretch of trading hours from start to now, P0 x e^(-+sqrt(v(t))), v(t) the variance of the move from P0 by t, as the vol's equation has it: sigma5^2 per 5m of trading hours, and at each reopening the whole variance of the gap before it (Vol.gap_var: the opening jump and closed2 per closed 5m, from the close before, also one before the window). Nothing of the band itself is drawn through a gap (there is no price there to be inside a band): the page joins a stretch's end to the next one's start with two straight dashed lines, and the band goes on after the gap wider by it. A window that starts inside a gap: a first stretch of one point, P0 at the close before (a time before the window; P0 is that close), so the dashed lines run from there to the reopening as through any gap, and the window shows their part from its left edge on, already apart. A gap going on now: the band ends at its start. None without a vol or P0."""
+    """The band: one [(t, low, high)] per stretch of trading hours from start to now, P0 x e^(-+sqrt(v(t))), v(t) the variance of the move from P0 by t, as the vol's equation has it: sigma5^2 per 5m of trading hours, and at each reopening the whole variance of the gap before it (Vol.gap_var: the opening jump and closed2 per closed 5m, from the close before, also one before the window). Nothing of the band itself is drawn through a gap (there is no price there to be inside a band): the page joins a stretch's end to the next one's start with two straight dashed lines, and the band goes on after the gap wider by it. A window that starts inside a gap: a first stretch of one point, P0 at the close before (a time before the window; P0 is that close), so the dashed lines run from there to the reopening as through any gap, and the window shows their part from its left edge on, already apart. A gap going on now: the same dashed lines, on their way from the band's end at the gap's start to where it will be at the reopening (the calendar's next run, looked for GAP_BACK_MS ahead; the gap's whole variance), cut at now: a last stretch of one point there; none when nothing reopens (a contract that stopped) or the window has no stretch of trading hours (closed all through: nothing to join). None without a vol or P0."""
     if vol is None or not p0:
         return None
     start, now = int(start), int(now)
-    rs = runs(cal, start - GAP_BACK_MS, now)  # (the run before the window: where a gap it starts in began)
+    rs = runs(cal, start - GAP_BACK_MS, now + GAP_BACK_MS)  # (the run before the window: where a gap it starts in began; the one after now: where a gap going on ends)
     v, segs, closed_at = 0.0, [], None  # closed_at: the end of the run before (None: none known)
     for st, en in rs:
         if en <= start:
@@ -217,6 +217,12 @@ def cone(vol, cal, p0, start, now):
         pts = [(t, v + vol.sigma5 ** 2 * (t - a) / BAR_MS) for t in list(range(a, b, BAR_MS)) + [b]]
         segs.append([(t, p0 * math.exp(-math.sqrt(x)), p0 * math.exp(math.sqrt(x))) for t, x in pts])
         v, closed_at = pts[-1][1], en
+    nxt = next((st for st, _ in rs if st >= now), None)
+    if nxt is not None and segs and len(segs[-1]) > 1 and closed_at < now:  # a gap going on now, after a stretch in the window
+        x = v + vol.gap_var((nxt - closed_at) / BAR_MS)
+        k = (now - closed_at) / (nxt - closed_at)  # how far along the straight lines now is
+        _, lo, hi = segs[-1][-1]
+        segs.append([(now, lo + (p0 * math.exp(-math.sqrt(x)) - lo) * k, hi + (p0 * math.exp(math.sqrt(x)) - hi) * k)])
     return segs
 
 

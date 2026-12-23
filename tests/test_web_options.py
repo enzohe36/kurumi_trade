@@ -62,9 +62,10 @@ def test_the_session_now_follows_tastytrades_times(monkeypatch):
     monkeypatch.setattr(orders, "_hours", [{**ses(11), "previous-session": ses(10), "next-session": ses(14)}])
     aapl, sofi = orders.Instrument("Equity", "AAPL"), orders.Instrument("Equity", "SOFI")
     ovn = ["regular", "extended", "overnight"]
-    assert orders.session_at(aapl, ovn, at(11, 2, 0)) == "overnight"      # Thu 20:00 -> Fri 04:00
+    assert orders.session_at(aapl, ovn, at(11, 2, 0)) == "overnight"      # Thu 20:00 -> Fri 07:00
     assert orders.session_at(sofi, None, at(11, 2, 0)) is None            # (not permitted overnight)
-    assert orders.session_at(aapl, ovn, at(11, 6, 59)) is None            # 04:00 -> 07:00: none
+    assert orders.session_at(aapl, ovn, at(11, 6, 59)) == "overnight"    # up to pre-market
+    assert orders.session_at(sofi, None, at(11, 6, 59)) is None
     assert orders.session_at(aapl, ovn, at(11, 7, 0)) == "extended"       # pre-market from 07:00
     assert orders.session_at(sofi, None, at(11, 7, 49)) == "extended"
     assert orders.session_at(aapl, ovn, at(11, 9, 30)) == "regular"
@@ -469,7 +470,7 @@ def test_the_page_draws_the_chain_and_says_which_strikes_it_shows(tmp_path, monk
                 page.wait_for_selector(f"{sel} .orow.head")
                 assert wait(lambda: (d := drawn(page, wid))[2] == "540.40" and any(r and r[0] != "-" for r in d[1]))
                 assert page.evaluate(f"(r => [r.width, r.height])(document.querySelector('{sel}').getBoundingClientRect())") == [539, 420]  # 11 x 14 cells
-                assert page.evaluate(f"document.querySelector('{sel} .w-contract').getBoundingClientRect().width") == 166
+                assert page.evaluate(f"document.querySelector('{sel} .w-contract').getBoundingClientRect().width") == 170
                 assert page.evaluate(f"document.querySelector('{sel} .w-contract .val').textContent").startswith("SPY 01/16 Fri ")
                 head, rows, spot = drawn(page, wid)
                 assert head == ["vol", "oi", "P(T)", "bid", "ask", "strike", "bid", "ask", "P(T)", "oi", "vol"]

@@ -7,6 +7,7 @@ import time
 PACE = 1.0     # s: live data (quotes; the account while its stream is down) is read this often; also how often anything needed and missing is asked for again
 LATE = 2.0     # s: something expected hasn't come: a read counts as unanswered, a silent stream as dropped, data as old (dim, not usable for an order), an order's outcome as unknown
 CHECK = 60.0   # s: the account is read this often though it is streamed, the watchlists too; the longest wait between tries
+TYPING = 0.2   # s after the last key typed in a box before the app acts on the text by itself (symbol search, the trade form's dry runs); a click or a value that changes by itself has no wait
 KEEP = 600.0   # s: everything else (option chains, contracts, hours, symbol details, earnings, holidays, tokens) is used this long before it is asked for again
 
 

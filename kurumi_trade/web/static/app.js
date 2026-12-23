@@ -1,6 +1,6 @@
 // The page: the desk (a grid of cells), the panels on it (moved and resized freely, snapped to the grid when let go), the controller, the connection.
 import { net } from './net.js';
-import { h, measure, Buttons, dropList, entry, clip, CW } from './ui.js';
+import { h, measure, Buttons, dropList, entry, clip, CW, typing } from './ui.js';
 import { View } from './view.js';
 
 const desk = document.getElementById('desk');
@@ -156,7 +156,6 @@ class Controller extends View {
     this.chip.el.remove();
     win.setTitle('kurumi trade');
     const { box, input } = entry(this.left, 'w-list', 'widget');
-    box.style.marginLeft = '4px';  // (no chip before it: its border 8 px from the panel's edge, as every visible thing)
     this.arrow = h('div', 'arrow', '▾');
     box.append(this.arrow);
     this.addBox = box; this.input = input; this.list = null; this.matches = [];
@@ -247,7 +246,7 @@ function handle(m) {
     case 'init': {
       if (run != null && m.run !== run) return location.reload();  // the server was started again: its page may be another one too, so this one loads itself again
       run = m.run;
-      grid = m.grid; kinds = m.kinds; late = m.late; board = m.board; net.seen = m.beat;
+      grid = m.grid; kinds = m.kinds; late = m.late; board = m.board; typing.ms = m.typing * 1000; net.seen = m.beat;
       desk.style.backgroundSize = `${grid[0]}px ${grid[1]}px`;
       coords();
       setLocked(m.locked);

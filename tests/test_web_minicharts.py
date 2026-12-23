@@ -202,8 +202,16 @@ def test_the_cone_stops_at_a_gap_and_goes_on_wider_after_it():
     assert (a[0][0], a[-1][0], b[0][0], b[-1][0]) == (ms(15, 0, 8), close, ms(9, 30, 9), ms(10, 0, 9))
     assert a[0][2] == 100.0 and math.isclose(a[-1][2], up(v0)) and math.isclose(b[0][2], up(v0 + gap(close, ms(9, 30, 9))))
     assert math.isclose(b[-1][2], up(v0 + gap(close, ms(9, 30, 9)) + 6 * 0.001 ** 2))
-    a, = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(21, 0, 8))  # a gap going on at now: the band ends at its start
+    a, e = M.cone(vol, idx, 100.0, ms(15, 0, 8), ms(21, 0, 8))  # a gap going on at now: the band ends at its start, and the dashed lines are on their way to the reopening, cut at now
     assert a[-1][0] == close and math.isclose(a[-1][2], up(v0))
+    k = n(close, ms(21, 0, 8)) / n(close, ms(9, 30, 9))
+    (t, lo, hi), there = e[0], v0 + gap(close, ms(9, 30, 9))
+    assert len(e) == 1 and t == ms(21, 0, 8) and math.isclose(hi, up(v0) + (up(there) - up(v0)) * k)
+    assert math.isclose(lo, a[-1][1] + (100 * math.exp(-math.sqrt(there)) - a[-1][1]) * k)
+    assert len(M.cone(vol, idx, 100.0, ms(15, 0, 8), close)) == 1  # at the close itself: no gap yet
+    gone = Calendar("option", HOL, "opt_1600")
+    gone.stop = close  # a contract that stopped: nothing reopens, no dashed lines
+    assert len(M.cone(vol, gone, 100.0, ms(15, 0, 8), ms(21, 0, 8))) == 1
     assert M.cone(vol, idx, 100.0, ms(20, 0, 8), ms(23, 0, 8)) == []  # closed all through the window: nothing
     vix = Calendar("index", HOL, "vol_index")  # the 5-minute pause at 09:25: two stretches, the opening jump after it
     a, b = M.cone(vol, vix, 100.0, ms(9, 0), ms(10, 0))

@@ -2,12 +2,11 @@
 import { View } from '../view.js';
 import { h, clip, entry, setEnabled, Dropdown, Buttons, note, CW } from '../ui.js';
 
-const GAP = 1;            // px between the buttons of a value row (bid / mid / ask, pos / avail): hover areas, as trade.css
-const SEEN_GAP = 4;       // px between visible things sharing a row (two boxes, buy / sell), as trade.css
+const GAP = 4;            // px between the enclosures of a value row (its buttons, two boxes, buy / sell), as trade.css and everywhere
 const NAME = 6 * CW;      // the name column: the longest name ("price") and a char to the boxes
 const INSET = 8;          // the form's text from the panel's edge each side (the body's padding and the form's)
 const COLS = 5;           // a new panel's width in cells: the least
-const LONG = 25 * CW + 4; // the long box (app.css .w-long): the value boxes' full width
+const LONG = 26 * CW + 2; // the long box (app.css .w-long): the value boxes' full width
 
 function clock(t) {
   const d = new Date(t * 1000), p = n => String(n).padStart(2, '0');
@@ -157,19 +156,19 @@ export default class Trade extends View {
     this.fitCells();
   }
 
-  // Width (px) of a value row whose closest texts are `space` chars apart: one button width per row (the top row's button rule), gap px between the buttons.
-  static rowWidth(chars, space, gap = GAP) {
-    return chars.length * Buttons.clusterWidth(chars, gap, space * CW) + (chars.length - 1) * gap;
+  // Width (px) of a value row of buttons with these texts (chars) in full: one width each, the widest text and a char of padding each side, GAP apart.
+  static rowWidth(chars) {
+    return chars.length * (Math.max(...chars) + 2) * CW + (chars.length - 1) * GAP;
   }
 
-  // The value column for the panel's width: its width in a least wide panel, and 3 chars more (bid / mid / ask a char each) per 3 chars of panel width past it, up to quote_max chars each; past that (and between steps) the extra is empty space at the right. Never narrower than the other value rows in full (the long box; pos / avail and buy / sell 2 chars between texts: a long quantity).
+  // The value column for the panel's width: its width in a least wide panel, and 3 chars more (bid / mid / ask a char each) per 3 chars of panel width past it, up to quote_max chars each; past that (and between steps) the extra is empty space at the right. Never narrower than the other value rows in full (the long box; pos / avail and buy / sell with a char of padding: a long quantity).
   stepWidth() {
     const c = this.conf, F = this.f, w = this.body.clientWidth;
     if (!c || !F || !w) return;
     const base = 2 * INSET + NAME;  // the panel less the value column
     const col0 = COLS * c.cell_px - base;
     const k = Math.max(0, Math.min(c.quote_max - c.quote_chars, Math.floor((w - base - col0 + 0.01) / (3 * CW))));
-    const full = Math.max(LONG, Trade.rowWidth([Math.max(F.cells.pos.length, 4 + c.qty_chars), Math.max(F.cells.avail.length, 6 + c.qty_chars)], 2), Trade.rowWidth([3, 4], 2, SEEN_GAP));
+    const full = Math.max(LONG, Trade.rowWidth([Math.max(F.cells.pos.length, 4 + c.qty_chars), Math.max(F.cells.avail.length, 6 + c.qty_chars)]), Trade.rowWidth([3, 4]));
     const cap = base + Math.max(col0 + 3 * CW * k, full);
     const pad = Math.max(0, Math.round(w - cap));
     this.quoteChars = c.quote_chars + k;
@@ -180,7 +179,7 @@ export default class Trade extends View {
     }
   }
 
-  // The bid / mid / ask and pos / avail texts, centered in their buttons; one that doesn't fit is cut with "…". bid / mid / ask: quoteChars each at most; pos / avail: also kept at least 1 char from the neighboring text. buy / sell's effects: at least PAD_MIN in.
+  // The bid / mid / ask and pos / avail texts, centered in their buttons; one that doesn't fit is cut with "…". bid / mid / ask: quoteChars each at most; pos / avail: also kept at least 1 char from the neighboring text. buy / sell's effects: at least the cramped padding in.
   fitCells() {
     const F = this.f;
     for (const keys of [['bid', 'mid', 'ask'], ['pos', 'avail']]) {
@@ -196,7 +195,7 @@ export default class Trade extends View {
       });
     }
     for (const [side, s] of Object.entries(this.sides)) {
-      const w = s.b.clientWidth, text = w > 1 ? clip(F.bp[side].text, Math.max(1, Math.floor((w - 2 * Buttons.PAD_MIN) / CW))) : F.bp[side].text;
+      const w = s.b.clientWidth, text = w > 1 ? clip(F.bp[side].text, Math.max(1, Math.floor((w - 2 * Buttons.PAD[1]) / CW))) : F.bp[side].text;
       if (s.sub.textContent !== text) s.sub.textContent = text;
     }
   }
@@ -206,8 +205,7 @@ export default class Trade extends View {
     for (const { cell } of Object.values(this.rows)) {
       const kids = [...cell.children];
       if (kids.length < 2) continue;
-      const gaps = kids.slice(1).reduce((a, k) => a + (k.classList.contains('btn') ? GAP : SEEN_GAP), 0);
-      const room = cell.clientWidth - gaps, base = Math.floor(room / kids.length), over = room - base * kids.length;
+      const room = cell.clientWidth - (kids.length - 1) * GAP, base = Math.floor(room / kids.length), over = room - base * kids.length;
       kids.forEach((k, i) => { k.style.flex = `0 0 ${base + (i < over ? 1 : 0)}px`; });
     }
   }

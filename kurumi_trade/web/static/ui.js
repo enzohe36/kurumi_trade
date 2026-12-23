@@ -3,6 +3,7 @@
 export const RH = 18;          // px: a list row
 export const PAD = 4;          // px left and right of a list's text inside the panel body (text 8 px from the panel's edge)
 export const GAP_MAX = 3, LEVELS = ['gap', 'price', 'symbol', 'other'];
+export const typing = { ms: 200 };  // the wait after the last key typed before a box's text is acted on (symbol search): the server's timing.TYPING, set at init (app.js)
 export const CW = 7;           // px: a char. The font's own width (7.2 px or so, by font) is evened out to this by letter spacing (measure), so text lines up on whole px, the same in every browser
 
 export function measure() {
@@ -262,7 +263,7 @@ export class SymbolBox {
     clearTimeout(this.job);
     const q = this.input.value.trim();
     if (!q || q === '.' || q.includes(':')) return this.show([]);  // (full feed symbols aren't searchable)
-    this.job = setTimeout(() => { this.seq++; this.asked = q; this.view.send('search', { box: this.name, q, seq: this.seq }); }, 200);
+    this.job = setTimeout(() => { this.seq++; this.asked = q; this.view.send('search', { box: this.name, q, seq: this.seq }); }, typing.ms);
   }
 
   sugg(m) {
@@ -381,9 +382,9 @@ export class Dropdown {
   }
 }
 
-// The buttons of a top row, at its right, in clusters ([[{id, text, shrink}]]). Spacing between the texts of neighboring buttons: within a cluster the closest pair 2 chars apart, one button width per cluster; between clusters 3; cramped (the row doesn't fit so) 1 and 2; still too wide: texts that may shrink are cut with "…". A button's text is at least PAD_MIN from its outline.
+// The buttons of a top row, at its right, in clusters ([[{id, text, shrink}]]). A button is an enclosure around its text, as a box (app.css): a box's height, GAP from the next enclosure. One button width per cluster: its widest text and the padding, a char each side (the inside rule: text a char from its enclosure's edge); clusters BETWEEN apart. Cramped (the row doesn't fit so), all at once: the padding PAD[1], clusters GAP apart as any two enclosures; still too wide: texts that may shrink are cut with "…".
 export class Buttons {
-  static GAP = 1; static SPACE = [2, 1]; static BETWEEN = 3; static SOLO_PAD = 0.5; static PAD_MIN = 4;
+  static GAP = 4; static PAD = [CW, 2]; static BETWEEN = [8, 4];
 
   constructor(parent, clusters, onClick) {
     this.el = h('div', 'btns');
@@ -410,49 +411,37 @@ export class Buttons {
     if (text !== undefined && text !== b.label) { b.label = text; b.least = Math.min(text.length, b.shrink || text.length); this.state = ''; this.fit(this.room, this.boxed); }
   }
 
-  static clusterWidth(chars, gap, space) {
-    if (chars.length < 2) return Math.max(0, ...chars) * CW;
-    let m = 0;
-    for (let i = 0; i + 1 < chars.length; i++) m = Math.max(m, (chars[i] + chars[i + 1]) / 2);
-    return Math.max(Math.max(...chars) * CW, Math.ceil(m * CW + space - gap));
-  }
-
-  layout(space, chars) {
-    const B = Buttons, sizes = [], ends = [];
-    let k = 0;
-    for (const row of this.clusters) {
-      const n = row.map(() => chars[k++]), widest = Math.max(...n);
-      const pad = row.length > 1 ? Math.max(B.PAD_MIN, Math.ceil((B.clusterWidth(n, B.GAP, space) - widest * CW) / 2)) : Math.max(B.PAD_MIN, Math.round(B.SOLO_PAD * CW));
-      const w = widest * CW + 2 * pad;
+  // [the width taken, each cluster's button width]: the padding pad each side of a cluster's widest text, clusters `between` px apart
+  layout(pad, between, chars) {
+    const sizes = [];
+    let k = 0, total = 0;
+    this.clusters.forEach((row, c) => {
+      const w = Math.max(...row.map(() => chars[k++])) * CW + 2 * pad;
       sizes.push(w);
-      ends.push([(w - n[0] * CW) / 2, (w - n[n.length - 1] * CW) / 2, row.length * w + (row.length - 1) * B.GAP]);
-    }
-    const between = space + (B.BETWEEN - B.SPACE[0]) * CW;
-    const gaps = ends.map((e, i) => i ? Math.max(0, Math.ceil(between - ends[i - 1][1] - e[0])) : 0);
-    return [ends.reduce((a, e) => a + e[2], 0) + gaps.reduce((a, b) => a + b, 0), sizes, gaps];
+      total += row.length * w + (row.length - 1) * Buttons.GAP + (c ? between : 0);
+    });
+    return [total, sizes];
   }
 
-  get least() { return this.layout(Buttons.SPACE[1] * CW, this.all().map(b => b.least))[0]; }
+  get least() { return this.layout(Buttons.PAD[1], Buttons.BETWEEN[1], this.all().map(b => b.least))[0]; }
 
-  // Lay the buttons out in room px. box: room starts at a box's right edge, and the first button's outline keeps the box gap from it (as within a cluster: 2 chars, cramped 1). Returns the width taken (the box gap included).
+  // Lay the buttons out in room px. box: room starts at a box's right edge, and the first button keeps GAP from it, as any two enclosures. Returns the width taken (that gap included).
   fit(room, box = false) {
     this.room = room; this.boxed = box;
-    const bs = this.all(), full = bs.map(b => b.label.length);
-    let chars = full, space, total, sizes, gaps;
-    for (const s of Buttons.SPACE) {
-      space = s * CW;
-      [total, sizes, gaps] = this.layout(space, full);
-      if (total + (box ? space : 0) <= room) break;
-      space = null;
+    const B = Buttons, bs = this.all(), full = bs.map(b => b.label.length), lead = box ? B.GAP : 0;
+    let chars = full, total, sizes, mode;
+    for (mode = 0; mode < 2; mode++) {
+      [total, sizes] = this.layout(B.PAD[mode], B.BETWEEN[mode], full);
+      if (total + lead <= room) break;
     }
-    if (space == null) {
-      space = Buttons.SPACE[1] * CW;
-      const fixed = this.layout(space, bs.map(() => 0))[0];
-      chars = fit(full, bs.map(b => b.least), Math.max(0, Math.floor((room - (box ? space : 0) - fixed) / CW)));
-      [total, sizes, gaps] = this.layout(space, chars);
+    if (mode === 2) {
+      mode = 1;
+      const fixed = this.layout(B.PAD[1], B.BETWEEN[1], bs.map(() => 0))[0];
+      chars = fit(full, bs.map(b => b.least), Math.max(0, Math.floor((room - lead - fixed) / CW)));
+      [total, sizes] = this.layout(B.PAD[1], B.BETWEEN[1], chars);
     }
-    this.space = space; this.total = total + (box ? space : 0);
-    const state = JSON.stringify([sizes, gaps, chars, bs.map(b => b.label)]);
+    this.wanted = mode === 0; this.total = total + lead;
+    const state = JSON.stringify([sizes, mode, chars, bs.map(b => b.label)]);
     if (state === this.state) return this.total;
     this.state = state;
     let k = 0;
@@ -460,7 +449,7 @@ export class Buttons {
       const n = chars[k++];
       b.el.textContent = n >= b.label.length ? b.label : clip(b.label, n);
       b.el.style.width = sizes[c] + 'px';
-      b.el.style.marginLeft = (i === 0 ? gaps[c] : Buttons.GAP) + 'px';
+      b.el.style.marginLeft = (i ? B.GAP : c ? B.BETWEEN[mode] : 0) + 'px';
     }));
     return this.total;
   }

@@ -83,14 +83,19 @@ def test_buttons_spacing(served):
     hub, url = served
     with browser_page(url) as page:
         got = page.evaluate("""import('/ui.js').then(u => {
-          const b = new u.Buttons(null, [[{id: 'a', text: 'lock'}, {id: 'b', text: 'refresh'}]], () => {});
-          const wide = [b.fit(1000), b.space, b.b.a.el.style.width];
-          const tight = [b.fit(100), b.space];
-          return [wide, tight, b.least];
+          const b = new u.Buttons(null, [[{id: 'a', text: 'lock'}, {id: 'b', text: 'refresh'}], [{id: 'c', text: '-'}]], () => {});
+          const style = () => Object.values(b.b).map(x => [x.el.style.width, x.el.style.marginLeft]);
+          const wide = [b.fit(1000), b.wanted, style()];
+          const boxed = b.fit(1000, true);
+          const tight = [b.fit(150), b.wanted, style()];
+          return [wide, boxed, tight, b.least];
         })""")
-        (total, space, width), (total2, space2), least = got
-        assert space == 14 and width == "57px" and total == 57 * 2 + 1   # texts 2 chars apart: (4 + 7) / 2 * 7 + 14 - 1 wide each
-        assert space2 == 7 and total2 == least == 115                    # cramped: 1 char apart (these two can't be cut: no narrower)
+        (total, wanted, style), boxed, (total2, wanted2, style2), least = got
+        # an enclosure each: one width per cluster (its widest text, a char of padding each side), 4 px apart, clusters 8 px apart
+        assert wanted and style == [["63px", "0px"], ["63px", "4px"], ["21px", "8px"]] and total == 63 * 2 + 4 + 8 + 21
+        assert boxed == total + 4  # after a box: 4 px from it, as any two enclosures
+        # cramped, all at once: 2 px of padding, clusters 4 px apart (these can't be cut: no narrower)
+        assert not wanted2 and style2 == [["53px", "0px"], ["53px", "4px"], ["11px", "4px"]] and total2 == least == 53 * 2 + 4 + 4 + 11
 
 
 def test_panels_snap_to_the_grid_and_lock(served):
@@ -222,7 +227,7 @@ def test_portfolio_sections_and_watchlist_rows(served):
         assert wait(lambda: deleted == ["QQQ"])
         d, s = box(page, f'.panel[data-id="{wl}"] .w-list'), box(page, f'.panel[data-id="{wl}"] .w-watch')
         px = hub.widgets[wl].state["cell"][0] * 49
-        assert d[2] == 89 and s[0] == d[0] + d[2] + 4 and s[0] + s[2] == px + 245 - 8  # (the box's border 8 px from the panel's edge, as everything visible)
+        assert d[2] == 93 and s[0] == d[0] + d[2] + 4 and s[0] + s[2] == px + 245 - 8 and s[2] == 107  # (enclosures 4 px apart, 8 px from the panel's edge; the symbol box: 13 chars)
         assert not page.errors
 
 
@@ -241,7 +246,7 @@ def test_a_dropdown_drops_down_in_full_and_stays_on_the_page(served):
                 return { left: r.left - b.left, top: r.top - ar.bottom, w: r.width, h: r.height, box: ar.left - b.left, pageRight: r.right, pageBottom: r.bottom };
             }""", [wid, texts])
         d = drop(["abc", "de"])  # as wide as its box at least, its left edge on the box's, right under it
-        assert d["left"] == d["box"] and d["top"] == 2 and d["h"] == 2 * 18 + 2 and d["w"] == 144
+        assert d["left"] == d["box"] and d["top"] == 2 and d["h"] == 2 * 18 + 2 and d["w"] == 149
         d = drop(["x" * 30] * 3)  # wider than the box, in full, past the panel's edge: its left on the box's (from the box's right edge less of it would be inside the panel)
         assert d["w"] == 32 * 7 + 2 and d["left"] == d["box"] and d["h"] == 3 * 18 + 2
         side = page.evaluate("""async wid => {  // a box at the panel's right edge: from its right edge, all of the list is inside
@@ -384,7 +389,7 @@ def test_symbol_search_lists_a_table_of_set_columns(served, monkeypatch):
             x, y, w, hh = box(page, ".drop")
             assert shown(page) == [line("AAPL", long[:21] + "…", "stock"), line("/NDOWH7", "/NDOW 03/19", "future")]  # the name cut to the column, the longest futures contract in full
             assert w == width(7) == 289 and page.locator(".drop span").count() == 0
-            assert x == (col * 49 + 29 if col == 6 else 1470 - 4 - w)
+            assert x == (col * 49 + 33 if col == 6 else 1470 - 4 - w)
             inp.press("Escape")
             page.locator(f'.panel[data-id="{wid}"] > .bar').click()
         monkeypatch.setattr(symbols, "search", lambda q: [{"symbol": "F", "description": "Ford", "kind": "stock"}])  # a short row: as wide as any

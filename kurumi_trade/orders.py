@@ -415,7 +415,7 @@ def equity_index(sym):
     return d.get("market-time-instrument-collection") == "Equity Index"
 
 
-OVERNIGHT = ((20, 0), (4, 0))  # stocks' overnight session, ET: the night before a trading day
+OVERNIGHT = ((20, 0), (7, 0))  # stocks' overnight session, ET: the night before a trading day, until pre-market (not in tastytrade's data; its dry runs took F overnight orders without a warning at 20:01, 03:55, 04:05, 05:30 and 06:55, 12/20-21/2026)
 PREMARKET = (7, 0)  # stocks' pre-market start, ET (tastytrade's pre-market, 6:00 CT; the API's start-at, 08:15, is later: F traded and took Ext orders at 07:49 with start-at 08:15); the earlier of the two
 _hours = []  # [/market-time/equities/sessions/current data, as last read]
 
@@ -431,7 +431,7 @@ def _ts(v):
 
 def _equity_windows():
     """[(session, start, end)] (epoch s) of the stock sessions around now, from load_hours' data: regular open-at -> close-at; extended PREMARKET (or start-at, if earlier) -> open-at and close-at -> close-at-ext;
-    overnight 20:00 -> 04:00 ET before each session date (OVERNIGHT)."""
+    overnight 20:00 -> 07:00 ET before each session date (OVERNIGHT)."""
     if not _hours:
         return []
     d, out = _hours[0], []

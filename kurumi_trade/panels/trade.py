@@ -7,11 +7,11 @@
 - pos (shares / contracts held) and avail (shares the buying power pays for at the entered price, the ask for market orders; futures: contracts the derivative buying power covers at one contract's margin, from a dry run; none from an old quote), then the qty box (named qty); clicking one puts it in qty. An empty qty goes out with its dim value (qty_now): pos while long (pos > 0), else avail; none while pos isn't loaded or avail is 0.
 - Futures (/MES, /MESZ6) and futures options: prices step by the contract's tick; no session menu (day / good till canceled only; CME trades nearly around the clock).
 - Options (.SPY261218C600, ./ESZ6 EW2Z6 261211C6040; usually from the options widget): prices step by the chain's tick tiers; avail: contracts the derivative buying power covers. Equity options: premium x 100 and fees (OPTION_FEE) each, worked out here; futures options: one contract's dry run at the mid (tastytrade adds margin to the premium), scaled to the order's price. Futures' and futures options' dry run goes out as soon as the first quote is in.
-- time (in force), sess (session). Sessions the symbol isn't traded in on tastytrade are dim in the session list and can't be picked (orders.sessions: stocks' overnight permission, the option underlying's session rules: XSP / SPX overnight, AAPL extended, most regular only). Not picked, the box shows dim the session open now (session_now, orders.session_at: tastytrade's times), following the clock, when the symbol trades in it and the type can use it (tastytrade takes only limit and stop limit outside regular hours, options only limit: for the rest every other session is dim too, sessions_off); else empty, and an empty session is refused ("session: none"). The session now is the one open when the order goes out: now, or at the after time typed (send_at). Types tastytrade takes in regular hours only (market, stop; options stop limit too: regular_only): only regular can be picked (the rest dim in the list), the box showing it dim while open, empty while closed; one placed while the regular session isn't open then is refused, picked or not (tastytrade would hold it and fill it at the open, wherever that is). A session picked stays until reset / a new symbol. Every row always shows; the ones the order doesn't use (session for futures) are grayed out with their name and not sent. Defaults: auto mid, day, the session now. auto mid (orders.AutoMid, run by the main session) buys / sells qty with a limit order at the plain mid (on the tick, toward the fill side); kept while it is the best price on its side, outbid: cancelled and placed again at the mid of the quote that outbid it, until filled or cancelled; the orders widget shows it as one order.
+- time (in force), sess (session). Sessions the symbol isn't traded in on tastytrade are dim in the session list and can't be picked (orders.sessions: stocks' overnight permission, the option underlying's session rules: XSP / SPX overnight, AAPL extended, most regular only). Not picked, the box shows dim the session open now (session_now, orders.session_at: tastytrade's times), following the clock, when the symbol trades in it and the type can use it (tastytrade takes only limit orders outside regular hours: for the rest every other session is dim too, sessions_off); else empty, and an empty session is refused ("session: none"). The session now is the one open when the order goes out: now, or at the after time typed (send_at). Types tastytrade takes in regular hours only (market, stop, stop limit: regular_only): only regular can be picked (the rest dim in the list), the box showing it dim while open, empty while closed; one placed while the regular session isn't open then is refused, picked or not (tastytrade would hold it and fill it at the open, wherever that is). A session picked stays until reset / a new symbol. Every row always shows; the ones the order doesn't use (session for futures) are grayed out with their name and not sent. Defaults: auto mid, day, the session now. auto mid (orders.AutoMid, run by the main session) buys / sells qty with a limit order at the plain mid (on the tick, toward the fill side); kept while it is the best price on its side, outbid: cancelled and placed again at the mid of the quote that outbid it, until filled or cancelled; the orders widget shows it as one order.
 - The panel keeps its size (resizable); it never grows by itself. Boxes and value buttons shrink with it; a price that doesn't fit is cut with "…" (the button still uses the whole price). Past their full width a wider panel leaves space at the right.
 - after (ET, "09:45" or "12/11 09:45"; empty: now), for mid, mkt and lmt: the server holds the order and places it from then on (conditions.py; with a ≥ / ≤ price too: once that is met, watched from then on); so a send time typed makes it a held order, as a condition does: its limit price entered, the session the one open then. stp and stl have none (they rest at tastytrade as they are): grayed and emptied (fit_after); reset with the form. No cancel time (until was removed: a day order's own end depends on its session, so the two could disagree unseen).
 - if (a symbol box; empty: its default, shown dim: the traded symbol, an option's underlying) and last: two boxes, ≥ and ≤ fixed in them, a price each: a ≥ or ≤ price filled makes the order conditional, for mid, mkt and lmt (an if symbol picked without a price is refused, not sent at once). The server holds it and places it when that symbol's last price is ≥ / ≤ the price (conditions.py: nothing of it is at tastytrade until then, so it works only while the server runs); buy or sell is the button pressed. One box filled: one order; both: two orders, alike but for the condition (a stop and a take profit in one click: whichever triggers first, and the other is cancelled once the position no longer holds what it closes). Fixed when submitted: quantity (the dim one as shown), open or close, type, price, time (day: until the symbol's trading day ends; gtc), the session picked (none picked: the one open when it triggers; a market order waits for regular hours). A conditional order isn't refused for the session now. The if box is usable under mid, mkt and lmt (emptying it and confirming, Enter or a click outside, clears it, with its prices); stp and stl gray the if and last rows (they rest at tastytrade: the backup that works without the server). Reset with the form. Followed in the status section: waiting, then the order it placed.
-- Under buy / sell, in the button: the buying power effect of buying and of selling this order, from a tastytrade dry run each (nothing placed; fees included; opening vs closing by the position), signed (-: buying power used). Priced at: auto mid the mid at that moment rounded toward the fill side (buy up, sell down, as it goes out), limit / stop limit the limit, stop the stop, market the far side at that moment (buying the ask, selling the bid). Dry run only for a new trade (a symbol typed, a row / block / chain / chart trade click) or a changed form value, DRY_WAIT after the last change; prices moving afterwards don't change it. Faded while a change hasn't been dry run yet; "-" for none (a price that isn't a number, selling more than held); a failed dry run goes to the board.
+- Under buy / sell, in the button: an estimate of the buying power effect of clicking it now, from a tastytrade dry run each (nothing placed; fees included; opening vs closing by the position), signed (-: buying power used). What is run is the order the click would send (dry_plan: the form's own request, order_req, built by orders.build: type, prices, quantity, time and session as it would go out; auto mid as its limit at the mid toward the fill side; a held order as if sent now). Run again (bp_run) whenever that order changed: a value typed, TYPING after the last key; a value set by a click, a value that follows the quote or the account by itself (the dim price, the dim quantity, the session now, the price a mid or mkt order would go out at), the position or an order of the symbol (placed, filled, cancelled, from anywhere), at once; and every CHECK s without a change. One pair of runs at a time, the newest form next. "refused" for any click that would place nothing now, whoever says so: the app itself (no quantity, price or session: known at once, not run) or tastytrade's dry run; the reason is a line of the status section ("buy would be refused: …", with the amount when tastytrade's answer has one; both sides alike: one line), as an accepted run's warnings (not a held order's: they are about now); those lines are the form's as it is, replaced with it. "-" only where nothing can be told: the position or avail not loaded yet, a held order that couldn't go out now (the click is accepted and held). The line is faded from a typed or clicked change, a position or an order change until its answer is in, and while a run has no answer (the board says why); a change that came by itself replaces the number without fading it.
 - buy / sell place the order at once, through the main session (op "order"). Below a rule, the status section lists that order's messages, as the controller's problem board ("HH:MM:SS text", the time in the browser's time zone): placing, then one per change (routed, live, fills, filled / cancelled / rejected), warnings and a rejection's reason on their own lines; "no order status" (dim) before the first order. The session refreshes the orders before replying, so a push that came first (filled at once) is checked again once the reply names the order. Selling a long position closes it, selling with none opens a short; buying likewise closes a short.
 """
 import json
@@ -24,12 +24,11 @@ from datetime import datetime
 from .. import market, orders
 from ..orders import TIF_LABEL, TYPE_LABEL
 from ..api import ApiError, why
-from ..timing import LATE, PACE, Backoff, Trouble, age
+from ..timing import CHECK, LATE, PACE, TYPING, Backoff, Trouble, age
 from .base import Panel
 from .symbols import Box
 
-EXT_TYPES = ("Limit", "Stop Limit", orders.AUTO_MID)  # types tastytrade takes outside regular hours (dry runs)
-OPTION_EXT_TYPES = ("Limit", orders.AUTO_MID)  # options: overnight stop / stop limit refused ("ineligible", dry run XSP)
+EXT_TYPES = ("Limit", orders.AUTO_MID)  # types tastytrade takes outside regular hours: limits only. Market and stop: refused by the dry run. Stop limit: options refused overnight ("ineligible", dry run XSP); stocks pass the dry run with Ext and are rejected once placed ("Stops not supported with extended trading hours eligibility", real F orders 12/21/2026)
 TYPES = [orders.AUTO_MID, "Market", "Limit", "Stop", "Stop Limit"]  # button order; first = default
 STOPS = ("Stop", "Stop Limit")  # resting at tastytrade as they are: no condition, no send time
 TIF_CHOICES = [("day", "day"), ("gtc", "good till canceled")]
@@ -38,7 +37,6 @@ TIF_API = orders.SESSION_TIF  # (tif, session) -> API time-in-force
 OPTION_MULT = 100  # equity options: shares per contract (only standard 100-share chains are listed)
 OPTION_FEE = Decimal("1.12")  # equity options: fees per contract opened (dry run SPY: commission 1.00, clearing 0.10, regulatory 0.02; the commission's 10-contract cap per leg left out: avail errs low)
 TIME_FMT = "%m/%d %H:%M:%S"  # the after box's dim time now (ET), as orders.order_time reads it
-DRY_WAIT = 0.5  # s after the last form change before the buying power effect's dry runs
 DEFAULT_TIF = ("day", None)  # (time, session picked); None: the session now (session_now)
 NO_STATUS = "no order status"  # the status section while no order has been placed from here
 QUOTE_CHARS = 8  # bid / mid / ask: a price this long at most in a new panel, cut with "…" past it;
@@ -48,9 +46,10 @@ TICK = 0.1     # s between looks at what changed (the clock, the quote's age, wh
 TEXT_MAX = 64  # chars of a typed box that are kept
 FIELDS = ("price", "stop", "qty", "after", "gte", "lte")  # the boxes the user types in, as the page names them
 DEFAULT_COLS, DEFAULT_ROWS = 5, 14  # a new panel's size in grid cells its least height too (the form and 3 status rows)
-# The form's height in the page, px (static/panels/trade.css has the same numbers; tests/test_web_trade.py checks them against the page): its 3 button rows (type, bid / mid / ask, pos / avail) and 8 box rows (price, stop, qty, time, sess, after, if, last), in groups, a name's rows (bid / mid / ask with price, pos / avail with qty): ROW_GAP inside a group, GROUP_GAP between groups (9 of them), then buy / sell (two lines), ROW_GAP more above it.
-BTN_PX, BOX_PX, ROW_GAP, GROUP_GAP, SIDE_PX = 18, 20, 1, 5, 34  # (button rows a row of text, a box a row of text in its border, buy / sell just its two lines; the groups GROUP_GAP apart, so the form and exactly 3 status rows fill 14 cells, 420 px, every panel's default height: its status section starts level with the portfolio's reminders)
-FORM_PX = 3 * BTN_PX + 8 * BOX_PX + 2 * ROW_GAP + 9 * GROUP_GAP + ROW_GAP + SIDE_PX
+# The form's height in the page, px (static/panels/trade.css has the same numbers; tests/test_web_trade.py checks them against the page): its 11 rows (type, bid / mid / ask, price, stop, pos / avail, qty, time, sess, after, if, last), each an enclosure's height, buttons and boxes alike, in groups, a name's rows (bid / mid / ask with price, pos / avail with qty): ROW_GAP inside a group, GROUP_GAP between groups (9 of them), then buy / sell (two rows of text in its enclosure).
+ROW_PX, ROW_GAP, GROUP_GAP, SIDE_PX = 20, 1, 4, 38  # (an enclosure: a row of text and 1 px around it; the groups an enclosure gap apart; the form and exactly 3 status rows fill 14 cells, 420 px, every panel's default height: its status section starts level with the portfolio's reminders)
+BOX_PX = ROW_PX
+FORM_PX = 11 * ROW_PX + 2 * ROW_GAP + 9 * GROUP_GAP + SIDE_PX
 # The panel's least height (CLAUDE.md, Messages): the form (the main section, not scrollable: never compressed), the rule and 3 status rows, under the title bar (24 px), the body's padding (2 x 4), the top row (a box's height) and its rule (9); rounded to the nearest whole cells (30 px), not up: what that takes comes off the status section.
 GRID_PX = (49, 30)  # a grid cell of the page
 LEAST_PX = 24 + 2 * 4 + BOX_PX + 9 + FORM_PX + 9 + 3 * 18
@@ -61,24 +60,6 @@ def num(v):
     return v if isinstance(v, (int, float)) and not math.isnan(v) else None
 
 
-def bp_prices(type, price, stop, mid, far=None, side_mid=None):
-    """The prices the buying power effect is estimated at: auto mid its mid now rounded toward the fill side, as it goes out (side_mid: buying up, selling down), market the far side now (far: buying the ask, selling the bid: where it fills), limit / stop limit their limit (empty: limit the mid, stop limit the stop, as they would go out), stop its stop. None while a quote it needs hasn't come; ValueError for a price that isn't a number."""
-    if type == "Market":
-        return None if far is None else [far]
-    if type == orders.AUTO_MID:
-        return None if side_mid is None else [side_mid]
-    text = stop if type == "Stop" else price
-    if not str(text).strip():  # an empty price goes out as price_now: limit the mid, stop limit the stop
-        if type == "Limit":
-            return None if mid is None else [mid]
-        if type == "Stop Limit":
-            text = stop
-    try:
-        return [Decimal(str(text).strip())]
-    except InvalidOperation:
-        raise ValueError(f"{'stop' if type == 'Stop' else 'price'}: not a number") from None
-
-
 def bp_change(d):
     """A dry run's buying power change, signed: a debit (buying power used) negative."""
     bpe = d["buying-power-effect"]
@@ -86,13 +67,17 @@ def bp_change(d):
     return -v if bpe.get("change-in-buying-power-effect") == "Debit" else v
 
 
-def bp_text(vals):
-    """The buying power effect as shown: a dollar amount with cents ("-1234.50", "+12.00"); "-" for none."""
-    return f"{vals[0].quantize(Decimal('0.01'), ROUND_HALF_UP):+f}" if vals else "-"
+def bp_text(r):
+    """A side's dry run as its button shows it (r: bp_run's answer, None: none): a dollar amount with cents ("-1234.50", "+12.00"), "refused" for tastytrade's no, "-" for none."""
+    if not r:
+        return "-"
+    if r.get("refused"):
+        return "refused"
+    return "-" if r.get("amount") is None else f"{r['amount'].quantize(Decimal('0.01'), ROUND_HALF_UP):+f}"
 
 
 class Field:
-    """A box the user types in: its text, and its revision. The page sends every change of the text (typed()), and shows the panel's text in a box the user is typing in only when the revision changed: the panel bumps it whenever it sets the text itself (set(): a stepper, a bid / mid / ask click, a type switch emptying it, a reset, a form filled from an orders row), so what comes back of the user's own typing never overwrites what was typed since. changed(): after every change, from either side."""
+    """A box the user types in: its text, and its revision. The page sends every change of the text (typed()), and shows the panel's text in a box the user is typing in only when the revision changed: the panel bumps it whenever it sets the text itself (set(): a stepper, a bid / mid / ask click, a type switch emptying it, a reset, a form filled from an orders row), so what comes back of the user's own typing never overwrites what was typed since. changed(typed): after every change, from either side (typed: the user's own typing)."""
 
     def __init__(self, text="", changed=None):
         self.text, self.rev, self.changed = str(text), 0, changed
@@ -104,12 +89,12 @@ class Field:
         """The panel's own change: the page takes it, also into a box being typed in."""
         self.text = str(text)
         self.rev += 1
-        self.changed and self.changed()
+        self.changed and self.changed(False)
 
     def typed(self, text):
         """The user's change, as the page sent it: the box there already shows it."""
         self.text = str(text)
-        self.changed and self.changed()
+        self.changed and self.changed(True)
 
 
 class Trade(Panel):
@@ -138,13 +123,21 @@ class Trade(Panel):
         self.hours_err = Trouble()  # the session hours failing to load (health)
         self.account = None         # the session's last {"op": "account"}: positions, balances
         self.busy = False
-        self.bpe = {}               # side -> [buying power changes] of the last dry runs (bp row)
+        self.bpe = {}               # side -> the last dry run's answer ({"amount", "refused", "warnings"}; None: none run), bp_text
         self.bpe_wait = Backoff()   # dry runs without an answer aren't tried again before
-        self.bpe_due = None         # time.time() of the last trade / form change not yet dry run
-        self.bpe_gen = 0            # form changes so far: an older dry run's result is dropped
+        self.bpe_due = None         # time.time() of the last typed / clicked / position change not yet dry run (or a run without an answer: again)
+        self.bpe_old = False        # such a change isn't answered yet: the effect is dim
+        self.bpe_hold = 0.0         # no run before (TYPING after the last key typed)
+        self.bpe_gen = 0            # such changes so far: an older dry run's result is dropped
         self.bpe_err = Trouble()    # the dry runs failing (health)
-        self.bpe_pos = False        # the position loaded since (tick: estimate again)
-        self.bpe_done = None        # (gen, inst, effects, error) from a dry-run thread, for tick
+        self.bpe_pos = False        # the position or this symbol's orders changed since (tick: estimate again)
+        self.bpe_busy = False       # a pair of dry runs is out (one at a time)
+        self.bpe_plans = None       # what was last dry run (dry_plan per side): run again when it differs
+        self.bpe_at = 0.0           # when (again after CHECK s without a change)
+        self.plans = {}             # what a click would send now (tick)
+        self.notes = []             # [(time, text, tag)]: the dry runs' refusals and warnings, status lines of the form as it is
+        self.orders_mine = []       # this symbol's orders as last pushed (on_orders: a change is dry run again)
+        self.bpe_done = None        # (gen, inst, answers, error) from a dry-run thread, for tick
         self.open_gen = 0           # symbols opened so far: a lookup for an older one is dropped
         self.box = Box(self, "box", st.get("symbol"), self.open_symbol)  # every symbol search box's width (not the chart's)
         # order type first: a button per type (abbreviated, as the orders list), the chosen one selected
@@ -153,7 +146,6 @@ class Trade(Panel):
         self.price, self.stop = Field(changed=self.bp_stale), Field(changed=self.bp_stale)
         # qty: pos / avail (click to use), then the qty box
         self.qty = Field(str(st.get("quantity") or ""), self.qty_changed)
-        self.qty_seen = None  # the quantity an order would go out with, as last estimated (tick)
         tif = next((k for k, v in TIF_API.items() if v == st.get("tif")), DEFAULT_TIF)[0]
         sess = None  # (a session picked isn't restored: the one now applies)
         self.tif, self.session = tif, sess  # session: the user's pick, None: the session now
@@ -162,7 +154,7 @@ class Trade(Panel):
         self.allowed = None  # the sessions the symbol trades in (orders.sessions), None: unknown
         self.tif_set = tif != DEFAULT_TIF[0]  # the time was entered (picked, an orders row): else the default, dim
         # after: the server places the order only from this time (ET) on; empty: now (mid, mkt, lmt)
-        self.after_at = Field()
+        self.after_at = Field(changed=self.bp_stale)
         # condition (optional; mid, mkt, lmt): the server holds the order until another symbol's last price is ≥ / ≤ a value, then places it (conditions.py). Empty if: no condition.
         self.cond = None           # (symbol, instrument-type) of the trigger, once resolved
         self.cond_resolved = None  # (raw, (symbol, type) or None, error) from a resolve thread
@@ -200,8 +192,8 @@ class Trade(Panel):
         return {"price": self.price, "stop": self.stop, "qty": self.qty, "after": self.after_at,
                 "gte": self.gte_price, "lte": self.lte_price}[name]
 
-    def qty_changed(self):
-        self.bp_stale()
+    def qty_changed(self, typed=False):
+        self.bp_stale(typed)
         self.link.report(quantity=self.qty.get())
 
     # ---- quote ----
@@ -360,7 +352,7 @@ class Trade(Panel):
         self.inst, self.symbol, self.pos, self.margin = inst, inst.symbol, None, None
         self.margin_no, self.margin_wait = False, Backoff()
         self.bp_err.set(None)  # (the last symbol's margin problem isn't this one's: /MBTF7's stayed on the board under GOOGL)
-        self.bpe = {}  # (the last symbol's effect isn't this one's)
+        self.bpe, self.bpe_plans = {}, None  # (the last symbol's effect isn't this one's)
         self.allowed = getattr(inst, "sessions", None)
         if self.session and self.allowed and self.session not in self.allowed:
             self.session = None  # (a choice this symbol can't use: the session now)
@@ -572,14 +564,14 @@ class Trade(Panel):
 
     def ext_types(self):
         """The order types tastytrade takes outside regular hours for this symbol."""
-        return OPTION_EXT_TYPES if self.instr().type == "Equity Option" else EXT_TYPES
+        return EXT_TYPES
 
     def fut(self):
         """Futures and futures options: no session (day / good till canceled; CME trades nearly around the clock)."""
         return self.instr().type not in ("Equity", "Equity Option")
 
     def regular_only(self):
-        """A stock / option order tastytrade takes in regular hours only: market, stop (options stop limit too). Only regular can be picked; the box stays available (the order uses a session)."""
+        """A stock / option order tastytrade takes in regular hours only: market, stop, stop limit. Only regular can be picked; the box stays available (the order uses a session)."""
         return not self.fut() and self.type not in self.ext_types()
 
     def sessions_off(self):
@@ -629,8 +621,11 @@ class Trade(Panel):
         self.show_rows()
         on, hints = self.rows_on, self.hints()
         row = {"price": "price", "stop": "stop", "qty": None, "after": "after", "gte": "last", "lte": "last"}
-        old = self.bpe_due is not None
-        bp = {side: bp_text(self.bpe.get(side)) for side in ("buy", "sell")}
+        old = self.bpe_old
+        self.plans = {side: self.dry_plan(side) for side in ("buy", "sell")}  # (as the form is now: a refusal of its own shows and goes with the change that made it)
+        bp = {side: bp_text(self.side_answer(side)) for side in ("buy", "sell")}
+        mine = {side: (self.plans.get(side) or ("",))[0] == "no" for side in bp}  # (the app's own refusal: known at once)
+        self.show_notes()
         self.put("form", {
             "type": self.type,
             "rows": on, "cells": self.cells(), "old": bool(self.quote_old),
@@ -638,8 +633,8 @@ class Trade(Panel):
                       "on": row[k] is None or on[row[k]]} for k in FIELDS},
             "tif": {"value": self.tif, "demo": not self.tif_set},
             "sess": {"value": self.sess_shown or "", "demo": self.sess_shown != self.session, "off": self.sessions_off()},
-            # each side's effect under its button's name, dim while it is old (a change not yet dry run) or missing
-            "bp": {side: {"text": t, "dim": old or t == "-"} for side, t in bp.items()},
+            # each side's effect under its button's name, dim while it is old (a typed or clicked change not yet answered) or missing
+            "bp": {side: {"text": t, "dim": t == "-" or old and not mine[side]} for side, t in bp.items()},
             "busy": bool(self.busy or not self.symbol)})
 
     def use_qty(self, n):
@@ -662,7 +657,7 @@ class Trade(Panel):
         self.show_rows()
 
     def session_now(self):
-        """The session the order goes in: the one picked, or else the session open now (orders.session_at, tastytrade's times) when the symbol trades in it and the order type can use it (outside regular hours tastytrade takes only limit and stop limit, options only limit); "" (none: refused, "session: none") when it can't, or the times aren't loaded."""
+        """The session the order goes in: the one picked, or else the session open now (orders.session_at, tastytrade's times) when the symbol trades in it and the order type can use it (outside regular hours tastytrade takes only limit orders); "" (none: refused, "session: none") when it can't, or the times aren't loaded."""
         if self.fut():  # (no session: the row grayed, empty)
             return ""
         if self.session is not None and self.session not in self.sessions_off():
@@ -707,86 +702,131 @@ class Trade(Panel):
         return max(0, int(self.bp / p))
 
     # ---- buying power effect ----
-    def bp_stale(self):
-        """A trade came in or a form value changed: the shown effect is old (dim) until the dry runs for the form as it is now (bp_run, DRY_WAIT after the last change)."""
+    def bp_stale(self, typed=False):
+        """The user changed the form (a value typed or clicked, a new trade) or the position changed: the shown effect is old (dim) until a dry run of the form as it is now answers (bp_run). typed: not before TYPING after the last key."""
         self.bpe_gen += 1
-        self.bpe_due = time.time()
+        self.bpe_due, self.bpe_old = time.time(), True
+        self.bpe_hold = time.time() + TYPING if typed else 0.0
+
+    def dry_plan(self, side):
+        """What a click on buy / sell would do now, for its dry run: ("run", order body, the price it is judged at where the body has none: a market order's far side); ("no", reason): the app itself would refuse the click, in the words it would use (no quantity, price or session, a price that isn't a number, more than held to close, a regular-hours type while regular is closed, a condition without a price); None: can't be told (the position not loaded: opening or closing isn't known; the dim quantity's avail not worked out yet; auto mid without a current quote; a held order that couldn't go out now in the session it is judged in: the click is accepted and the server holds it, there is just nothing to run). The body is the order's own (order_req, orders.build), but auto mid is the limit it starts as (the mid now toward the fill side) and a held order (a send time, a condition) goes as if sent now."""
+        if self.inst is None or self.pos is None:
+            return None
+        if not self.qty.get().strip() and self.pos[0] <= 0 and self.available() is None:
+            return None  # (the dim quantity isn't known yet: buying power or the quote still loading; not "quantity: none entered")
+        try:
+            req = self.order_req(side)[0]
+        except ValueError as e:
+            return "no", str(e)
+        held = self.held()
+        if held and self.cond is not None and not self.cond_prices():
+            return "no", "condition price: none entered"
+        kind, price, ref = req["type"], req.get("price"), None
+        b, a = self.quote_price("bid"), self.quote_price("ask")
+        if kind == orders.AUTO_MID:
+            price = self.instr().mid(b, a, side) if b and a and not self.quote_old else "0.01"  # (no current quote: built only for its other refusals)
+        elif kind == "Market":
+            ref = a if side == "buy" else b
+        try:  # (built as a day order: the session is the form's own, checked there; build would look the symbol's sessions up)
+            body = orders.build(self.inst, side, req["quantity"], "Limit" if kind == orders.AUTO_MID else kind, "Day",
+                                price, req.get("stop"), held=self.pos[0])
+        except (ValueError, InvalidOperation) as e:
+            return "no", str(e) if isinstance(e, ValueError) else "not a number"
+        if kind == orders.AUTO_MID and (not (b and a) or self.quote_old):
+            return None
+        if held and (self.api_tif() is None or self.regular_only()
+                     and orders.session_at(self.instr(), self.allowed, self.send_at()) != "regular"):
+            return None
+        body["time-in-force"] = self.api_tif()
+        return "run", body, ref
 
     def bp_run(self):
-        """Dry run buying and selling the form's order (tick: once DRY_WAIT has passed since the last change), at the prices bp_prices names. Prices moving afterwards don't rerun it: only a new trade or a form change does. Waits for the symbol, and the quote auto mid / market need."""
-        if self.bpe_due is None or age(self.bpe_due) < DRY_WAIT or self.inst is None or self.bpe_wait.left():
+        """Dry run what buy and sell would send now (dry_plan), when it isn't what was last run: at once, but TYPING after the last key typed; again every CHECK s though nothing changed (a safety net: the account's side of the answer can change unseen). One pair at a time: a change that comes meanwhile runs when it is back. A side the form would refuse isn't run."""
+        self.plans = plans = {side: self.dry_plan(side) for side in ("buy", "sell")}
+        if self.bpe_busy or self.inst is None or self.bpe_wait.left() or time.time() < self.bpe_hold:
+            return
+        if self.bpe_due is None and plans == self.bpe_plans and age(self.bpe_at) < CHECK:
             return
         inst, gen = self.inst, self.bpe_gen
-        try:
-            q = self.qty_seen = self.qty_now()
-            dec = lambda v: None if v is None else Decimal(str(v))
-            m = dec(self.quote_price("mid"))
-            b, a = self.quote_price("bid"), self.quote_price("ask")
-            side_mid = lambda side: self.instr().mid(b, a, side) if b and a else None  # (auto mid's price)
-            prices = {side: bp_prices(self.type, self.price.get(), self.stop.get(), m, dec(self.quote_price(far)),
-                                      side_mid(side))
-                      for side, far in (("buy", "ask"), ("sell", "bid"))}
-        except ValueError:
-            prices = {"buy": [], "sell": []}
-        if None in prices.values():
-            return  # the quote isn't in yet
-        self.bpe_due = None
-        held = self.pos[0] if self.pos else 0
-        make = lambda side, p: orders.build(inst, side, q, "Limit", "Day", self.side_price(p, side), held=held)
+        self.bpe_due, self.bpe_plans, self.bpe_at = None, plans, time.time()
+        if not any(plan and plan[0] == "run" for plan in plans.values()):
+            self.bpe, self.bpe_old = {}, False
+            return
+        self.bpe_busy = True
         dry = orders.preview
 
         def work():
-            out, err, again = {}, None, False
-            for side in ("buy", "sell"):
-                vals = []
-                for p in prices[side]:
-                    try:
-                        body = make(side, p)
-                    except (ValueError, InvalidOperation):
-                        vals = []  # the form's own problem (qty, more than held): no estimate
-                        break
-                    try:
-                        d = dry(body)
-                    except ApiError as e:  # rejected dry runs still carry the effect
-                        try:
-                            d = json.loads(e.body)["data"]
-                            d["buying-power-effect"]
-                        except (ValueError, KeyError, TypeError):
-                            if not e.definite:  # no answer: a problem, asked again
-                                err, again = why(e), True
-                                self.bpe_wait.failed(e)
-                            vals = []  # (tastytrade's "no" without an effect, a contract that is closing only: an answer, not a problem: no estimate, "-")
-                            break
-                    except OSError as e:
-                        err, again = why(e), True
+            out, err = {}, None
+            for side, plan in plans.items():
+                if not plan or plan[0] != "run":
+                    continue
+                r = {"amount": None, "refused": None, "warnings": []}
+                try:
+                    d = dry(plan[1])
+                    r["warnings"] = [w["message"] for w in d.get("warnings") or [] if w.get("message")]
+                except ApiError as e:
+                    if not e.definite:  # no answer: a problem, asked again
+                        err = why(e)
                         self.bpe_wait.failed(e)
-                        vals = []
                         break
-                    try:
-                        vals.append(bp_change(d))
-                    except (KeyError, InvalidOperation, TypeError):
-                        vals = []
-                        break
-                out[side] = vals
+                    r["refused"] = e.reasons()  # tastytrade's "no" (a contract that is closing only, not enough buying power): an answer, not a problem
+                    try:  # (a rejected dry run can still carry the effect)
+                        d = json.loads(e.body)["data"]
+                    except (ValueError, KeyError, TypeError):
+                        d = {}
+                except OSError as e:
+                    err = why(e)
+                    self.bpe_wait.failed(e)
+                    break
+                try:
+                    r["amount"] = bp_change(d)
+                except (KeyError, InvalidOperation, TypeError):
+                    pass
+                out[side] = r
             if err is None:
                 self.bpe_wait.ok()
-            self.bpe_done = (gen, inst, out, err, again)  # shown by tick (the panel's state only on its own thread)
+            self.bpe_done = (gen, inst, out, err)  # shown by tick (the panel's state only on its own thread)
         threading.Thread(target=work, daemon=True).start()
 
+    def side_answer(self, side):
+        """What a side's button says now: the app's own refusal of the click (dry_plan), else its last dry run's answer; None: none."""
+        plan = self.plans.get(side)
+        if not plan:
+            return None
+        return {"amount": None, "refused": plan[1], "warnings": []} if plan[0] == "no" else self.bpe.get(side)
+
+    def show_notes(self):
+        """The dry runs' refusals and warnings as status lines, for the form as it is (draw): "buy would be refused: reason (-1234.50)", a warning as tastytrade words it; both sides alike: one line, unnamed. A held order's warnings are left out (they are about an order sent now). Each keeps the time it first showed."""
+        said = {}
+        for side in ("buy", "sell"):
+            r = self.side_answer(side)
+            if not r:
+                continue
+            if r["refused"]:
+                amount = "" if r["amount"] is None else f" ({bp_text({'amount': r['amount']})})"
+                said.setdefault((f"would be refused: {r['refused']}{amount}", "fg"), []).append(side)
+            elif not self.held():
+                for w in r["warnings"]:
+                    said.setdefault((w, "fg"), []).append(side)
+        texts = [(f"{sides[0]} {text}" if text.startswith("would") else f"{sides[0]}: {text}") if len(sides) == 1 else text
+                 for (text, _), sides in said.items()]
+        at = {text: t for t, text, _ in self.notes}
+        notes = [(at.get(text, round(time.time(), 3)), text, "fg") for text in texts]
+        if notes != self.notes:
+            self.notes = notes
+            self.show_msgs()
+
     # ---- orders ----
-    def place(self, side):
-        if self.busy or not self.symbol:
-            return
+    def order_req(self, side):
+        """What a click on buy / sell sends now, as the form is: (the order request, a limit price between ticks as shown / typed, the held order's "after … / condition" text). ValueError: the form itself refuses it (the session). Shared by place and the buttons' dry runs (dry_plan)."""
         kind, conds, held = self.type, self.cond_prices(), self.held()
         if not held:  # (a held order goes out when its time has come and its condition is met, in the session open then)
             if self.regular_only() and orders.session_at(self.instr(), self.allowed, self.send_at()) != "regular":
                 # (tastytrade would hold it for the open and fill it there, wherever that is)
                 when = "at the after time" if self.send_at() else "now"
-                self.say(f"refused: regular session closed {when} ({orders.TYPE_CODE.get(self.type, self.type)}: regular hours only; lmt works)", "dn")
-                return
+                raise ValueError(f"regular session closed {when} ({orders.TYPE_CODE.get(self.type, self.type)}: regular hours only; lmt works)")
             if self.api_tif() is None:
-                self.say("refused: session: none (the symbol doesn't trade now for this order: pick one)", "dn")
-                return
+                raise ValueError("session: none (the symbol doesn't trade now for this order: pick one)")
         qty = self.qty_now()  # (empty: the dim value, pos or avail as shown)
         req = {"op": "order", "symbol": self.symbol, "side": side, "quantity": qty, "type": kind,
                "tif": ("GTC" if self.tif == "gtc" else "Day") if held else self.api_tif()}
@@ -816,6 +856,17 @@ class Trade(Panel):
                     req.update(if_cmp="gte", if_price="")  # (refused: no price)
                 cond += " " + " / ".join(orders.condition_text({"symbol": sym, "comparator": c, "threshold": v})
                                          for c, v in conds.items())
+        return req, shown, cond
+
+    def place(self, side):
+        if self.busy or not self.symbol:
+            return
+        try:
+            req, shown, cond = self.order_req(side)
+        except ValueError as e:
+            self.say(f"refused: {e}", "dn")
+            return
+        kind, qty = req["type"], req["quantity"]
         self.busy = True
         self.last_oids, self.order_keys, self.msgs = [], {}, []  # the messages: this order's from now on
         src = "" if self.qty.get().strip() or not qty else " (pos)" if self.pos and self.pos[0] > 0 else " (avail)"
@@ -891,11 +942,15 @@ class Trade(Panel):
         self.show_msgs()
 
     def show_msgs(self):
-        """The status section: a line per message, its time as epoch seconds (the page writes HH:MM:SS in its own time zone); the placeholder while there is none."""
-        self.put("msgs", {"lines": [{"t": t, "text": text, "fg": tag} for t, text, tag in self.msgs], "empty": NO_STATUS})
+        """The status section: a line per message (the last order's, and what the buttons' dry runs say of the form as it is: show_notes), by time, its time as epoch seconds (the page writes HH:MM:SS in its own time zone); the placeholder while there is none."""
+        self.put("msgs", {"lines": [{"t": t, "text": text, "fg": tag} for t, text, tag in sorted(self.notes + self.msgs, key=lambda l: l[0])],
+                          "empty": NO_STATUS})
 
     def on_orders(self, items):
         self.orders_seen = items
+        mine = sorted((str(o["order_id"]), o["status"], str(o["filled"])) for o in items if o.get("symbol") == self.symbol)
+        if mine != self.orders_mine:  # an order of this symbol placed, filled or cancelled, from anywhere: tastytrade may answer a dry run differently now (one closing order per position)
+            self.orders_mine, self.bpe_pos = mine, True
         for o in items:
             if o["order_id"] in self.last_oids or (o.get("origin") and o["origin"] in self.last_oids):  # (also the order a conditional one placed)
                 self.show_order(o)
@@ -976,9 +1031,6 @@ class Trade(Panel):
         self.after(TICK, self.tick)
         self.load_margin()  # (futures: once the first quote is in)
         self.show_session()  # (the session now follows the clock)
-        if self.qty_seen is not None and self.qty_now() != self.qty_seen:
-            self.qty_seen = None
-            self.bp_stale()  # the implied quantity moved (pos loaded, avail with the price): estimate again
         net = self.net
         old = net["sym"] and age(net["ok_at"]) > LATE
         self.link.health("quote", f"quote: {net['err'] or 'no update'}" if old else None)
@@ -1015,12 +1067,14 @@ class Trade(Panel):
             self.bpe_pos = False
             self.bp_stale()
         if self.bpe_done:
-            (gen, inst, out, err, again), self.bpe_done = self.bpe_done, None
+            (gen, inst, out, err), self.bpe_done = self.bpe_done, None
+            self.bpe_busy = False
             if gen == self.bpe_gen and inst is self.inst:  # (not for an older form or symbol)
-                self.bpe = out
                 self.bpe_err.set(err)
-                if again and self.bpe_due is None:  # no answer: asked again
-                    self.bpe_due = time.time()
+                if err:  # no answer: the last one stays, dim, and it is asked again (after its wait)
+                    self.bpe_due, self.bpe_old = self.bpe_due or time.time(), True
+                else:
+                    self.bpe, self.bpe_old = out, self.bpe_due is not None
         self.bp_run()
         self.draw()
 

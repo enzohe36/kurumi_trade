@@ -31,7 +31,7 @@ from websockets.sync.server import serve
 from .. import api, dxlink, ipc, market, panels
 from ..paths import ASSETS_DIR, CONTROL_SOCK, DATA_DIR, KEY_DIR, RUN_DIR
 from ..session import Session, clean_stale_sessions
-from ..timing import LATE, PACE
+from ..timing import LATE, PACE, TYPING
 
 STATIC = Path(__file__).resolve().parent / "static"
 LAYOUT_FILE = DATA_DIR / "layout.json"
@@ -156,7 +156,7 @@ class Hub(Session):
         with self.lock:
             ps = [p.snapshot() for p in self.panels.values()]
         self.beats.setdefault(self.beat_n, time.time())  # (what it gets now is as new as a beat)
-        return {"op": "init", "run": RUN, "beat": self.beat_n, "grid": list(GRID), "late": LATE, "kinds": panels.kinds(), "locked": self.locked,
+        return {"op": "init", "run": RUN, "beat": self.beat_n, "grid": list(GRID), "late": LATE, "typing": TYPING, "kinds": panels.kinds(), "locked": self.locked,
                 "controller": {**CONTROLLER, **self.controller}, "panels": ps, "board": self.board_lines()}
 
     def board_lines(self):

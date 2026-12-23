@@ -2,7 +2,7 @@
 import { net } from './net.js';
 import { h, Chip, SymbolBox, Buttons, Table, note, CW } from './ui.js';
 
-const EDGE = 4;  // what a visible thing (a box's border) keeps from a top row's ends, the panel's own 4 px margin more: 8 px from the panel's edge
+const EDGE = 4;  // the top row's own padding each side (app.css .top), the panel's 4 px margin more: every enclosure (a box, a button, the chip) 8 px from the panel's edge
 
 export class View {
   constructor(win) {
@@ -45,19 +45,19 @@ export class View {
 
   // The top row in its width: the buttons at their wanted spacing if they fit, else cramped; a box that grows takes what they leave at the wanted spacing, up to the default width.
   fitTop() {
-    const w = this.top.clientWidth;
-    if (!w) return;
+    const w = this.top.clientWidth - 2 * EDGE;
+    if (w <= 0) return;
     const g = this.grow && this.grow.box;
     if (g) g.style.width = '';
     const left = this.left.offsetWidth, lastBox = this.left.lastElementChild?.classList.contains('box');
     let taken = 0, wanted = true;
     if (this.buttons) {
       taken = this.buttons.fit(w - left, lastBox);
-      wanted = this.buttons.space >= Buttons.SPACE[0] * CW - 0.01;
+      wanted = this.buttons.wanted;
     }
     if (g && wanted) {
-      const min = g.offsetWidth, max = 20 * CW + 4;
-      g.style.width = Math.max(min, Math.min(max, min + Math.floor(w - left - taken - (this.buttons ? 0 : EDGE)))) + 'px';  // (a box's border stays EDGE px inside the row: 8 px from the panel's edge, as every visible thing; a button's outline may reach the row's end)
+      const min = g.offsetWidth, max = 21 * CW + 2;
+      g.style.width = Math.max(min, Math.min(max, min + Math.floor(w - left - taken))) + 'px';
     }
   }
 

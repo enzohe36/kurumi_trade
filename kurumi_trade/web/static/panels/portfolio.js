@@ -8,7 +8,7 @@ export default class Portfolio extends View {
   constructor(win) {
     super(win);
     this.summary = h('div', 'txt');
-    this.summary.style.cssText = `flex: 1 1 0; padding: 0 ${PAD}px; overflow: hidden;`;
+    this.summary.style.cssText = 'flex: 1 1 0; padding: 0; overflow: hidden;';  // (text: 8 px from the panel's edge, as the top row's own padding makes it)
     this.left.style.flex = '1 1 0';
     this.left.append(this.summary);
     const split = h('div', 'split');
@@ -45,7 +45,7 @@ export default class Portfolio extends View {
     this.drawRems();
     const s = this.parts.summary;
     if (s) {  // equal-width fields, together as wide as the table at full width; narrower: all shrink alike, with "…"
-      const room = Math.max(s.parts.length, Math.floor((this.summary.clientWidth - 2 * PAD + 0.01) / CW));
+      const room = Math.max(s.parts.length, Math.floor((this.summary.clientWidth + 0.01) / CW));
       const n = Math.min(Math.floor(c.full / s.parts.length), Math.floor(room / s.parts.length));
       this.summary.textContent = s.parts.map(t => clip(t, n - 1).padEnd(n)).join('').trimEnd();
       this.summary.classList.toggle('dim', !!s.dim);

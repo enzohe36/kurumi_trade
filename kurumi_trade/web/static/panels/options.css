@@ -1,5 +1,5 @@
 /* The option chain (panels/options.py): calls, the strike, puts; a header that stays, rows that scroll under it, the price line and its spot button. */
-.w-contract { width: calc(calc(var(--cw) * 23) + 5px); }  /* the contract box: "GOOGL 12/09 Wed 374d" (20 chars, the longest) in full and the arrow, nothing over, as a list box (app.css .w-list): 166 px */
+.w-contract { width: calc(calc(var(--cw) * 24) + 2px); }  /* the contract box: "GOOGL 12/09 Wed 374d" (20 chars, the longest) in full and the arrow, a char around each, as a list box (app.css .w-list): 170 px */
 .chain { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; overflow: hidden; }
 .chain > .empty { padding-left: 4px; }
 .chain > .obody { position: absolute; left: 0; right: 0; top: var(--rh); bottom: 0; overflow: hidden; }

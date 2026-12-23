@@ -4,7 +4,7 @@
   --sel: #4f4f4f; --sel-hover: #6a6a6a; --up: #39ff88; --dn: #ff5c57; --edge: #333333;
   --g1: #027ff5; --g2: #f58800; --g3: #ff5a87;
   --rh: 18px;      /* a list row */
-  --top: 20px;     /* a top row: a box's height, a row of text (--rh) and its border above and under it, so a button (--rh) is as tall as a box's inside */
+  --top: 20px;     /* an enclosure (a box, a button, the chip), and so a top row: a row of text (--rh) and 1 px around it, a border or not */
   --bar: 24px;     /* a panel's title bar: a row of text (--rh), 3 px above and under it (the line under it included) */
   --cw: 7px;       /* a char: the font's own width evened out to whole px by letter spacing (ui.js measure), so columns line up the same in every browser */
 }
@@ -41,7 +41,7 @@ body.down .panel > .body * { color: var(--dim) !important; border-color: var(--d
 body.down canvas { opacity: 0.35; }
 
 /* top rows */
-.top { flex: 0 0 var(--top); height: var(--top); display: flex; align-items: center; white-space: pre; position: relative; }
+.top { flex: 0 0 var(--top); height: var(--top); display: flex; align-items: center; white-space: pre; position: relative; padding: 0 4px; }  /* every enclosure 8 px from the panel's edge (the body's 4 px more) */
 .top > .left { display: flex; align-items: center; flex: 0 0 auto; min-width: 0; height: 100%; }
 .top > .btns { margin-left: auto; display: flex; height: 100%; align-items: center; flex: 0 0 auto; }
 .rule { flex: 0 0 1px; background: var(--grid); margin: 4px 0; }
@@ -53,9 +53,10 @@ body:not(.locked) .chip:hover { background: var(--hover); }
 .chipmenu > div:hover { background: var(--hover); } .chipmenu > div.on, .chipmenu > div.on:hover { background: var(--sel); }
 .g0 { color: var(--dim); } .g1 { color: var(--g1); } .g2 { color: var(--g2); } .g3 { color: var(--g3); }
 .box { height: var(--top); border: 1px solid var(--fg); display: flex; align-items: center; flex: 0 0 auto; min-width: 0; background: var(--bg); }
-.box + .box { margin-left: 4px; }  /* visible things in a row (boxes, filled buttons, texts): 4 px apart at least, 8 px from the panel's edge */
+.box + .box { margin-left: 4px; }  /* two enclosures in a row (boxes, buttons, the chip): 4 px apart, 8 px from the panel's edge */
 .box.off { border-color: var(--dim); }
 .box > input { flex: 1 1 0; min-width: 0; width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--hi); padding: 0 0 0 calc(var(--cw) * 1); text-overflow: ellipsis; caret-color: var(--hi); }
+.box > input:last-child { padding-right: calc(var(--cw) * 1); }  /* inside an enclosure: text and symbols a char from the border and from each other (a button inside, - +, brings its own char of padding) */
 .box > input::placeholder { color: var(--dim); opacity: 1; }
 input { user-select: text; -webkit-user-select: text; }  /* (Safari: an input under user-select: none can't be selected in) */
 /* --sel and --hi, written out: Safari doesn't resolve var() in ::selection, and it draws no highlight at all for a fully opaque background there (seen in WebKit: #4f4f4f nothing, the same color at alpha 0.99 drawn), so the alpha is just under 1 */
@@ -64,13 +65,15 @@ input::selection { background: rgba(79, 79, 79, 0.99); color: #ffffff; }
 .box.bad > input { color: var(--dn); }
 .box > .val { flex: 1 1 0; min-width: 0; padding-left: calc(var(--cw) * 1); color: var(--hi); overflow: hidden; white-space: pre; }
 .box > .val.dim, .box.off > .val { color: var(--dim); }
-.box > .arrow { flex: 0 0 auto; padding: 0 3px 0 calc(var(--cw) * 1); color: var(--fg); }
+.box > .arrow { flex: 0 0 auto; padding: 0 calc(var(--cw) * 1); color: var(--fg); }
 .box.off > .arrow { color: var(--dim); }
-.w-default { width: calc(calc(var(--cw) * 20) + 4px); } .w-long { width: calc(calc(var(--cw) * 25) + 4px); } .w-list { width: calc(calc(var(--cw) * 12) + 5px); }
-.w-watch { width: calc(calc(var(--cw) * 13) + 6px); } .w-chart { width: calc(calc(var(--cw) * 9) + 8px); }
+.w-default { width: calc(calc(var(--cw) * 21) + 2px); } .w-long { width: calc(calc(var(--cw) * 26) + 2px); }  /* a box typed in: its chars, a char each side and the border (chars x 7 + 16 px); with an arrow: a char, the arrow and a char more (+ 30 px) */
+ .w-list { width: calc(calc(var(--cw) * 13) + 2px); }
+.w-watch { width: calc(calc(var(--cw) * 15) + 2px); } .w-chart { width: calc(calc(var(--cw) * 11) + 2px); }
 .txt.red { color: var(--dn); padding-left: 0; }
 .txt { padding: 0 calc(var(--cw) * 1); color: var(--fg); } .txt.dim { color: var(--dim); }
-.btn { text-align: center; line-height: var(--rh); height: var(--rh); white-space: pre; color: var(--fg); flex: 0 0 auto; overflow: hidden; }
+.btn { text-align: center; line-height: var(--top); height: var(--top); white-space: pre; color: var(--fg); flex: 0 0 auto; overflow: hidden; }  /* an enclosure, as a box: its fill drawn on hover and when selected */
+.box .btn { line-height: var(--rh); height: var(--rh); }  /* a button inside a box (- +): the box's inside */
 .btn:hover { background: var(--hover); color: var(--hi); }
 .btn.sel { background: var(--sel); color: var(--hi); } .btn.sel:hover { background: var(--sel-hover); }
 .btn.off, .btn.off:hover { background: var(--bg); color: var(--dim); }

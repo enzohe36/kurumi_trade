@@ -1,4 +1,5 @@
 """The trade panel (panels/trade.py): the form's rules, its orders through the session, and the page drawing it. Offline: symbol lookups, session times and dry runs are faked; nothing is placed."""
+import threading
 import time
 from decimal import Decimal as D
 
@@ -32,7 +33,7 @@ def desk(monkeypatch, lookups):
     monkeypatch.setattr(orders, "session_at", lambda inst, allowed=None, t=None: NOW["session"])
     monkeypatch.setattr(orders, "trigger", lambda raw: (raw.upper(), "Equity"))
     monkeypatch.setattr(orders, "preview", lambda body: dry.append(body) or DEBIT)
-    monkeypatch.setattr(trade, "DRY_WAIT", 0)
+    monkeypatch.setattr(trade, "TYPING", 0)
     return dry
 
 
@@ -66,34 +67,26 @@ def reply(p, hub, **r):
 
 
 def lines(p):
-    return [l["text"] for l in p.parts["msgs"]["lines"]]
+    """The status section's order lines (without what the buttons' dry runs say of the form: said())."""
+    mine = {text for _, text, _ in p.notes}
+    return [l["text"] for l in p.parts["msgs"]["lines"] if l["text"] not in mine]
+
+
+def said(p):
+    """The status section's lines of the form as it is: the dry runs' refusals and warnings."""
+    mine = {text for _, text, _ in p.notes}
+    return [l["text"] for l in p.parts["msgs"]["lines"] if l["text"] in mine]
 
 
 # ---- the buying power effect and avail (tests/test_trade_bp.py) ----
-def test_bp_prices_by_order_type():
-    q = dict(mid=D("10.05"))
-    assert trade.bp_prices(orders.AUTO_MID, "9", "", **q, side_mid=D("10.06")) == [D("10.06")]  # the mid toward the fill side
-    assert trade.bp_prices("Limit", "9.50", "", **q) == [D("9.50")]             # its limit
-    assert trade.bp_prices("Stop Limit", "9.50", "9.60", **q) == [D("9.50")]
-    assert trade.bp_prices("Stop", "", "9.60", **q) == [D("9.60")]              # its stop
-    assert trade.bp_prices("Market", "", "", **q, far=D("10.10")) == [D("10.10")]  # the far side (buy: ask, sell: bid)
-    assert trade.bp_prices("Market", "", "", **q) is None  # wait for the quote
-    assert trade.bp_prices(orders.AUTO_MID, "", "", mid=None) is None  # (no side mid yet)
-    assert trade.bp_prices("Limit", "", "", **q) == [q["mid"]]  # empty: it goes out at the mid
-    assert trade.bp_prices("Stop Limit", "", "9.60", **q) == [D("9.60")]  # empty: a limit at the stop
-    with pytest.raises(ValueError):
-        trade.bp_prices("Limit", "x", "", **q)
-    with pytest.raises(ValueError):
-        trade.bp_prices("Stop", "", "", **q)  # (no stop: nothing it would go out at)
-
-
 def test_bp_change_sign_and_text():
     debit = {"buying-power-effect": {"change-in-buying-power": "11.001", "change-in-buying-power-effect": "Debit"}}
     credit = {"buying-power-effect": {"change-in-buying-power": "12", "change-in-buying-power-effect": "Credit"}}
     assert trade.bp_change(debit) == D("-11.001") and trade.bp_change(credit) == D("12")
-    assert trade.bp_text([D("-11.001")]) == "-11.00"
-    assert trade.bp_text([D("12")]) == "+12.00"
-    assert trade.bp_text([]) == "-" and trade.bp_text(None) == "-"
+    assert trade.bp_text({"amount": D("-11.001")}) == "-11.00"
+    assert trade.bp_text({"amount": D("12")}) == "+12.00"
+    assert trade.bp_text({"amount": None}) == "-" and trade.bp_text(None) == "-"
+    assert trade.bp_text({"amount": D("-5"), "refused": "no"}) == "refused"
 
 
 def _form(inst, bp, mid, kind="Limit", price=None):
@@ -408,7 +401,9 @@ def test_sessions(desk):
     assert hub.sent("state")[-1]["state"] == {"tif": "GTC Ext Overnight", "session": "overnight"}
     ev(p, "type", t="Stop")  # a type that can't use the session picked drops it; a later one gets it back
     assert p.session is None and p.parts["form"]["sess"]["value"] == ""
-    ev(p, "type", t="Stop Limit")
+    ev(p, "type", t="Stop Limit")  # regular hours only too: rejected once placed with an extended time in force
+    assert p.regular_only() and p.session is None and p.sessions_off() == ["extended", "overnight"]
+    ev(p, "type", t="Limit")
     assert p.session == "overnight"
     p.allowed = ["regular", "extended"]  # sessions the symbol doesn't trade in: off
     assert p.sessions_off() == ["overnight"]
@@ -693,7 +688,8 @@ def test_orders_tastytrade_takes_in_regular_hours_only_are_refused_while_it_is_c
     ev(p, "type", t="Market")
     ev(p, "place", side="buy")
     assert hub.sent("order") == [] and not p.busy
-    assert lines(p) == ["refused: regular session closed now (mkt: regular hours only; lmt works)"] and p.parts["msgs"]["lines"][0]["fg"] == "dn"
+    assert lines(p) == ["refused: regular session closed now (mkt: regular hours only; lmt works)"] and p.parts["msgs"]["lines"][-1]["fg"] == "dn"
+    assert said(p) == ["would be refused: regular session closed now (mkt: regular hours only; lmt works)"]  # (said before the click, as the form was)
     NOW["session"] = None  # nothing open: a limit has no session either
     ev(p, "type", t="Limit")
     ev(p, "place", side="buy")
@@ -718,63 +714,261 @@ def test_an_auto_mid_run_is_followed_through_the_orders_pushes(desk):
 
 
 # ---- the buying power effect in buy / sell ----
-def test_the_effect_is_dry_run_for_a_new_trade_or_a_changed_value_not_as_prices_move(desk):
+def ran(p):
+    """Let the dry runs that are due go out and their answer be taken."""
+    p.tick()
+    if p.bpe_busy:
+        assert wait(lambda: p.bpe_done)
+    p.tick()
+
+
+def test_the_dry_run_is_the_order_a_click_would_send(desk):
     p, hub = opened()
     account(p, qty=None)
-    ev(p, "input", f="qty", text="1")  # (an empty one goes out as avail, which moves with the price: dry run again then)
-    p.tick()
-    assert wait(lambda: p.bpe_done)
-    p.tick()
-    assert len(desk) == 2 and [b["price"] for b in desk] == ["11.71", "11.70"]  # auto mid: the mid toward each fill side
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    assert [(b["order-type"], b["price"], b["time-in-force"], b["legs"][0]["action"]) for b in desk] == [
+        ("Limit", "11.71", "Day", "Buy to Open"), ("Limit", "11.70", "Day", "Sell to Open")]  # auto mid: the limit it starts as, the mid toward each fill side
     assert p.parts["form"]["bp"] == {"buy": {"text": "-11.71", "dim": False}, "sell": {"text": "-11.71", "dim": False}}
-    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.00", "ask": "12.02"})  # prices moving: not again
-    p.tick()
-    p.tick()
-    assert len(desk) == 2 and p.bpe_due is None
-    ev(p, "input", f="qty", text="2")  # a changed value: dim until dry run again
-    assert p.parts["form"]["bp"]["buy"]["dim"]
-    p.tick()
-    assert wait(lambda: p.bpe_done)
-    p.tick()
-    assert len(desk) == 4 and desk[-1]["legs"][0]["quantity"] == 2 and not p.parts["form"]["bp"]["buy"]["dim"]
+    del desk[:]
+    ev(p, "type", t="Market")  # as a market order, judged at the far side
+    ran(p)
+    assert [b["order-type"] for b in desk] == ["Market", "Market"] and "price" not in desk[0]
+    assert p.plans["buy"][2] == 11.71 and p.plans["sell"][2] == 11.70
+    del desk[:]
+    ev(p, "type", t="Stop Limit")
+    ev(p, "input", f="stop", text="12.00")  # (an empty price: a limit at the stop)
+    ran(p)
+    assert [(b["order-type"], b["price"], b["stop-trigger"]) for b in desk] == [("Stop Limit", "12.00", "12.00")] * 2
+    del desk[:]
+    NOW["session"] = "extended"
+    ev(p, "type", t="Limit")  # the session now, as it would go out
+    ran(p)
+    assert [b["time-in-force"] for b in desk] == ["Ext", "Ext"]
+
+
+def test_what_the_form_itself_would_refuse_is_refused_at_once_without_a_dry_run(desk):
+    p, hub = opened()
+    ran(p)
+    assert desk == [] and p.parts["form"]["bp"]["buy"] == {"text": "-", "dim": True}  # the position isn't loaded: opening or closing isn't known
+    account(p, qty=3)
+    ev(p, "input", f="qty", text="5")
+    assert p.parts["form"]["bp"]["sell"] == {"text": "refused", "dim": False}  # selling 5 of 3 held: known at once, in the app's own words
+    assert said(p) == ["sell would be refused: position is 3: at most 3 to close in one order"]
+    ran(p)
+    assert [b["legs"][0]["action"] for b in desk] == ["Buy to Open"] and p.parts["form"]["bp"]["buy"]["text"] == "-11.71"
+    del desk[:]
+    ev(p, "input", f="qty", text="1")
     ev(p, "type", t="Limit")
-    ev(p, "input", f="price", text="x")  # not a number: none
+    ev(p, "input", f="price", text="x")
+    assert said(p) == ["would be refused: price: not a number"]  # both sides alike: one line
+    ev(p, "input", f="price", text="")
+    assert said(p) == []  # gone with the change that made it
+    NOW["session"] = ""  # no session open: nothing would go out
+    ran(p)
+    assert desk[2:] == [] and p.parts["form"]["bp"]["buy"]["text"] == "refused"
+    assert said(p) == ["would be refused: session: none (the symbol doesn't trade now for this order: pick one)"]
+    NOW["session"] = "extended"
+    ev(p, "type", t="Market")  # regular hours only
+    assert said(p) == ["would be refused: regular session closed now (mkt: regular hours only; lmt works)"]
+    ev(p, "input", f="after", text="23:59:59")  # a held one: the click is accepted and held; nothing to run now
+    n = len(desk)
+    ran(p)
+    assert len(desk) == n and p.parts["form"]["bp"]["buy"] == {"text": "-", "dim": True} and said(p) == []
+    ev(p, "input", f="after", text="")
+    ev(p, "type", t="Stop")
+    assert said(p) == ["would be refused: regular session closed now (stp: regular hours only; lmt works)"]
+    NOW["session"] = "regular"
+    ev(p, "type", t="Limit")
+    ev(p, "type", t="Stop")
+    assert said(p) == ["would be refused: stop: none entered"]
+    account(p, qty=None, bp="0")
+    ev(p, "type", t="Limit")
+    ev(p, "input", f="qty", text="")  # no buying power: no dim quantity
+    assert said(p) == ["would be refused: quantity: none entered"]
+    p.bp = None  # buying power not loaded yet: not known, nothing said
+    p.draw()
+    assert said(p) == [] and p.parts["form"]["bp"]["buy"] == {"text": "-", "dim": True}
+
+
+def test_an_order_of_the_symbol_placed_or_cancelled_is_dry_run_again(desk):
+    p, hub = opened()
+    account(p, qty=1)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    n = len(desk)
+    row = {"order_id": 7, "symbol": "F", "status": "Live", "filled": "0"}
+    p.dispatch({"op": "orders", "orders": [row]})  # a resting close: tastytrade takes one per position
     p.tick()
+    assert p.bpe_busy and p.parts["form"]["bp"]["sell"]["dim"]
+    ran(p)
+    assert len(desk) == n + 2
+    p.dispatch({"op": "orders", "orders": [row, {"order_id": 8, "symbol": "AAPL", "status": "Live", "filled": "0"}]})  # another symbol's: not
+    ran(p)
+    assert len(desk) == n + 2
+    p.dispatch({"op": "orders", "orders": [{**row, "status": "Cancelled"}]})
+    ran(p)
+    assert len(desk) == n + 4 and not p.parts["form"]["bp"]["sell"]["dim"]
+
+
+def test_a_value_that_changes_by_itself_is_dry_run_at_once_without_dimming(desk):
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    assert len(desk) == 2
+    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.00", "ask": "12.02"})  # the mid an auto mid order goes out at moved
+    p.tick()
+    assert p.bpe_busy and not p.parts["form"]["bp"]["buy"]["dim"]
+    ran(p)
+    assert len(desk) == 4 and [b["price"] for b in desk[2:]] == ["12.01", "12.01"]
+    ran(p)
+    ran(p)
+    assert len(desk) == 4  # nothing changed: not again
+    ev(p, "type", t="Market")
+    ran(p)
+    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.00", "ask": "12.05"})  # a market order's far side, though its body is the same
+    ran(p)
+    assert len(desk) == 8
+    ev(p, "type", t="Limit")
+    ev(p, "input", f="price", text="11.50")
+    ran(p)
+    n = len(desk)
+    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.10", "ask": "12.15"})  # a typed price and quantity: the quote isn't part of the order
+    ran(p)
+    assert len(desk) == n
+    ev(p, "input", f="price", text="")  # the dim price (the mid) is
+    ran(p)
+    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.20", "ask": "12.21"})
+    ran(p)
+    assert len(desk) == n + 4 and desk[-2]["price"] == "12.21"
+    p.bpe_at -= 61  # the safety net: again after CHECK s though nothing changed
+    ran(p)
+    assert len(desk) == n + 6 and not p.parts["form"]["bp"]["buy"]["dim"]
+
+
+def test_a_typed_value_waits_for_the_typing_to_end_and_a_click_does_not(desk, monkeypatch):
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    monkeypatch.setattr(trade, "TYPING", 30)
+    ev(p, "input", f="qty", text="2")
+    assert p.parts["form"]["bp"]["buy"]["dim"]  # dim until its answer
+    p.tick()
+    p.dispatch({"op": "quote", "symbol": "F", "bid": "12.00", "ask": "12.02"})  # (a change by itself meanwhile waits with it)
+    p.tick()
+    assert len(desk) == 2 and not p.bpe_busy
+    ev(p, "step", f="qty", d=1)  # a click: at once
+    ran(p)
+    assert len(desk) == 4 and desk[-1]["legs"][0]["quantity"] == 3 and not p.parts["form"]["bp"]["buy"]["dim"]
+    ev(p, "input", f="qty", text="4")
+    p.bpe_hold = 0  # (the wait is over)
+    ran(p)
+    assert len(desk) == 6 and desk[-1]["legs"][0]["quantity"] == 4
+
+
+def test_one_pair_of_dry_runs_at_a_time_and_an_older_forms_answer_is_dropped(desk, monkeypatch):
+    go = threading.Event()
+    monkeypatch.setattr(orders, "preview", lambda body: desk.append(body) or go.wait(3) and DEBIT)
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    p.tick()
+    assert p.bpe_busy
+    ev(p, "input", f="qty", text="2")  # while the first pair is out
+    p.tick()
+    p.tick()
+    assert len(desk) <= 2
+    go.set()
     assert wait(lambda: p.bpe_done)
+    p.tick()  # the older form's answer: dropped, and the newest form goes out
+    assert p.bpe == {} and p.parts["form"]["bp"]["buy"]["dim"] and p.bpe_busy
+    ran(p)
+    assert desk[-1]["legs"][0]["quantity"] == 2 and p.parts["form"]["bp"]["buy"] == {"text": "-11.71", "dim": False}
+
+
+def test_a_position_change_is_dry_run_again(desk):
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    account(p, qty=5)  # selling now closes
     p.tick()
-    assert len(desk) == 4 and p.parts["form"]["bp"]["buy"] == {"text": "-", "dim": True}
+    assert p.bpe_busy and p.parts["form"]["bp"]["sell"]["dim"]  # dim until its answer
+    ran(p)
+    assert not p.parts["form"]["bp"]["sell"]["dim"]
+    assert len(desk) == 4 and desk[-1]["legs"][0]["action"] == "Sell to Close"
 
 
-def test_a_failed_dry_run_goes_to_the_board(desk, monkeypatch):
+def test_a_failed_dry_run_goes_to_the_board_and_the_last_answer_stays_dim(desk, monkeypatch):
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+
     def down(body):
         raise OSError("down")
     monkeypatch.setattr(orders, "preview", down)
-    p, hub = opened()
-    account(p, qty=None)
-    p.tick()
-    assert wait(lambda: p.bpe_done)
-    p.tick()
+    ev(p, "input", f="qty", text="2")
+    ran(p)
     assert p.bpe_err.error and p.bpe_due is not None and p.bpe_wait.left() > 0  # asked again, after its wait
     p.bpe_err.at -= 10
     p.tick()
     assert "buying power effect" in hub.sent("health")[-1]["problems"]["bpe"]
-    assert "bpe" not in p.parts["form"] and p.parts["form"]["bp"]["buy"]["text"] == "-"  # (never as text in the panel)
+    assert p.parts["form"]["bp"]["buy"] == {"text": "-11.71", "dim": True} and said(p) == [] and lines(p) == []  # (never as text in the panel)
+    monkeypatch.setattr(orders, "preview", lambda body: DEBIT)
+    p.bpe_wait.until = 0
+    ran(p)
+    assert not p.bpe_err.error and not p.parts["form"]["bp"]["buy"]["dim"]
 
 
-def test_a_refused_dry_run_is_an_answer_not_a_problem(desk, monkeypatch):
-    """tastytrade's "no" without an effect (a contract it takes no opening order in: /MBTF7 on 12/20/2026): no estimate, nothing on the board, not asked again."""
+def test_a_refused_dry_run_says_refused_and_why(desk, monkeypatch):
+    """tastytrade's "no" (a contract it takes no opening order in: /MBTF7 on 12/20/2026; not enough buying power): an answer: "refused" in the button, the reason a status line of the form as it is, nothing on the board, not asked again."""
     from kurumi_trade.api import ApiError
+    closing = '{"error": {"code": "preflight_check_failure", "errors": [{"message": "closing only"}]}}'
+    margin = ('{"error": {"code": "margin_check_failed", "message": "not enough buying power"}, "data": {"buying-power-effect": '
+              '{"change-in-buying-power": "1234.5", "change-in-buying-power-effect": "Debit"}}}')
 
     def refused(body):
-        raise ApiError(422, "closing only", '{"error": {"code": "preflight_check_failure"}}')
+        raise ApiError(422, "no", closing if body["legs"][0]["quantity"] == 1 else margin)
     monkeypatch.setattr(orders, "preview", refused)
     p, hub = opened()
     account(p, qty=None)
-    p.tick()
-    assert wait(lambda: p.bpe_done)
-    p.tick()
+    ev(p, "input", f="qty", text="1")
+    ran(p)
     assert not p.bpe_err.error and p.bpe_due is None and not p.bpe_wait.left()
-    assert p.parts["form"]["bp"]["buy"]["text"] == "-"
+    assert p.parts["form"]["bp"]["buy"] == {"text": "refused", "dim": False}
+    assert said(p) == ["would be refused: closing only"]  # both sides alike: one line
+    ran(p)
+    assert len(said(p)) == 1
+    monkeypatch.setattr(orders, "preview", lambda body: refused(body) if body["legs"][0]["action"].startswith("Buy") else DEBIT)
+    ev(p, "input", f="qty", text="2")
+    ran(p)
+    assert said(p) == ["buy would be refused: not enough buying power (-1234.50)"]  # the amount with its reason
+    assert p.parts["form"]["bp"]["buy"]["text"] == "refused" and p.parts["form"]["bp"]["sell"]["text"] == "-11.71"
+    monkeypatch.setattr(orders, "preview", lambda body: DEBIT)
+    ev(p, "input", f="qty", text="3")
+    ran(p)
+    assert said(p) == [] and p.parts["msgs"]["empty"]  # the form's as it is: gone with the refusal
+
+
+def test_an_accepted_dry_runs_warning_is_a_status_line_but_not_a_held_orders(desk, monkeypatch):
+    warned = {**DEBIT, "warnings": [{"code": "x", "message": "Your order will begin working during next valid session."}]}
+    monkeypatch.setattr(orders, "preview", lambda body: desk.append(body) or warned)
+    p, hub = opened()
+    account(p, qty=None)
+    ev(p, "input", f="qty", text="1")
+    ran(p)
+    assert said(p) == ["Your order will begin working during next valid session."]
+    assert p.parts["form"]["bp"]["buy"] == {"text": "-11.71", "dim": False}
+    ev(p, "place", side="buy")  # the order's own lines come with it, by time
+    assert [l["text"][:10] for l in p.parts["msgs"]["lines"]] == ["Your order", "placing bu"]
+    ev(p, "type", t="Limit")
+    ev(p, "input", f="price", text="11.00")
+    ev(p, "input", f="after", text="23:59:59")  # a held order: run as if sent now, its warnings (about now) left out
+    ran(p)
+    assert desk[-1]["order-type"] == "Limit" and said(p) == []
 
 
 # ---- the page (a headless browser; skipped without playwright) ----
@@ -820,7 +1014,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
     assert wait(lambda: p.quote)
     with browser_page(url) as page:
         sel = f'.panel[data-id="{wid}"]'
-        assert wait(lambda: shown(page, wid)["cells"].get("mid") == "11.705" and shown(page, wid)["widths"][:3] == [62, 62, 61])  # (the buttons' shares follow the cell's width a frame later)
+        assert wait(lambda: shown(page, wid)["cells"].get("mid") == "11.705" and shown(page, wid)["widths"][:3] == [60, 60, 59])  # (the buttons' shares follow the cell's width a frame later)
         s = shown(page, wid)
         assert s["title"] == "F" and s["reset"] == "reset"
         assert [n for n, _ in s["names"]] == ["type", "", "price", "stop", "", "qty", "time", "sess", "after", "if", "last", ""]
@@ -836,7 +1030,7 @@ def test_the_page_draws_the_form_and_a_type_click_grays_the_right_boxes(served):
         assert s["status"] == "no order status"
         # sizes: the form's height as the panel counts it (its least height), the rest the status section's; bid / mid / ask fill the value column
         assert s["formH"] == p.parts["conf"]["form_px"] == trade.FORM_PX and s["statusH"] == 420 - (trade.LEAST_PX - 54)
-        assert s["valueW"] == 5 * 49 - 58 and s["pad"] in ("", "0px") and s["widths"][:3] == [62, 62, 61], s["widths"]  # (1 px apart, in whole px: the px left over to the first ones)
+        assert s["valueW"] == 5 * 49 - 58 and s["pad"] in ("", "0px") and s["widths"][:3] == [60, 60, 59], s["widths"]  # (4 px apart, as any two enclosures, in whole px: the px left over to the first ones)
         assert page.locator(f"{sel} .tstatus .board").evaluate("e => getComputedStyle(e).userSelect") == "text"  # to select and copy
 
         # a type click: the panel grays the boxes the type doesn't use; the dim price is the mid now
