@@ -246,11 +246,11 @@ def access_token():
     with _tok_lock:
         if age(_tok["t"]) > KEEP:
             if _login["refused"]:
-                raise _login["refused"]
+                raise _login["refused"].with_traceback(None)  # (the kept exception, raised again at every request: without this each raise adds its frames to its traceback, which nothing ever drops; 2+ MB a minute with 8 panels asking, 12/24/2026)
             wait = _login["wait"]
             try:
                 if wait.left():
-                    raise wait.error or OSError("no answer")
+                    raise (wait.error or OSError("no answer")).with_traceback(None)
                 _tok["v"], _tok["t"] = get_access_token(), time.time()
                 wait.ok()
             except (ApiError, OSError) as e:

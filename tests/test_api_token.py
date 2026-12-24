@@ -77,6 +77,16 @@ def test_a_refused_login_is_tried_once_until_a_refresh(monkeypatch, login, clock
             api.access_token()
         clock[0] += 1000
     assert len(tried) == 1 and "press refresh" in api.login_refused().reasons()
+
+    def frames():
+        n, tb = 0, api.login_refused().__traceback__
+        while tb:
+            n, tb = n + 1, tb.tb_next
+        return n
+    for _ in range(50):  # the kept exception raised again and again holds no more frames each time (it did: memory ran out in hours)
+        with pytest.raises(api.LoginRefused):
+            api.access_token()
+    assert frames() <= 2
     api.clear()
     with pytest.raises(api.LoginRefused):
         api.access_token()
